@@ -7089,8 +7089,14 @@ fn scb(ab: u32, i: u32) -> f32 { let b = ab8(ab + 192u + i); return f32(i32(b <<
 /// Sums are formed in the same order as the copying kernel, so results are bit-identical to it.
 pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
     -> ((u32, u32, u32), u32, String, &'static str) {
+    q_file_plan_text(use_subgroup(ctx), q2_0_split_k(rows, w_rows, inn), ggml_type, rows, w_rows, inn, base)
+}
+
+/// [`q_file_plan`] with the two choices it reads from the device and the environment passed in, so
+/// the derivation can be checked with no device at all.
+fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
+    -> ((u32, u32, u32), u32, String, &'static str) {
     let n = rows * w_rows;
-    let split = q2_0_split_k(rows, w_rows, inn);
     let swap = |s: String, from: &str, to: &str| -> String {
         assert!(s.contains(from), "file-backed kernel (ggml type {ggml_type}): `{from}` is no longer in the kernel text");
         s.replace(from, to)
@@ -7239,6 +7245,49 @@ pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: us
         Ok("const") => src.replace("info[1].x", &format!("{base}u")),
         _ => src,
     };
-    let src = if use_subgroup(ctx) { sg_reduce(&src) } else { src };
+    let src = if subgroup { sg_reduce(&src) } else { src };
     (grid, rs, src, label)
+}
+
+#[cfg(test)]
+mod file_plan_tests {
+    use super::*;
+
+    /// Every file-backed kernel is DERIVED from a packed kernel's text by replacement. This builds
+    /// each one, in every shell it can take, and requires that the result reads its offset from the
+    /// second uniform word and still names every binding it is given. A kernel edit that renames an
+    /// index panics inside the plan (each replacement is asserted); a binding the derived kernel no
+    /// longer reads would be dropped from the layout and fail at bind time on a device, which is
+    /// what this catches with no device at all.
+    #[test]
+    fn every_file_kernel_derives_and_keeps_its_bindings() {
+        let half_ok = std::env::var("FERRIC_HALF_DENSE").is_err();
+        for ty in [1u32, 30, 8, 12, 13, 14, 42, 2042] {
+            if matches!(ty, 1 | 30) && !half_ok { continue; }
+            let (per, _) = q_file_block(ty).expect("listed as file-backed");
+            let inn = per.max(256) * 4;
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    for subgroup in [false, true] {
+                        let (grid, _rs, src, label) = q_file_plan_text(subgroup, split, ty, rows, 512, inn, 96);
+                        assert!(grid.0 > 0 && grid.1 > 0, "{label}: empty grid");
+                        assert!(src.contains("info[1].x"), "{label}: the offset is never read");
+                        assert!(!src.contains("info."), "{label}: a use of the one-word uniform survived");
+                        assert!(!src.contains("__"), "{label}: a placeholder survived: {src}");
+                        let weights: &[&str] = if matches!(ty, 1 | 30) { &["w["] }
+                            else if matches!(ty, 8 | 42 | 2042) { &["codes[", "scales["] } else { &["codes[", "aux["] };
+                        for b in weights { assert!(src.contains(b), "{label}: binding `{b}` is declared and never read"); }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only these formats are file-backed; anything else must say so and take the packed path.
+    #[test]
+    fn unsupported_formats_are_refused_not_guessed() {
+        for ty in [0u32, 2, 3, 6, 7, 10, 11, 16, 20, 23, 39, 40, 43, 143] {
+            assert!(q_file_block(ty).is_none(), "ggml type {ty} has no file-backed kernel and must not claim one");
+        }
+    }
 }
