@@ -7048,7 +7048,8 @@ pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
         12 => Some((256, 144)), // Q4_K
         13 => Some((256, 176)), // Q5_K
         14 => Some((256, 210)), // Q6_K
-        42 => Some((128, 34)),  // Q2_0 (ternary)
+        42 => Some((128, 34)),  // Q2_0 (ternary), one scale per 128
+        2042 => Some((128, 36)), // mainline Q2_0: two 18-byte blocks of 64, each with its own scale
         _ => None,
     }
 }
@@ -7162,6 +7163,38 @@ pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: us
             let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", "let d = unpack2x16float((scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu).x;");
             let src = if split { swap(src, "let word = codes[wbase + w];", "let word = fuw(bp + 2u + (w & 7u) * 4u);") }
                       else { swap(src, "let word = codes[cbase + w];", "let word = fuw(bp + 2u + w * 4u);") };
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
+        2042 => {
+            // Mainline Q2_0 as the file stores it: per 128 inputs, two 18-byte blocks of 64 (f16 scale,
+            // then 16 bytes of codes). The packed path carries these at group 128 by a transcode that
+            // is refused unless the two halves can share ONE scale; this kernel reads both scales, so
+            // it is the general per-64 kernel that path lacks, and where the packed path exists the
+            // sums are formed in its order, so the result is the same bits:
+            //   split-K scales each code word by its own half's scale (the shared scale, or a half
+            //     whose every code is zero, which contributes ±0 under any scale);
+            //   flat keeps the packed running sum over all eight words when the two scales are equal,
+            //     and scales the halves separately when they differ.
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q2_0_SPLITK_WGSL, "matmul_q2_0_g64_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q2_0_FLAT_WGSL, "matmul_q2_0_g64_flat_file") };
+            let src = wgsl.replace("info:   vec4<u32>;  //", "info:   vec4<u32>; //").replace("info:   vec4<u32>;   //", "info:   vec4<u32>; //");
+            let src = two(src);
+            let f16at = |p: &str| format!("unpack2x16float((scales[({p}) >> 2u] >> (8u * (({p}) & 3u))) & 0xffffu).x");
+            let src = if split {
+                let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let hb = info[1].x + bi * 36u + 18u * ((w & 7u) >> 2u);");
+                let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", &format!("let d = {};", f16at("hb")));
+                swap(src, "let word = codes[wbase + w];", "let word = fuw(hb + 2u + (w & 3u) * 4u);")
+            } else {
+                let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 36u;");
+                let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);",
+                    "let dab = (scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu; let dbb = (scales[(bp + 18u) >> 2u] >> (8u * ((bp + 18u) & 3u))) & 0xffffu;");
+                let src = swap(src, "var bacc = 0.0;", "var bacc = 0.0; var ba = 0.0; var bb = 0.0;");
+                let src = swap(src, "let word = codes[cbase + w];", "if (w == 4u) { ba = bacc; } let word = fuw(bp + 2u + w * 4u + 2u * (w >> 2u));");
+                let src = swap(src, "bacc = bacc + dot(x[xq + w * 4u + q], cv);", "let tq = dot(x[xq + w * 4u + q], cv); bacc = bacc + tq; if (w >= 4u) { bb = bb + tq; }");
+                swap(src, "acc = acc + bacc * d;",
+                    "if (dab == dbb) { acc = acc + bacc * unpack2x16float(dab).x; } else { acc = acc + ba * unpack2x16float(dab).x + bb * unpack2x16float(dbb).x; }")
+            };
             let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
             (grid, rs, src, label)
         }

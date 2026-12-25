@@ -50,7 +50,16 @@ fn main() {
     };
     let map = map_of(std::path::Path::new(path));
 
-    let per = |ty: u32| -> usize { match ty { 8 => 32, 42 => 128, _ => 256 } };
+    let per = |ty: u32| -> usize { match ty { 8 => 32, 42 | 2042 => 128, _ => 256 } };
+    // Today's path for a tensor: the packed buffers, through the lossless carrier where the format
+    // has no packed kernel of its own (mainline Q2_0 rides the group-128 one).
+    let packed = |g: &GgufFile, n: &str, ty: u32, r: usize, c: usize| -> QMatrix {
+        let raw = g.raw(n).expect("raw");
+        match ferric_gguf::prism::as_q2_0_g128(ty, &raw, c).expect("carrier") {
+            Some(b) => QMatrix::from_bytes(&ctx, &b, 42, r, c).expect("packed"),
+            None => QMatrix::from_bytes(&ctx, &raw, ty, r, c).expect("packed"),
+        }
+    };
     let names: Vec<(String, usize, usize, u32, u64)> = g.tensors.iter()
         .filter(|t| QFile::supports(t.ggml_type) && t.dims.len() == 2 && t.dims[0] as usize % per(t.ggml_type) == 0)
         .filter_map(|t| g.tensor_file_range(&t.name).map(|(_, _, n)| (t.name.clone(), t.dims[1] as usize, t.dims[0] as usize, t.ggml_type, n)))
@@ -80,7 +89,7 @@ fn main() {
     let mut worst: Option<(String, usize)> = None;
     for (i, (n, r, c, ty, _)) in names.iter().enumerate() {
         let t = Instant::now();
-        let old = QMatrix::from_bytes(&ctx, &g.raw(n).expect("raw"), *ty, *r, *c).expect("packed");
+        let old = packed(&g, n, *ty, *r, *c);
         ready_copy += t.elapsed();
         for rows in [1usize, 16] {
             let x = Tensor::from_vec(&ctx, &input(rows, *c, i as u64 * 31 + rows as u64), &[rows, *c]);
@@ -112,7 +121,7 @@ fn main() {
         let big = names.iter().enumerate().filter(|(_, n)| n.3 == ty).max_by_key(|(_, n)| n.4).map(|(i, _)| i).unwrap();
         let (n, r, c, _, _) = &names[big];
         let (p, off, _) = g.tensor_file_range(n).unwrap();
-        let old = QMatrix::from_bytes(&ctx, &g.raw(n).unwrap(), ty, *r, *c).unwrap();
+        let old = packed(&g, n, ty, *r, *c);
         let copied = QFile::new_copied(&ctx, &map_of(&p), off, ty, *r, *c).unwrap();
         let x = Tensor::from_vec(&ctx, &input(1, *c, 7), &[1, *c]);
         let once = |f: &dyn Fn() -> Tensor| -> f64 { let t = Instant::now(); pollster::block_on(f().to_vec()); t.elapsed().as_secs_f64() * 1e3 };
@@ -138,7 +147,7 @@ fn main() {
 
     if let (Some(f0), Some(f1)) = (f0, f1) {
         // The copying path, all tensors held at once, for the memory comparison.
-        let all: Vec<QMatrix> = names.iter().map(|(n, r, c, ty, _)| QMatrix::from_bytes(&ctx, &g.raw(n).unwrap(), *ty, *r, *c).unwrap()).collect();
+        let all: Vec<QMatrix> = names.iter().map(|(n, r, c, ty, _)| packed(&g, n, *ty, *r, *c)).collect();
         let x1 = Tensor::from_vec(&ctx, &input(1, names[0].2, 1), &[1, names[0].2]);
         pollster::block_on(x1.matmul_q(&all[0]).to_vec());
         let f2 = footprint().unwrap_or(0);
