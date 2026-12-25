@@ -403,7 +403,15 @@ impl QFile {
         // pages were asked for first). A dense model uses its weights in the same order every token,
         // so the weight used after this one LAST time is the one to ask the system for now, while
         // this one computes. Asking is a hint: it moves no data here and changes no result.
-        // `FERRIC_FILE_NO_AHEAD` turns it off, for measuring what it is worth.
+        //
+        // ⛔ OFF UNLESS `FERRIC_FILE_AHEAD` IS SET: MEASURED, AND IT BOUGHT NOTHING. Ternary-Bonsai-2.5
+        // 27B (7.15 GB) on an M3 Ultra, every weight page pushed out, then the first token from the
+        // drive, two runs each way taken in turn: 1894 and 2095 ms without, 2580 and 2439 ms with.
+        // That first token reads 6.7 GB in about two seconds, which is the drive's own rate (the file
+        // was on an external volume): the drive was already the bound, and a hint adds no bandwidth.
+        // Kept because the case it is for was not the one measured: a machine short of memory in
+        // steady state, where each token re-reads part of the model and the read can hide behind
+        // the previous weight's compute.
         if ahead() {
             if fresh { self.map.will_need(self.off, self.len); }
             let next = holding(|h| {
@@ -450,7 +458,7 @@ impl QFile {
 
 fn ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FERRIC_FILE_NO_AHEAD").is_none())
+    *ON.get_or_init(|| std::env::var_os("FERRIC_FILE_AHEAD").is_some())
 }
 
 fn s_bytes(map: &FileMap, off: u64, len: usize) -> u64 { map.pages(off, len).1 as u64 }

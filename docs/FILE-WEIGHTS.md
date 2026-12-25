@@ -24,6 +24,7 @@ Every run compares each output **bit for bit** with the packed path
 | M3 Ultra, Metal | Qwen3-8B Q4_K_M (Q4_K, Q6_K) | 254 | 28,979,968 | 0 | 254 |
 | M3 Ultra, Metal | Ternary-Bonsai-2.5-27B Q2_0 | 402 | 74,732,544 | 0 | 402 |
 | M3 Ultra, Metal | Inkling-2-Mini UD-Q4_K_M (its Q8_0 matrices) | 146 | 11,273,856 | 0 | 146 |
+| M3 Ultra, Metal | Qwen4-35B-A3B UD-Q4_K_M, two files (F16, BF16, Q5_K, Q8_0 matrices) | 453 | 32,571,592 | 0 | 453 |
 | Ryzen AI Max+ 395, Vulkan | LFM3-1.7B Q8_0 | 154 | 12,049,328 | 0 | 0 (one copy) |
 | Ryzen AI Max+ 395, Vulkan | Ternary-Bonsai-2.5-27B Q2_0 | 402 | 74,732,544 | 0 | 0 (one copy) |
 | Ryzen AI Max+ 395, Vulkan | a 16-bit projector (F16) | 110 | 4,732,528 | 0 | 0 (one copy) |
@@ -53,8 +54,8 @@ refused twice (other programs were using it), so no figure here is a clean measu
 
 Formats with a file-backed kernel: F16, BF16, Q2_0 (one scale per 128), mainline Q2_0 (two scales
 per 128, the layout the Bonsai files use; this is the per-64-scale kernel the packed path does not
-have), Q4_K, Q5_K, Q6_K, Q8_0. **Q5_K has not met a real file yet.** Anything else takes the packed
-path, tensor by tensor, in the same model.
+have), Q4_K, Q5_K, Q6_K, Q8_0. Every one of them has been checked on a real file. Anything else takes
+the packed path, tensor by tensor, in the same model.
 
 ## Three findings that decide how to use it
 
@@ -70,6 +71,8 @@ kernel on the file's own pages):
 | Q8_0 | 1.210 ms | 1.451 ms | 1.463 ms |
 | mainline Q2_0 | 2.023 ms | 2.176 ms | 2.181 ms |
 | F16 (Vulkan) | 0.227 ms | 0.232 ms | 0.232 ms |
+| Q5_K | 1.417 ms | 1.443 ms | 1.473 ms |
+| BF16 | 0.329 ms | 0.346 ms | 0.348 ms |
 
 So adopted pages are as fast as an ordinary buffer, and the cost is in the block layout: about 8% on
 Q2_0, 12% on Q4_K, 20% on Q8_0, 40% on Q6_K, none on 16-bit.
@@ -94,6 +97,12 @@ touches its weights in the same order every token, so a least-recently-used rule
 span just before it is needed again. Measured that way first (1 GB bound on 4.68 GB): 6,547
 re-adoptions over 24 tokens and 838 ms a token against 33. Under the pinned prefix, the first spans
 adopted (three quarters of the bound) are never let go.
+
+The same on a recent model, Ternary-Bonsai-2.5-27B (7.15 GB of weights), four times over, tokens
+identical in every run: pushed out to 0.00–0.25 GB; the first token from the drive took 1.9–2.6 s (about
+the drive's own rate for 6.7 GB) and later tokens ran at the usual speed; held to 2 GB at once it ran at
+the same speed per token as unbounded (211–270 ms against 198–281 ms; the machine was busy and the
+spread between runs is larger than the difference).
 
 macOS note: `madvise(MADV_PAGEOUT)` is refused (ENOTSUP) and `MADV_DONTNEED` leaves the pages where
 they are; `msync(MS_INVALIDATE)` is the call that drops clean file pages.
@@ -130,5 +139,6 @@ leaves such a machine on the packed path, since there the packed kernels are the
 - The LFM and Gemma loaders are wired (`lfm2.rs`, `gemma4.rs`) and unverified end to end.
 - Prefill routes that the packed path has and this does not: the Metal-4 tensor-unit route and the
   fused gate|up kernels. File-backed projections of several tensors run one multiply per tensor.
-- Reading ahead for the next layer while the current one computes (`FileMap::will_need` exists and
-  nothing calls it yet).
+- Read-ahead for the next weight is written and OFF (`FERRIC_FILE_AHEAD`): measured on the first
+  token after a push-out, it bought nothing (1.9–2.1 s without, 2.4–2.6 s with). The drive was
+  already the bound. Its real case, a machine short of memory in steady state, was not measured.
