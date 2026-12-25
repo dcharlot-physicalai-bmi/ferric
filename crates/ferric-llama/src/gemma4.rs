@@ -298,6 +298,8 @@ impl Gemma4 {
         let qm = |name: &str| -> Result<QMatrix, String> {
             let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
             let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(m) = crate::qwen35::file_qm(ctx, g, name) { return Ok(m); }
             if QMatrix::block_bytes(ty).is_some() {
                 QMatrix::from_bytes(ctx, &g.raw(name)?, ty, rows, cols)
             } else {

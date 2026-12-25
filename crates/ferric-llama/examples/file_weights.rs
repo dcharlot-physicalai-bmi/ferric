@@ -85,20 +85,30 @@ fn main() {
     // ---- what it costs ----
     println!("\n  ready to run, all tensors:   copying {:>9.1} ms    file-backed {:>9.3} ms",
              ready_copy.as_secs_f64() * 1e3, ready_file.as_secs_f64() * 1e3);
-    let big = names.iter().enumerate().max_by_key(|(_, n)| n.4).map(|(i, _)| i).unwrap();
-    let (n, r, c, ty, _) = &names[big];
-    let old = QMatrix::from_bytes(&ctx, &g.raw(n).unwrap(), *ty, *r, *c).unwrap();
-    let x = Tensor::from_vec(&ctx, &input(1, *c, 7), &[1, *c]);
-    let time = |f: &dyn Fn() -> Tensor| -> f64 {
-        for _ in 0..5 { pollster::block_on(f().to_vec()); }
-        let mut v: Vec<f64> = (0..40).map(|_| { let t = Instant::now(); pollster::block_on(f().to_vec()); t.elapsed().as_secs_f64() * 1e3 }).collect();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        v[v.len() / 2]
-    };
-    let ms_old = time(&|| x.matmul_q(&old));
-    let ms_new = time(&|| x.matmul_q_file(&filed[big]));
-    println!("  one multiply, largest tensor ({n}, {r}x{c}), median of 40:   copying {ms_old:.3} ms    file-backed {ms_new:.3} ms");
-    drop(old);
+    // One multiply at decode shape, on the largest tensor of each format, three ways, taken in turn
+    // so that drift on a shared machine falls on all three alike:
+    //   packed     today's repacked buffers and kernel
+    //   file/copy  the file's block layout, bytes copied once into an ordinary buffer
+    //   file       the file's block layout on the file's own pages
+    // packed against file/copy is the cost of the layout; file/copy against file is the cost of the pages.
+    println!("  one multiply (1 row), largest tensor of each format, median of 60 taken in turn:");
+    let mut types: Vec<u32> = names.iter().map(|n| n.3).collect(); types.sort(); types.dedup();
+    for ty in types {
+        let big = names.iter().enumerate().filter(|(_, n)| n.3 == ty).max_by_key(|(_, n)| n.4).map(|(i, _)| i).unwrap();
+        let (n, r, c, _, _) = &names[big];
+        let (_, off, _) = g.tensor_file_range(n).unwrap();
+        let old = QMatrix::from_bytes(&ctx, &g.raw(n).unwrap(), ty, *r, *c).unwrap();
+        let copied = QFile::new_copied(&ctx, &map, off, ty, *r, *c).unwrap();
+        let x = Tensor::from_vec(&ctx, &input(1, *c, 7), &[1, *c]);
+        let once = |f: &dyn Fn() -> Tensor| -> f64 { let t = Instant::now(); pollster::block_on(f().to_vec()); t.elapsed().as_secs_f64() * 1e3 };
+        let (mut a, mut b, mut d) = (vec![], vec![], vec![]);
+        for i in 0..66 {
+            let (p, q, s) = (once(&|| x.matmul_q(&old)), once(&|| x.matmul_q_file(&copied)), once(&|| x.matmul_q_file(&filed[big])));
+            if i >= 6 { a.push(p); b.push(q); d.push(s); }
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(|p, q| p.partial_cmp(q).unwrap()); v[v.len() / 2] };
+        println!("    type {ty:>2}  {n} ({r}x{c}):   packed {:.3} ms    file/copy {:.3} ms    file {:.3} ms", med(&mut a), med(&mut b), med(&mut d));
+    }
 
     if let (Some(f0), Some(f1)) = (f0, f1) {
         // The copying path, all tensors held at once, for the memory comparison.

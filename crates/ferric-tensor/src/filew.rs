@@ -152,6 +152,13 @@ pub fn span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> Spa
     if std::env::var("FERRIC_FILE_ADOPT_VULKAN").is_ok() && std::env::var("FERRIC_FILE_COPY").is_err() {
         if let Some(s) = vulkan_span(ctx, map, off, len) { return s; }
     }
+    span_copied(ctx, map, off, len)
+}
+
+/// The same bytes as [`span`], always as ONE copy in an ordinary device buffer. This is what a
+/// fabric that cannot adopt host pages gets, and it lets a measurement separate the cost of the
+/// file's block layout from the cost of reading adopted pages.
+pub fn span_copied(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> Span {
     let mut bytes = map.bytes(off, len).to_vec();
     bytes.resize(len.div_ceil(4) * 4 + 4, 0); // one spare word: an off-grid read takes two halves
     let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -294,6 +301,12 @@ impl QFile {
         let (per, bytes) = crate::dtype::q_file_block(ggml_type)?;
         if cols % per != 0 { return None; }
         Some(QFile { ctx: ctx.clone(), span: span(ctx, map, off, rows * (cols / per) * bytes), ggml_type, rows, cols })
+    }
+    /// The same weight and kernel with the bytes copied once (see [`span_copied`]).
+    pub fn new_copied(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize) -> Option<QFile> {
+        let (per, bytes) = crate::dtype::q_file_block(ggml_type)?;
+        if cols % per != 0 { return None; }
+        Some(QFile { ctx: ctx.clone(), span: span_copied(ctx, map, off, rows * (cols / per) * bytes), ggml_type, rows, cols })
     }
     pub fn in_place(&self) -> bool { self.span.in_place }
     pub fn nbytes(&self) -> usize {

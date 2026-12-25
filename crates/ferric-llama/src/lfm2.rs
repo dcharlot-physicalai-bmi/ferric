@@ -262,6 +262,8 @@ impl Lfm2 {
         let qm = |name: &str| -> QMatrix {
             let t = g.tensor(name).unwrap_or_else(|| panic!("missing {name}"));
             let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(m) = crate::qwen35::file_qm(ctx, g, name) { return m; }
             if QMatrix::block_bytes(ty).is_some() {
                 QMatrix::from_bytes(ctx, &g.raw(name).unwrap(), ty, rows, cols).unwrap()
             } else {

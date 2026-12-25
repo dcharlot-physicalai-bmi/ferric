@@ -620,7 +620,7 @@ pub fn file_weights_page_out() -> bool {
 
 /// The tensor as a span of its file, or `None` to take the copying path.
 #[cfg(not(target_arch = "wasm32"))]
-fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric_tensor::QMatrix> {
+pub(crate) fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric_tensor::QMatrix> {
     use ferric_tensor::filew::{FileMap, QFile};
     if !file_backed(g, name) { return None; }
     let t = g.tensor(name)?;
