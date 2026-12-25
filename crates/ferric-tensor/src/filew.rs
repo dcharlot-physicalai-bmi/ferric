@@ -87,6 +87,23 @@ impl FileMap {
         #[cfg(not(unix))]
         { let _ = (off, len); }
     }
+    /// Ask the system to push a range out of memory now. The pages stay valid: the next touch
+    /// reads them back from the file. For showing that the weights do not need to be in memory, and
+    /// for giving memory back between uses. Returns whether the system took the request.
+    pub fn page_out(&self, off: u64, len: usize) -> bool {
+        #[cfg(unix)]
+        {
+            // MADV_PAGEOUT: 10 on macOS, 21 on Linux. Not in every libc release, so named here.
+            #[cfg(target_os = "macos")] const PAGEOUT: libc::c_int = 10;
+            #[cfg(not(target_os = "macos"))] const PAGEOUT: libc::c_int = 21;
+            let (s, n) = self.pages(off, len);
+            let p = unsafe { self.ptr.add(s) } as *mut libc::c_void;
+            if unsafe { libc::madvise(p, n, PAGEOUT) } == 0 { return true; }
+            return unsafe { libc::madvise(p, n, libc::MADV_DONTNEED) } == 0;
+        }
+        #[cfg(not(unix))]
+        { let _ = (off, len); false }
+    }
     /// Bytes of a range that are in memory right now. Reporting only: nothing may branch on it.
     pub fn resident(&self, off: u64, len: usize) -> usize {
         #[cfg(unix)]

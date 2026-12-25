@@ -599,6 +599,25 @@ pub(crate) fn file_backed(g: &impl GgufSource, name: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn file_backed(_g: &impl GgufSource, _name: &str) -> bool { false }
 
+/// One mapping per file for the life of the process: every weight of a model shares it.
+#[cfg(not(target_arch = "wasm32"))]
+static FILE_MAPS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<ferric_tensor::filew::FileMap>)>> = std::sync::Mutex::new(Vec::new());
+
+/// `(bytes in memory right now, bytes mapped)` over every model file serving weights. Reporting only.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_weights_resident() -> (usize, usize) {
+    let maps = FILE_MAPS.lock().unwrap();
+    maps.iter().fold((0, 0), |(r, t), (_, m)| (r + m.resident(0, m.len()), t + m.len()))
+}
+
+/// Ask the system to push every file-backed weight out of memory. They stay usable: the next
+/// multiply reads what it touches back from the drive. Returns whether every request was taken.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_weights_page_out() -> bool {
+    let maps = FILE_MAPS.lock().unwrap();
+    maps.iter().all(|(_, m)| m.page_out(0, m.len()))
+}
+
 /// The tensor as a span of its file, or `None` to take the copying path.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric_tensor::QMatrix> {
@@ -607,10 +626,8 @@ fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric
     let t = g.tensor(name)?;
     let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
     let (path, off, _) = g.tensor_file_range(name)?;
-    // One mapping per file for the life of the process: every weight of a model shares it.
-    static MAPS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<FileMap>)>> = std::sync::Mutex::new(Vec::new());
     let map = {
-        let mut maps = MAPS.lock().ok()?;
+        let mut maps = FILE_MAPS.lock().ok()?;
         match maps.iter().find(|(p, _)| *p == path) {
             Some((_, m)) => m.clone(),
             None => { let m = FileMap::open(&path).ok()?; maps.push((path, m.clone())); m }
