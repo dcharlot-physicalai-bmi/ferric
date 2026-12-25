@@ -441,14 +441,18 @@ impl Tensor {
         let out = empty(&self.ctx, rows * w.rows);
         let (buf, base, _) = w.hold();
         // Whole-word blocks index by word, the others by byte (see `q_file_plan`).
-        let base = if matches!(w.ggml_type, 12 | 13) { base / 4 } else { base };
+        let base = if matches!(w.ggml_type, 1 | 30 | 12 | 13) { base / 4 } else { base };
         let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, w.ggml_type, rows, w.rows, inn, base);
         // The file buffer is bound at both weight slots; the kernel finds header and codes inside
         // the one block. The bind group keeps the buffer alive until the dispatch has run, so a
         // span let go right after this call is still read correctly.
-        run(&w.ctx, &src, label,
-            &[x.buf.as_ref(), buf.as_ref(), buf.as_ref(), &out,
-              &unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs, base, 0, 0, 0])], grid);
+        let info = unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs, base, 0, 0, 0]);
+        if matches!(w.ggml_type, 1 | 30) {
+            // The 16-bit kernels have one weight slot.
+            run(&w.ctx, &src, label, &[x.buf.as_ref(), buf.as_ref(), &out, &info], grid);
+        } else {
+            run(&w.ctx, &src, label, &[x.buf.as_ref(), buf.as_ref(), buf.as_ref(), &out, &info], grid);
+        }
         Tensor::from_parts(&self.ctx, out, vec![rows, w.rows])
     }
 }

@@ -50,7 +50,7 @@ fn main() {
     };
     let map = map_of(std::path::Path::new(path));
 
-    let per = |ty: u32| -> usize { match ty { 8 => 32, 42 | 2042 => 128, _ => 256 } };
+    let per = |ty: u32| -> usize { match ty { 1 | 30 => 4, 8 => 32, 42 | 2042 => 128, _ => 256 } };
     // Today's path for a tensor: the packed buffers, through the lossless carrier where the format
     // has no packed kernel of its own (mainline Q2_0 rides the group-128 one).
     let packed = |g: &GgufFile, n: &str, ty: u32, r: usize, c: usize| -> QMatrix {

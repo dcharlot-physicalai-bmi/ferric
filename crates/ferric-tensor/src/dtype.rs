@@ -7044,6 +7044,8 @@ impl Tensor {
 /// (`crate::filew::QFile`), or `None` for a format that still takes the copying path.
 pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
     match ggml_type {
+        // F16 / BF16: the file's little-endian pairs ARE the words the 16-bit kernel reads.
+        1 | 30 if std::env::var("FERRIC_HALF_DENSE").is_err() => Some((4, 8)),
         8 => Some((32, 34)),    // Q8_0
         12 => Some((256, 144)), // Q4_K
         13 => Some((256, 176)), // Q5_K
@@ -7166,6 +7168,30 @@ pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: us
             let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
             (grid, rs, src, label)
         }
+        1 | 30 => {
+            // 16-bit weights: the packed kernel already reads the file's own words, so the only
+            // change is where a row starts. FOUR bindings (x, w, out, info), not five.
+            let unpack = if ggml_type == 30 { "return vec2<f32>(bitcast<f32>(word << 16u), bitcast<f32>(word & 0xffff0000u));" }
+                         else { "return unpack2x16float(word);" };
+            let bf = ggml_type == 30;
+            let ((grid, rs), wgsl, label) = if half_tiled(rows) {
+                let threads = w_rows * rows.div_ceil(8);
+                let wg = threads.div_ceil(64); let gw = wg.min(32768);
+                ((((gw as u32), wg.div_ceil(gw) as u32, 1u32), (gw * 64) as u32), MATMUL_HALF_TILED_WGSL,
+                 if bf { "matmul_half_rt8_bf16_file" } else { "matmul_half_rt8_f16_file" })
+            } else if split {
+                let gw = n.min(32768);
+                ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_HALF_SPLITK_WGSL,
+                 if bf { "matmul_half_splitk_bf16_file" } else { "matmul_half_splitk_f16_file" })
+            } else {
+                (flat_grid(), MATMUL_HALF_FLAT_WGSL, if bf { "matmul_half_flat_bf16_file" } else { "matmul_half_flat_f16_file" })
+            };
+            let src = wgsl.replace("info: vec4<u32>;", "info:   vec4<u32>;");
+            let src = two(src);
+            let src = if half_tiled(rows) { swap(src, "let wrow = o * (k / 2u);", "let wrow = info[1].x + o * (k / 2u);") }
+                      else { swap(src, "let wrow = o * (in_dim / 2u);", "let wrow = info[1].x + o * (in_dim / 2u);") };
+            (grid, rs, src.replace("UNPACK", unpack), label)
+        }
         2042 => {
             // Mainline Q2_0 as the file stores it: per 128 inputs, two 18-byte blocks of 64 (f16 scale,
             // then 16 bytes of codes). The packed path carries these at group 128 by a transcode that
@@ -7206,8 +7232,9 @@ pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: us
     //   const  write the offset into the kernel text (one pipeline per distinct offset)
     let src = match std::env::var("FERRIC_FILE_VARIANT").as_deref() {
         Ok("hoist") => {
-            let s = src.replace("info[1].x", "fbase");
-            swap(s, "let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
+            if src.contains("let in_dim = info[0].z;") {
+                src.replace("info[1].x", "fbase").replace("let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
+            } else { src }
         }
         Ok("const") => src.replace("info[1].x", &format!("{base}u")),
         _ => src,
