@@ -73,8 +73,7 @@ async fn run() {
     // A Metal buffer over file pages keeps them in memory while it lives, so first let the
     // buffers go (they are re-adopted on the next use), then ask for the pages back.
     let (held_before, _) = ferric_tensor::filew::held();
-    ferric_tensor::filew::release_all();
-    ferric_tensor::device_sync(&ctx);
+    ferric_tensor::filew::release_all(&ctx);
     println!("  device buffers let go: {:.2} GB were held", gb(held_before as usize));
     let took = file_weights_page_out();
     // The push is a request; give the system a moment, then read what it actually did.
@@ -87,7 +86,7 @@ async fn run() {
     // The same again under a bound: at most `budget` of weights held as device buffers at once.
     let budget: u64 = std::env::var("EVICT_BUDGET_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(1024);
     ferric_tensor::filew::set_budget(Some(budget << 20));
-    ferric_tensor::filew::release_all();
+    ferric_tensor::filew::release_all(&ctx);
     let d = generate("run 4, bounded          ").await;
     let (held_now, let_go) = ferric_tensor::filew::held();
     println!("  bound {budget} MB: held now {:.2} GB; spans let go and re-adopted so far: {let_go}", gb(held_now as usize));

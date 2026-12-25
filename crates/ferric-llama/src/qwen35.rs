@@ -581,11 +581,33 @@ pub(crate) fn f32t(ctx: &Arc<Context>, g: &impl GgufSource, name: &str, shape: &
     Ok(Tensor::from_vec(ctx, &g.dequant(name)?, shape))
 }
 
-/// **`FERRIC_FILE_WEIGHTS`**: weights are spans of the mapped model file, not copies of it
-/// (`ferric_tensor::filew`). Opt-in while it is being measured. Read once.
-pub(crate) fn file_weights() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FERRIC_FILE_WEIGHTS").is_some())
+/// **File-backed weights**: weights are spans of the mapped model file, not copies of it
+/// (`ferric_tensor::filew`). Set by [`set_file_weights`] or by `FERRIC_FILE_WEIGHTS`:
+/// `1`/`on` everywhere, `auto` only where the fabric adopts the file's pages in place (today:
+/// Metal), anything else or unset: off. On a fabric that cannot adopt, `on` still works and takes
+/// one copy; `auto` leaves such a fabric on the packed path, which is faster there.
+pub fn file_weights() -> bool {
+    match FILE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = match std::env::var("FERRIC_FILE_WEIGHTS").as_deref() {
+                Ok("auto") => cfg!(target_os = "macos"),
+                Ok("") | Ok("0") | Ok("off") | Err(_) => false,
+                Ok(_) => true,
+            };
+            FILE_MODE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+static FILE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turn file-backed weights on or off for models loaded from now on (see [`file_weights`]).
+/// `"auto"` means on only where pages are adopted in place.
+pub fn set_file_weights(mode: &str) {
+    let on = match mode { "auto" => cfg!(target_os = "macos"), "" | "0" | "off" => false, _ => true };
+    FILE_MODE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether `name` can be served from the file itself: the mode is on, the source knows where the

@@ -7048,6 +7048,7 @@ pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
         12 => Some((256, 144)), // Q4_K
         13 => Some((256, 176)), // Q5_K
         14 => Some((256, 210)), // Q6_K
+        42 => Some((128, 34)),  // Q2_0 (ternary)
         _ => None,
     }
 }
@@ -7083,7 +7084,7 @@ fn scb(ab: u32, i: u32) -> f32 { let b = ab8(ab + 192u + i); return f32(i32(b <<
 /// Derived from the existing kernel text by replacement, and every replacement is asserted to have
 /// happened: a kernel edit that renames an index must fail here, not silently read the wrong words.
 /// Sums are formed in the same order as the copying kernel, so results are bit-identical to it.
-pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
     -> ((u32, u32, u32), u32, String, &'static str) {
     let n = rows * w_rows;
     let split = q2_0_split_k(rows, w_rows, inn);
@@ -7149,7 +7150,34 @@ pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: us
             let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
             (grid, rs, src, label)
         }
+        42 => {
+            // A Q2_0 block in the file: the f16 scale, then 32 bytes holding 128 two-bit codes.
+            // The row-major shells only: the output-major (`trans`) layout is a repack by definition.
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q2_0_SPLITK_WGSL, "matmul_q2_0_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q2_0_FLAT_WGSL, "matmul_q2_0_flat_file") };
+            // The two shells declare `info` with different spacing before the comment.
+            let src = wgsl.replace("info:   vec4<u32>;  //", "info:   vec4<u32>; //").replace("info:   vec4<u32>;   //", "info:   vec4<u32>; //");
+            let src = two(src);
+            let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 34u;");
+            let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", "let d = unpack2x16float((scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu).x;");
+            let src = if split { swap(src, "let word = codes[wbase + w];", "let word = fuw(bp + 2u + (w & 7u) * 4u);") }
+                      else { swap(src, "let word = codes[cbase + w];", "let word = fuw(bp + 2u + w * 4u);") };
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
         other => panic!("no file-backed kernel for ggml type {other}"),
+    };
+    // Measurement arms for the cost of the file layout (`FERRIC_FILE_VARIANT`, read per call so one
+    // process can time them in turn). Same arithmetic in every arm.
+    //   hoist  read the offset once at the top of the kernel instead of once per block
+    //   const  write the offset into the kernel text (one pipeline per distinct offset)
+    let src = match std::env::var("FERRIC_FILE_VARIANT").as_deref() {
+        Ok("hoist") => {
+            let s = src.replace("info[1].x", "fbase");
+            swap(s, "let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
+        }
+        Ok("const") => src.replace("info[1].x", &format!("{base}u")),
+        _ => src,
     };
     let src = if use_subgroup(ctx) { sg_reduce(&src) } else { src };
     (grid, rs, src, label)

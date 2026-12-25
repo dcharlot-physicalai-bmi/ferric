@@ -2,7 +2,7 @@
 //!
 //!     cargo run --release -p ferric-llama --example file_weights -- <model.gguf> [max tensors]
 //!
-//! For every matrix in the file whose format has a file-backed kernel (Q4_K, Q5_K, Q6_K, Q8_0) it builds the weight both ways — today's
+//! For every matrix in the file whose format has a file-backed kernel (Q2_0, Q4_K, Q5_K, Q6_K, Q8_0) it builds the weight both ways — today's
 //! read → repack → upload (`QMatrix::from_bytes`) and the file's own pages
 //! (`filew::QFile`) — multiplies the same input through both at decode shape (1 row) and a prefill
 //! shape (16 rows), and compares every output **bit for bit**. Then it reports what each way costs:
@@ -33,9 +33,15 @@ fn main() {
     let max: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("no device"));
     let g = GgufFile::open(path).expect("open gguf");
-    let map = FileMap::open(path).expect("map file");
+    // One mapping per FILE: a sharded model keeps its tensors in several.
+    let mut maps: Vec<(std::path::PathBuf, Arc<FileMap>)> = Vec::new();
+    let mut map_of = |p: &std::path::Path| -> Arc<FileMap> {
+        if let Some((_, m)) = maps.iter().find(|(q, _)| q == p) { return m.clone(); }
+        let m = FileMap::open(p).expect("map file"); maps.push((p.to_path_buf(), m.clone())); m
+    };
+    let map = map_of(std::path::Path::new(path));
 
-    let per = |ty: u32| -> usize { if ty == 8 { 32 } else { 256 } };
+    let per = |ty: u32| -> usize { match ty { 8 => 32, 42 => 128, _ => 256 } };
     let names: Vec<(String, usize, usize, u32, u64)> = g.tensors.iter()
         .filter(|t| QFile::supports(t.ggml_type) && t.dims.len() == 2 && t.dims[0] as usize % per(t.ggml_type) == 0)
         .filter_map(|t| g.tensor_file_range(&t.name).map(|(_, _, n)| (t.name.clone(), t.dims[1] as usize, t.dims[0] as usize, t.ggml_type, n)))
@@ -53,8 +59,8 @@ fn main() {
     // ---- file-backed: make every weight ready, and keep them all ----
     let t = Instant::now();
     let filed: Vec<QFile> = names.iter().map(|(n, r, c, ty, _)| {
-        let (_, off, _) = g.tensor_file_range(n).expect("file range");
-        QFile::new(&ctx, &map, off, *ty, *r, *c).expect("supported")
+        let (p, off, _) = g.tensor_file_range(n).expect("file range");
+        QFile::new(&ctx, &map_of(&p), off, *ty, *r, *c).expect("supported")
     }).collect();
     let ready_file = t.elapsed();
     let in_place = filed.iter().filter(|w| w.in_place()).count();
@@ -96,18 +102,29 @@ fn main() {
     for ty in types {
         let big = names.iter().enumerate().filter(|(_, n)| n.3 == ty).max_by_key(|(_, n)| n.4).map(|(i, _)| i).unwrap();
         let (n, r, c, _, _) = &names[big];
-        let (_, off, _) = g.tensor_file_range(n).unwrap();
+        let (p, off, _) = g.tensor_file_range(n).unwrap();
         let old = QMatrix::from_bytes(&ctx, &g.raw(n).unwrap(), ty, *r, *c).unwrap();
-        let copied = QFile::new_copied(&ctx, &map, off, ty, *r, *c).unwrap();
+        let copied = QFile::new_copied(&ctx, &map_of(&p), off, ty, *r, *c).unwrap();
         let x = Tensor::from_vec(&ctx, &input(1, *c, 7), &[1, *c]);
         let once = |f: &dyn Fn() -> Tensor| -> f64 { let t = Instant::now(); pollster::block_on(f().to_vec()); t.elapsed().as_secs_f64() * 1e3 };
-        let (mut a, mut b, mut d) = (vec![], vec![], vec![]);
+        // Two more arms on the file's own pages, for where the layout's cost comes from: the offset
+        // read once per kernel instead of once per block (`hoist`), and written into the kernel
+        // text (`const`). The switch is read at each multiply; nothing else runs in this process.
+        let arm = |v: &str, f: &dyn Fn() -> Tensor| -> f64 {
+            unsafe { if v.is_empty() { std::env::remove_var("FERRIC_FILE_VARIANT") } else { std::env::set_var("FERRIC_FILE_VARIANT", v) } };
+            let t = once(f);
+            unsafe { std::env::remove_var("FERRIC_FILE_VARIANT") };
+            t
+        };
+        let (mut a, mut b, mut d, mut h, mut k) = (vec![], vec![], vec![], vec![], vec![]);
         for i in 0..66 {
             let (p, q, s) = (once(&|| x.matmul_q(&old)), once(&|| x.matmul_q_file(&copied)), once(&|| x.matmul_q_file(&filed[big])));
-            if i >= 6 { a.push(p); b.push(q); d.push(s); }
+            let (hh, kk) = (arm("hoist", &|| x.matmul_q_file(&filed[big])), arm("const", &|| x.matmul_q_file(&filed[big])));
+            if i >= 6 { a.push(p); b.push(q); d.push(s); h.push(hh); k.push(kk); }
         }
         let med = |v: &mut Vec<f64>| { v.sort_by(|p, q| p.partial_cmp(q).unwrap()); v[v.len() / 2] };
-        println!("    type {ty:>2}  {n} ({r}x{c}):   packed {:.3} ms    file/copy {:.3} ms    file {:.3} ms", med(&mut a), med(&mut b), med(&mut d));
+        println!("    type {ty:>2}  {n} ({r}x{c}):   packed {:.3} ms    file/copy {:.3} ms    file {:.3} ms    file+hoist {:.3} ms    file+const {:.3} ms",
+                 med(&mut a), med(&mut b), med(&mut d), med(&mut h), med(&mut k));
     }
 
     if let (Some(f0), Some(f1)) = (f0, f1) {
@@ -121,8 +138,8 @@ fn main() {
         println!("    copying, all tensors held:      {:>10.1} MB   (on top of the above)", mb(f2.saturating_sub(f1)));
     }
     let res: usize = names.iter().map(|n| {
-        let (_, off, len) = g.tensor_file_range(&n.0).unwrap();
-        map.resident(off, len as usize)
+        let (p, off, len) = g.tensor_file_range(&n.0).unwrap();
+        map_of(&p).resident(off, len as usize)
     }).sum();
     println!("  weight pages in memory right now (the system may drop them at will): {:.1} MB of {:.1} MB", mb(res as u64), mb(total));
 

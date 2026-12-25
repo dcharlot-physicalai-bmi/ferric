@@ -297,12 +297,22 @@ fn vulkan_span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> 
 // lives, its pages are pinned.
 //
 // Making a buffer costs microseconds and moves no data (254 of them: 1.3 ms). So the way to bound
-// memory is to bound which buffers are alive: past a budget, the least recently used spans are let
-// go, and their pages handed back. The next multiply on one re-adopts it and the system reads from
-// the drive whatever it no longer has. Where the bytes were served from changes time, never results.
+// memory is to bound which buffers are alive. Where the bytes were served from changes time, never
+// results.
+//
+// ⭐ THE POLICY IS A PINNED PREFIX PLUS A RING, NOT AN LRU, for the reason `ferric-tier` gives: a
+// dense model touches its weights in the same order every token, so with less room than weights a
+// least-recently-used rule lets go of each span just before it is needed again and EVERY use
+// re-adopts. Measured that way first (1 GB bound on 4.68 GB): 6,547 re-adoptions over 24 tokens,
+// 838 ms a token against 33. So the first spans adopted, up to three quarters of the bound, are
+// kept for good, and only the rest pass through the remaining quarter, oldest out first.
+//
+// Letting a span go does not ask for its pages back: the buffer may still be read by commands in
+// flight, and once it is gone the pages are ordinary file cache that the system reclaims when it
+// needs room, which is the system's decision to make. [`release_all`] is the explicit hand-back.
 
 type Slot = Arc<std::sync::Mutex<Option<Span>>>;
-struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, last: u64 }
+struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, born: u64, pinned: bool }
 #[derive(Default)]
 struct Holding { clock: u64, bytes: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64 }
 static HOLDING: std::sync::Mutex<Option<Holding>> = std::sync::Mutex::new(None);
@@ -326,17 +336,18 @@ pub fn set_budget(bytes: Option<u64>) { holding(|h| { h.budget_read = true; h.bu
 /// `(bytes held as device buffers now, spans let go so far)`. Reporting only.
 pub fn held() -> (u64, u64) { holding(|h| (h.bytes, h.releases)) }
 
-/// Let go of every held span and hand its pages back to the system. Weights stay usable.
-pub fn release_all() {
+/// Let go of every held span, wait for the device to finish with them, and hand their pages back
+/// to the system. Weights stay usable: the next multiply re-adopts what it needs.
+pub fn release_all(ctx: &Context) {
     let all: Vec<Held> = holding(|h| { h.bytes = 0; h.releases += h.held.len() as u64; h.held.drain().map(|(_, v)| v).collect() });
-    for v in all { let_go(v); }
+    for v in &all { let_go(v); }
+    // A buffer still pins its pages until the device has destroyed it, so wait before asking.
+    crate::device_sync(ctx);
+    for v in &all { v.map.page_out(v.off, v.len); }
 }
 
-fn let_go(v: Held) {
+fn let_go(v: &Held) {
     if let Some(slot) = v.slot.upgrade() { *slot.lock().unwrap_or_else(|e| e.into_inner()) = None; }
-    // The buffer is gone (or going, once commands in flight finish); the pages are plain file
-    // cache again and this hands them back now rather than when the system gets short.
-    v.map.page_out(v.off, v.len);
 }
 
 /// A quantized weight matrix read where the file stores it, in the file's own block layout.
@@ -386,18 +397,18 @@ impl QFile {
         let out = (s.buf.clone(), s.base, s.in_place);
         drop(slot);
         let over: Vec<Held> = holding(|h| {
+            if !fresh { return Vec::new(); }
             h.clock += 1;
-            let now = h.clock;
-            if fresh {
-                let bytes = s_bytes(&self.map, self.off, self.len);
-                h.bytes += bytes;
-                h.held.insert(self.id, Held { slot: Arc::downgrade(&self.slot), map: self.map.clone(), off: self.off, len: self.len, bytes, last: now });
-            } else if let Some(v) = h.held.get_mut(&self.id) { v.last = now; }
+            let bytes = s_bytes(&self.map, self.off, self.len);
+            h.bytes += bytes;
+            // Kept for good while the total stays inside three quarters of the bound.
+            let pinned = h.budget.is_none_or(|b| h.bytes <= b / 4 * 3);
+            h.held.insert(self.id, Held { slot: Arc::downgrade(&self.slot), map: self.map.clone(), off: self.off, len: self.len, bytes, born: h.clock, pinned });
             let mut gone = Vec::new();
             if let Some(budget) = h.budget {
                 while h.bytes > budget {
-                    // Oldest first, never the one being used now.
-                    let Some(id) = h.held.iter().filter(|(k, _)| **k != self.id).min_by_key(|(_, v)| v.last).map(|(k, _)| *k) else { break };
+                    // Oldest of the ring first; never a pinned span, never the one being used now.
+                    let Some(id) = h.held.iter().filter(|(k, v)| **k != self.id && !v.pinned).min_by_key(|(_, v)| v.born).map(|(k, _)| *k) else { break };
                     let v = h.held.remove(&id).expect("just found");
                     h.bytes -= v.bytes; h.releases += 1;
                     gone.push(v);
@@ -405,7 +416,7 @@ impl QFile {
             }
             gone
         });
-        for v in over { let_go(v); }
+        for v in &over { let_go(v); }
         out
     }
     pub fn in_place(&self) -> bool { self.hold().2 }
@@ -428,10 +439,10 @@ impl Tensor {
         let (rows, inn) = (x.shape[0], x.shape[1]);
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
-        let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, w.ggml_type, rows, w.rows, inn);
         let (buf, base, _) = w.hold();
         // Whole-word blocks index by word, the others by byte (see `q_file_plan`).
         let base = if matches!(w.ggml_type, 12 | 13) { base / 4 } else { base };
+        let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, w.ggml_type, rows, w.rows, inn, base);
         // The file buffer is bound at both weight slots; the kernel finds header and codes inside
         // the one block. The bind group keeps the buffer alive until the dispatch has run, so a
         // span let go right after this call is still read correctly.

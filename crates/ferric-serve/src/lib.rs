@@ -1634,6 +1634,19 @@ pub fn run() {
             // FIXME: Audit that the environment access only happens in single-threaded code.
             // `--ctx-size N` (llama.cpp's -c): every model's context, at most its trained length.
             // FIXME: Audit that the environment access only happens in single-threaded code.
+            // Weights as spans of the model file instead of copies of it (ferric-tensor `filew`):
+            // `--file-weights` = auto (on where the file's pages are adopted in place), or
+            // `--file-weights on|off|auto`. `--file-budget-mb N` bounds what is held at once.
+            "--file-weights" => {
+                match args.get(i + 1).map(|s| s.as_str()) {
+                    Some(m @ ("on" | "off" | "auto")) => { ferric_llama::qwen35::set_file_weights(m); i += 2; }
+                    _ => { ferric_llama::qwen35::set_file_weights("auto"); i += 1; }
+                }
+            }
+            "--file-budget-mb" => {
+                if let Some(mb) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) { ferric_tensor::filew::set_budget(Some(mb << 20)); }
+                i += 2;
+            }
             "--ctx-size" | "-c" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_CTX_SIZE", v) }; } i += 2; }
             "--reasoning-budget" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_REASONING_BUDGET", v) }; } i += 2; }
             "--reasoning-budget-message" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_REASONING_BUDGET_MESSAGE", v) }; } i += 2; }
