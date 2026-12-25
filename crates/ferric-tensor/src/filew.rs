@@ -93,13 +93,18 @@ impl FileMap {
     pub fn page_out(&self, off: u64, len: usize) -> bool {
         #[cfg(unix)]
         {
-            // MADV_PAGEOUT: 10 on macOS, 21 on Linux. Not in every libc release, so named here.
-            #[cfg(target_os = "macos")] const PAGEOUT: libc::c_int = 10;
-            #[cfg(not(target_os = "macos"))] const PAGEOUT: libc::c_int = 21;
             let (s, n) = self.pages(off, len);
             let p = unsafe { self.ptr.add(s) } as *mut libc::c_void;
-            if unsafe { libc::madvise(p, n, PAGEOUT) } == 0 { return true; }
-            return unsafe { libc::madvise(p, n, libc::MADV_DONTNEED) } == 0;
+            // macOS refuses MADV_PAGEOUT (ENOTSUP) and MADV_DONTNEED leaves the pages where they are
+            // (probed 2026-12-25, macOS 27); `msync(MS_INVALIDATE)` is the call that drops clean
+            // file pages there. Linux takes MADV_PAGEOUT (21; not in every libc release).
+            #[cfg(target_os = "macos")]
+            { return unsafe { libc::msync(p, n, libc::MS_INVALIDATE) } == 0; }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if unsafe { libc::madvise(p, n, 21) } == 0 { return true; }
+                return unsafe { libc::madvise(p, n, libc::MADV_DONTNEED) } == 0;
+            }
         }
         #[cfg(not(unix))]
         { let _ = (off, len); false }
