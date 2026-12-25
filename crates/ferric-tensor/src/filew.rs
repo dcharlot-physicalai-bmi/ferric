@@ -416,6 +416,13 @@ impl QFile {
             }
             gone
         });
+        // `FERRIC_FILE_STATS`: a line on stderr now and then, for a run that wants to see the bound work.
+        if !over.is_empty() && std::env::var_os("FERRIC_FILE_STATS").is_some() {
+            let (bytes, let_go_n, spans) = holding(|h| (h.bytes, h.releases, h.held.len()));
+            if let_go_n % 256 < over.len() as u64 {
+                eprintln!("  file weights: {:.2} GB held in {spans} spans; {let_go_n} let go and re-adopted so far", bytes as f64 / (1u64 << 30) as f64);
+            }
+        }
         for v in &over { let_go(v); }
         out
     }
