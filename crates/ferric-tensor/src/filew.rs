@@ -288,10 +288,66 @@ fn vulkan_span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> 
     Some(Span { buf: Arc::new(buf), base: (off as usize - start) as u32, in_place: true })
 }
 
+// ---- holding: which spans are held as device buffers right now ----
+//
+// ⭐ MEASURED 2026-12-25 (M3 Ultra, macOS 27, Qwen3-8B Q4_K_M): a Metal buffer that adopts file
+// pages KEEPS THEM IN MEMORY once a kernel has read it. With all 254 buffers alive, asking the system
+// to drop the file's pages released 0.33 GB of 4.68 GB. So "the weights are only file pages" is true
+// for what the process is charged, and NOT yet true for what the machine must hold: while a buffer
+// lives, its pages are pinned.
+//
+// Making a buffer costs microseconds and moves no data (254 of them: 1.3 ms). So the way to bound
+// memory is to bound which buffers are alive: past a budget, the least recently used spans are let
+// go, and their pages handed back. The next multiply on one re-adopts it and the system reads from
+// the drive whatever it no longer has. Where the bytes were served from changes time, never results.
+
+type Slot = Arc<std::sync::Mutex<Option<Span>>>;
+struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, last: u64 }
+#[derive(Default)]
+struct Holding { clock: u64, bytes: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64 }
+static HOLDING: std::sync::Mutex<Option<Holding>> = std::sync::Mutex::new(None);
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn holding<R>(f: impl FnOnce(&mut Holding) -> R) -> R {
+    let mut g = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
+    let h = g.get_or_insert_with(Holding::default);
+    if !h.budget_read {
+        h.budget_read = true;
+        h.budget = std::env::var("FERRIC_FILE_BUDGET_MB").ok().and_then(|s| s.parse::<u64>().ok()).map(|mb| mb << 20);
+    }
+    f(h)
+}
+
+/// Bound the bytes of file-backed weights held as device buffers (`None`: no bound). Also settable
+/// once from `FERRIC_FILE_BUDGET_MB`. A weight in use is never let go, so the working set of one
+/// multiply always fits whatever the bound.
+pub fn set_budget(bytes: Option<u64>) { holding(|h| { h.budget_read = true; h.budget = bytes; }); }
+
+/// `(bytes held as device buffers now, spans let go so far)`. Reporting only.
+pub fn held() -> (u64, u64) { holding(|h| (h.bytes, h.releases)) }
+
+/// Let go of every held span and hand its pages back to the system. Weights stay usable.
+pub fn release_all() {
+    let all: Vec<Held> = holding(|h| { h.bytes = 0; h.releases += h.held.len() as u64; h.held.drain().map(|(_, v)| v).collect() });
+    for v in all { let_go(v); }
+}
+
+fn let_go(v: Held) {
+    if let Some(slot) = v.slot.upgrade() { *slot.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+    // The buffer is gone (or going, once commands in flight finish); the pages are plain file
+    // cache again and this hands them back now rather than when the system gets short.
+    v.map.page_out(v.off, v.len);
+}
+
 /// A quantized weight matrix read where the file stores it, in the file's own block layout.
 pub struct QFile {
     ctx: Arc<Context>,
-    span: Span,
+    map: Arc<FileMap>,
+    off: u64,
+    len: usize,
+    copied: bool,
+    slot: Slot,
+    id: u64,
     ggml_type: u32,
     pub rows: usize,
     pub cols: usize,
@@ -301,22 +357,66 @@ impl QFile {
     /// Whether `ggml_type` has a file-backed kernel. Others still take the copying path.
     pub fn supports(ggml_type: u32) -> bool { crate::dtype::q_file_block(ggml_type).is_some() }
 
-    /// `off` is the tensor's absolute offset in the file (`GgufSource::tensor_file_range`).
-    pub fn new(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize) -> Option<QFile> {
+    fn make(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize, copied: bool) -> Option<QFile> {
         let (per, bytes) = crate::dtype::q_file_block(ggml_type)?;
         if cols % per != 0 { return None; }
-        Some(QFile { ctx: ctx.clone(), span: span(ctx, map, off, rows * (cols / per) * bytes), ggml_type, rows, cols })
+        Some(QFile { ctx: ctx.clone(), map: map.clone(), off, len: rows * (cols / per) * bytes, copied,
+                     slot: Arc::new(std::sync::Mutex::new(None)),
+                     id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ggml_type, rows, cols })
+    }
+    /// `off` is the tensor's absolute offset in the file (`GgufSource::tensor_file_range`). Nothing
+    /// is adopted until the first multiply.
+    pub fn new(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize) -> Option<QFile> {
+        Self::make(ctx, map, off, ggml_type, rows, cols, false)
     }
     /// The same weight and kernel with the bytes copied once (see [`span_copied`]).
     pub fn new_copied(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize) -> Option<QFile> {
-        let (per, bytes) = crate::dtype::q_file_block(ggml_type)?;
-        if cols % per != 0 { return None; }
-        Some(QFile { ctx: ctx.clone(), span: span_copied(ctx, map, off, rows * (cols / per) * bytes), ggml_type, rows, cols })
+        Self::make(ctx, map, off, ggml_type, rows, cols, true)
     }
-    pub fn in_place(&self) -> bool { self.span.in_place }
-    pub fn nbytes(&self) -> usize {
-        let (per, bytes) = crate::dtype::q_file_block(self.ggml_type).expect("built from a supported type");
-        self.rows * (self.cols / per) * bytes
+    /// The device buffer for this weight, adopting it if it is not held, and letting older spans go
+    /// if that puts the total past the budget. Returns `(buffer, byte offset inside it, in place)`.
+    fn hold(&self) -> (Arc<wgpu::Buffer>, u32, bool) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = slot.is_none();
+        if fresh {
+            *slot = Some(if self.copied { span_copied(&self.ctx, &self.map, self.off, self.len) }
+                         else { span(&self.ctx, &self.map, self.off, self.len) });
+        }
+        let s = slot.as_ref().expect("just filled");
+        let out = (s.buf.clone(), s.base, s.in_place);
+        drop(slot);
+        let over: Vec<Held> = holding(|h| {
+            h.clock += 1;
+            let now = h.clock;
+            if fresh {
+                let bytes = s_bytes(&self.map, self.off, self.len);
+                h.bytes += bytes;
+                h.held.insert(self.id, Held { slot: Arc::downgrade(&self.slot), map: self.map.clone(), off: self.off, len: self.len, bytes, last: now });
+            } else if let Some(v) = h.held.get_mut(&self.id) { v.last = now; }
+            let mut gone = Vec::new();
+            if let Some(budget) = h.budget {
+                while h.bytes > budget {
+                    // Oldest first, never the one being used now.
+                    let Some(id) = h.held.iter().filter(|(k, _)| **k != self.id).min_by_key(|(_, v)| v.last).map(|(k, _)| *k) else { break };
+                    let v = h.held.remove(&id).expect("just found");
+                    h.bytes -= v.bytes; h.releases += 1;
+                    gone.push(v);
+                }
+            }
+            gone
+        });
+        for v in over { let_go(v); }
+        out
+    }
+    pub fn in_place(&self) -> bool { self.hold().2 }
+    pub fn nbytes(&self) -> usize { self.len }
+}
+
+fn s_bytes(map: &FileMap, off: u64, len: usize) -> u64 { map.pages(off, len).1 as u64 }
+
+impl Drop for QFile {
+    fn drop(&mut self) {
+        holding(|h| if let Some(v) = h.held.remove(&self.id) { h.bytes -= v.bytes; });
     }
 }
 
@@ -329,12 +429,14 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, w.ggml_type, rows, w.rows, inn);
+        let (buf, base, _) = w.hold();
         // Whole-word blocks index by word, the others by byte (see `q_file_plan`).
-        let base = if matches!(w.ggml_type, 12 | 13) { w.span.base / 4 } else { w.span.base };
+        let base = if matches!(w.ggml_type, 12 | 13) { base / 4 } else { base };
         // The file buffer is bound at both weight slots; the kernel finds header and codes inside
-        // the one block.
+        // the one block. The bind group keeps the buffer alive until the dispatch has run, so a
+        // span let go right after this call is still read correctly.
         run(&w.ctx, &src, label,
-            &[x.buf.as_ref(), w.span.buf.as_ref(), w.span.buf.as_ref(), &out,
+            &[x.buf.as_ref(), buf.as_ref(), buf.as_ref(), &out,
               &unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs, base, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![rows, w.rows])
     }

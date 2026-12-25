@@ -70,6 +70,12 @@ async fn run() {
         }
     };
     let a = generate("run 1, as loaded        ").await;
+    // A Metal buffer over file pages keeps them in memory while it lives, so first let the
+    // buffers go (they are re-adopted on the next use), then ask for the pages back.
+    let (held_before, _) = ferric_tensor::filew::held();
+    ferric_tensor::filew::release_all();
+    ferric_tensor::device_sync(&ctx);
+    println!("  device buffers let go: {:.2} GB were held", gb(held_before as usize));
     let took = file_weights_page_out();
     // The push is a request; give the system a moment, then read what it actually did.
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -78,9 +84,17 @@ async fn run() {
              if took { "taken" } else { "refused" }, gb(r), gb(total));
     let b = generate("run 2, from the drive   ").await;
     let c2 = generate("run 3, back in memory   ").await;
+    // The same again under a bound: at most `budget` of weights held as device buffers at once.
+    let budget: u64 = std::env::var("EVICT_BUDGET_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(1024);
+    ferric_tensor::filew::set_budget(Some(budget << 20));
+    ferric_tensor::filew::release_all();
+    let d = generate("run 4, bounded          ").await;
+    let (held_now, let_go) = ferric_tensor::filew::held();
+    println!("  bound {budget} MB: held now {:.2} GB; spans let go and re-adopted so far: {let_go}", gb(held_now as usize));
+    if a != d { eprintln!("\nFAIL: the tokens changed under a memory bound"); std::process::exit(1); }
     if a != b || a != c2 {
         eprintln!("\nFAIL: the tokens changed with where the weights were served from");
         std::process::exit(1);
     }
-    println!("\nPASS: {} tokens identical in all three runs", a.len() - ids.len());
+    println!("\nPASS: {} tokens identical in all four runs", a.len() - ids.len());
 }
