@@ -1074,6 +1074,10 @@ pub enum QShard {
     Gq(crate::gq::GqWeights),
     /// 16-bit weights (F16 / BF16) kept 16-bit on the device — see [`HalfWeights`].
     Half(HalfWeights),
+    /// The model file's own pages, read in the file's block layout — see [`crate::filew`]. Nothing
+    /// is copied on a fabric that adopts host pages; the multiply is bit-identical to the packed one.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(crate::filew::QFile),
     /// Fallback for any GGUF quant with no native packed kernel yet (e.g. IQ4_NL): the weight
     /// is dequantized to f32 on load and run through a plain matmul. Correct and format-complete, at
     /// the cost of f32 weight memory — a native kernel can replace it later purely as a speed/size win.
@@ -1100,8 +1104,8 @@ impl DenseWeight {
 }
 
 impl QShard {
-    fn rows(&self) -> usize { match self { QShard::Iq2Xxs(w) => w.rows, QShard::Iq3Xxs(w) => w.rows, QShard::Stq1_0(w) => w.rows, QShard::Q2_0(w) => w.rows, QShard::Q4_0(w) => w.rows, QShard::Q4_1(w) => w.rows, QShard::Q5_0(w) => w.rows, QShard::Q5_1(w) => w.rows, QShard::Q2_K(w) => w.rows, QShard::Q3_K(w) => w.rows, QShard::Q4_K(w) => w.rows, QShard::Q5_K(w) => w.rows, QShard::Q6_K(w) => w.rows, QShard::Q8_0(w) => w.rows, QShard::Iq4Xs(w) => w.rows, QShard::Iq4Nl(w) => w.rows, QShard::Mxfp4(w) => w.rows, QShard::Nvfp4(w) => w.rows, QShard::IqRaw(w) => w.rows, QShard::Gq(w) => w.rows, QShard::Half(w) => w.rows, QShard::Dense(w) => w.rows } }
-    fn nbytes(&self) -> usize { match self { QShard::Iq2Xxs(w) => w.nbytes(), QShard::Iq3Xxs(w) => w.nbytes(), QShard::Stq1_0(w) => w.nbytes(), QShard::Q2_0(w) => w.nbytes(), QShard::Q4_0(w) => w.nbytes(), QShard::Q4_1(w) => w.nbytes(), QShard::Q5_0(w) => w.nbytes(), QShard::Q5_1(w) => w.nbytes(), QShard::Q2_K(w) => w.nbytes(), QShard::Q3_K(w) => w.nbytes(), QShard::Q4_K(w) => w.nbytes(), QShard::Q5_K(w) => w.nbytes(), QShard::Q6_K(w) => w.nbytes(), QShard::Q8_0(w) => w.nbytes(), QShard::Iq4Xs(w) => w.nbytes(), QShard::Iq4Nl(w) => w.nbytes(), QShard::Mxfp4(w) => w.nbytes(), QShard::Nvfp4(w) => w.nbytes(), QShard::IqRaw(w) => w.nbytes(), QShard::Gq(w) => w.nbytes(), QShard::Half(w) => w.nbytes(), QShard::Dense(w) => w.nbytes() } }
+    fn rows(&self) -> usize { match self { #[cfg(not(target_arch = "wasm32"))] QShard::File(w) => w.rows, QShard::Iq2Xxs(w) => w.rows, QShard::Iq3Xxs(w) => w.rows, QShard::Stq1_0(w) => w.rows, QShard::Q2_0(w) => w.rows, QShard::Q4_0(w) => w.rows, QShard::Q4_1(w) => w.rows, QShard::Q5_0(w) => w.rows, QShard::Q5_1(w) => w.rows, QShard::Q2_K(w) => w.rows, QShard::Q3_K(w) => w.rows, QShard::Q4_K(w) => w.rows, QShard::Q5_K(w) => w.rows, QShard::Q6_K(w) => w.rows, QShard::Q8_0(w) => w.rows, QShard::Iq4Xs(w) => w.rows, QShard::Iq4Nl(w) => w.rows, QShard::Mxfp4(w) => w.rows, QShard::Nvfp4(w) => w.rows, QShard::IqRaw(w) => w.rows, QShard::Gq(w) => w.rows, QShard::Half(w) => w.rows, QShard::Dense(w) => w.rows } }
+    fn nbytes(&self) -> usize { match self { #[cfg(not(target_arch = "wasm32"))] QShard::File(w) => w.nbytes(), QShard::Iq2Xxs(w) => w.nbytes(), QShard::Iq3Xxs(w) => w.nbytes(), QShard::Stq1_0(w) => w.nbytes(), QShard::Q2_0(w) => w.nbytes(), QShard::Q4_0(w) => w.nbytes(), QShard::Q4_1(w) => w.nbytes(), QShard::Q5_0(w) => w.nbytes(), QShard::Q5_1(w) => w.nbytes(), QShard::Q2_K(w) => w.nbytes(), QShard::Q3_K(w) => w.nbytes(), QShard::Q4_K(w) => w.nbytes(), QShard::Q5_K(w) => w.nbytes(), QShard::Q6_K(w) => w.nbytes(), QShard::Q8_0(w) => w.nbytes(), QShard::Iq4Xs(w) => w.nbytes(), QShard::Iq4Nl(w) => w.nbytes(), QShard::Mxfp4(w) => w.nbytes(), QShard::Nvfp4(w) => w.nbytes(), QShard::IqRaw(w) => w.nbytes(), QShard::Gq(w) => w.nbytes(), QShard::Half(w) => w.nbytes(), QShard::Dense(w) => w.nbytes() } }
     fn build(ctx: &Arc<Context>, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<QShard, String> {
         Ok(match ggml_type {
             2 => QShard::Q4_0(Q4_0Weights::from_bytes(ctx, bytes, rows, cols)),
@@ -1151,6 +1155,13 @@ pub struct QMatrix {
 }
 
 impl QMatrix {
+    /// A matrix that IS a span of the model file (see [`crate::filew`]): one shard, nothing copied
+    /// where the fabric adopts host pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(w: crate::filew::QFile) -> QMatrix {
+        let (rows, cols) = (w.rows, w.cols);
+        QMatrix { shards: vec![QShard::File(w)], rows, cols }
+    }
     /// NVIDIA-tier Q5_K GEMV on a single-shard matrix, bypassing wgpu entirely — the seam the
     /// driver test uses so it needs no env var. `None` off-tier, off-format, or if the kernel fails.
     #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
@@ -1360,6 +1371,8 @@ impl Tensor {
             QShard::IqRaw(w) => self.matmul_iq_raw(w),
             QShard::Gq(w) => self.matmul_gq(w),
             QShard::Half(w) => self.matmul_half(w),
+            #[cfg(not(target_arch = "wasm32"))]
+            QShard::File(w) => self.matmul_q_file(w),
             QShard::Dense(w) => self.matmul(&w.wt),
         }
     }

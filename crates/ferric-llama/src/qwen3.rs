@@ -511,6 +511,11 @@ impl Proj {
     pub(crate) fn load(ctx: &Arc<Context>, g: &impl GgufSource, names: &[&str]) -> Result<Proj, String> {
         let types: Vec<u32> = names.iter().map(|n| g.tensor(n).map(|t| t.ggml_type).unwrap_or(0)).collect();
         if names.len() == 1 { return Ok(Proj::Fused(qm(ctx, g, names[0])?)); }
+        // File-backed weights stay where the file put them, so separate tensors cannot be stacked
+        // into one matrix: one multiply per tensor, joined. Same values as the fused form.
+        if names.iter().all(|n| crate::qwen35::file_backed(g, n)) {
+            return Ok(Proj::Split(names.iter().map(|n| qm(ctx, g, n)).collect::<Result<_, _>>()?));
+        }
         if types.windows(2).all(|w| w[0] == w[1]) { return Ok(Proj::Fused(qm_cat(ctx, g, names)?)); }
         // FERRIC_NO_PROJ_GROUP forces one matmul per tensor — for a controlled A/B of the grouping in
         // the SAME binary, the way FERRIC_NOFUSE does for the SwiGLU fusion below.

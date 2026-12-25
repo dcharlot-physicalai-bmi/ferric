@@ -581,6 +581,44 @@ pub(crate) fn f32t(ctx: &Arc<Context>, g: &impl GgufSource, name: &str, shape: &
     Ok(Tensor::from_vec(ctx, &g.dequant(name)?, shape))
 }
 
+/// **`FERRIC_FILE_WEIGHTS`**: weights are spans of the mapped model file, not copies of it
+/// (`ferric_tensor::filew`). Opt-in while it is being measured. Read once.
+pub(crate) fn file_weights() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRIC_FILE_WEIGHTS").is_some())
+}
+
+/// Whether `name` can be served from the file itself: the mode is on, the source knows where the
+/// tensor lies on disk, and its format has a file-backed kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_backed(g: &impl GgufSource, name: &str) -> bool {
+    file_weights()
+        && g.tensor(name).is_some_and(|t| t.dims.len() == 2 && ferric_tensor::filew::QFile::supports(t.ggml_type))
+        && g.tensor_file_range(name).is_some()
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn file_backed(_g: &impl GgufSource, _name: &str) -> bool { false }
+
+/// The tensor as a span of its file, or `None` to take the copying path.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric_tensor::QMatrix> {
+    use ferric_tensor::filew::{FileMap, QFile};
+    if !file_backed(g, name) { return None; }
+    let t = g.tensor(name)?;
+    let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
+    let (path, off, _) = g.tensor_file_range(name)?;
+    // One mapping per file for the life of the process: every weight of a model shares it.
+    static MAPS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<FileMap>)>> = std::sync::Mutex::new(Vec::new());
+    let map = {
+        let mut maps = MAPS.lock().ok()?;
+        match maps.iter().find(|(p, _)| *p == path) {
+            Some((_, m)) => m.clone(),
+            None => { let m = FileMap::open(&path).ok()?; maps.push((path, m.clone())); m }
+        }
+    };
+    QFile::new(ctx, &map, off, ty, rows, cols).map(ferric_tensor::QMatrix::from_file)
+}
+
 /// Load a weight in **whatever packed format** the GGUF stored it (Q2_0/Q4_0/Q4_K/Q8_0) as a QMatrix.
 pub(crate) fn qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Result<ferric_tensor::QMatrix, String> {
     let t = g.tensor(name).ok_or_else(|| format!("no tensor '{name}'"))?;
@@ -588,6 +626,8 @@ pub(crate) fn qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Result<
     // PTQ1_0 and mainline group-64 Q2_0 ride the group-128 Q2_0 kernels through a LOSSLESS transcode
     // (`ferric_gguf::prism::as_q2_0_g128`) — never the f32 fallback below, which for a 27B model is
     // ~108 GB. Decode is bit-identical to the file's own format; the device footprint is Q2_0's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(m) = file_qm(ctx, g, name) { return Ok(m); }
     if let Some(b) = ferric_gguf::prism::as_q2_0_g128(ty, &g.raw(name)?, cols)? {
         return ferric_tensor::QMatrix::from_bytes(ctx, &b, 42, rows, cols);
     }
