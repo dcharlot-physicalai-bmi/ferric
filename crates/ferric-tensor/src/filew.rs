@@ -314,7 +314,9 @@ fn vulkan_span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> 
 type Slot = Arc<std::sync::Mutex<Option<Span>>>;
 struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, born: u64, pinned: bool }
 #[derive(Default)]
-struct Holding { clock: u64, bytes: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64 }
+struct Holding { clock: u64, bytes: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64,
+                 /// Which weight was used after which, as last seen: `id -> (next id, its file range)`.
+                 after: std::collections::HashMap<u64, (u64, Arc<FileMap>, u64, usize)>, last: Option<u64> }
 static HOLDING: std::sync::Mutex<Option<Holding>> = std::sync::Mutex::new(None);
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -396,6 +398,22 @@ impl QFile {
         let s = slot.as_ref().expect("just filled");
         let out = (s.buf.clone(), s.base, s.in_place);
         drop(slot);
+        // ⭐ READ AHEAD. A page the graphics unit touches that is not in memory stalls the whole
+        // pipeline while it is read (an outside measurement: ~60 ms a layer against 0.065 ms when the
+        // pages were asked for first). A dense model uses its weights in the same order every token,
+        // so the weight used after this one LAST time is the one to ask the system for now, while
+        // this one computes. Asking is a hint: it moves no data here and changes no result.
+        // `FERRIC_FILE_NO_AHEAD` turns it off, for measuring what it is worth.
+        if ahead() {
+            if fresh { self.map.will_need(self.off, self.len); }
+            let next = holding(|h| {
+                if let Some(prev) = h.last.replace(self.id) {
+                    if prev != self.id { h.after.insert(prev, (self.id, self.map.clone(), self.off, self.len)); }
+                }
+                h.after.get(&self.id).filter(|(id, ..)| !h.held.contains_key(id)).map(|(_, m, o, l)| (m.clone(), *o, *l))
+            });
+            if let Some((m, o, l)) = next { m.will_need(o, l); }
+        }
         let over: Vec<Held> = holding(|h| {
             if !fresh { return Vec::new(); }
             h.clock += 1;
@@ -430,11 +448,16 @@ impl QFile {
     pub fn nbytes(&self) -> usize { self.len }
 }
 
+fn ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRIC_FILE_NO_AHEAD").is_none())
+}
+
 fn s_bytes(map: &FileMap, off: u64, len: usize) -> u64 { map.pages(off, len).1 as u64 }
 
 impl Drop for QFile {
     fn drop(&mut self) {
-        holding(|h| if let Some(v) = h.held.remove(&self.id) { h.bytes -= v.bytes; });
+        holding(|h| { h.after.remove(&self.id); if let Some(v) = h.held.remove(&self.id) { h.bytes -= v.bytes; } });
     }
 }
 

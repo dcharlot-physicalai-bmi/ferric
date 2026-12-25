@@ -10,13 +10,29 @@
 //! change the time and never the result.
 use ferric_core::Context;
 use ferric_gguf::{GgufFile, Meta};
-use ferric_llama::qwen3::{Cache, Qwen3};
-use ferric_llama::qwen35::{file_weights_page_out, file_weights_resident};
+use ferric_llama::qwen3::{self, Qwen3};
+use ferric_llama::qwen35::{self, file_weights_page_out, file_weights_resident, Qwen35};
 use ferric_tokenizer::Bpe;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 fn gb(b: usize) -> f64 { b as f64 / (1u64 << 30) as f64 }
+
+/// Either loader, behind one step: the dense Qwen3 family, or the gated-delta-net hybrids (the
+/// Ternary Bonsai 2 line among them).
+enum Model { Dense(Qwen3), Hybrid(Qwen35) }
+enum Kept { Dense(qwen3::Cache), Hybrid(qwen35::Cache) }
+impl Model {
+    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab } }
+    fn fresh(&self) -> Kept { match self { Model::Dense(m) => Kept::Dense(qwen3::Cache::new(&m.cfg)), Model::Hybrid(m) => Kept::Hybrid(qwen35::Cache::new(&m.cfg)) } }
+    fn step(&self, tokens: &[u32], kept: &mut Kept) -> ferric_tensor::Tensor {
+        match (self, kept) {
+            (Model::Dense(m), Kept::Dense(c)) => m.forward_cached(tokens, c),
+            (Model::Hybrid(m), Kept::Hybrid(c)) => m.forward_cached(tokens, c, m.layers.len()),
+            _ => unreachable!("a cache made by the other loader"),
+        }
+    }
+}
 
 fn main() { pollster::block_on(run()); }
 async fn run() {
@@ -39,8 +55,10 @@ async fn run() {
     };
     let bpe = Bpe::new(vocab, &merges);
     let t0 = std::time::Instant::now();
-    let m = Qwen3::load(&ctx, &g).unwrap();
-    let c = &m.cfg;
+    let arch = match g.metadata.get("general.architecture") { Some(Meta::Str(a)) => a.clone(), _ => String::new() };
+    let m = if arch.starts_with("qwen35") || arch.contains("hadamard") { Model::Hybrid(Qwen35::load(&ctx, &g).unwrap()) }
+            else { Model::Dense(Qwen3::load(&ctx, &g).unwrap()) };
+    let n_vocab = m.n_vocab();
     let bos_id = match g.metadata.get("tokenizer.ggml.bos_token_id") { Some(Meta::U(v)) => Some(*v as u32), _ => None };
     let add_bos = match g.metadata.get("tokenizer.ggml.add_bos_token") { Some(Meta::Bool(b)) => *b, _ => bos_id.is_some() };
     let mut ids = bpe.encode("The capital of France is");
@@ -49,18 +67,18 @@ async fn run() {
     println!("{path}\n  loaded in {:?}; weights served from the file: {:.2} GB; in memory now: {:.2} GB", t0.elapsed(), gb(total), gb(r));
     assert!(total > 0, "no weight is file-backed: nothing to check");
 
-    let argmax = |row: &[f32]| (0..c.n_vocab).max_by(|&a, &b| row[a].partial_cmp(&row[b]).unwrap()).unwrap() as u32;
+    let argmax = |row: &[f32]| (0..n_vocab).max_by(|&a, &b| row[a].partial_cmp(&row[b]).unwrap()).unwrap() as u32;
     let generate = |label: &'static str| {
         let (m, ids) = (&m, &ids);
         async move {
-            let mut cache = Cache::new(c);
+            let mut cache = m.fresh();
             let mut seq = ids.clone();
             let t = std::time::Instant::now();
             let mut first = 0.0;
             for step in 0..n {
-                let logits = if step == 0 { m.forward_cached(ids, &mut cache) } else { m.forward_cached(&seq[seq.len() - 1..], &mut cache) };
+                let logits = if step == 0 { m.step(ids, &mut cache) } else { m.step(&seq[seq.len() - 1..], &mut cache) };
                 let v = logits.to_vec().await;
-                seq.push(argmax(&v[v.len() - c.n_vocab..]));
+                seq.push(argmax(&v[v.len() - n_vocab..]));
                 if step == 0 { first = t.elapsed().as_secs_f64() * 1e3; }
             }
             let per = (t.elapsed().as_secs_f64() * 1e3 - first) / (n - 1).max(1) as f64;
