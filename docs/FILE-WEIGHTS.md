@@ -37,6 +37,17 @@ Whole model, Qwen3-8B Q4_K_M on the M3 Ultra, greedy, same prompt (`examples/run
 | peak charged to the process | 13.4 GB | 0.95 GB |
 | per token | 30 ms | 32 ms |
 
+Through the server, Ternary-Bonsai-2.5-27B Q2_0 on the M3 Ultra, temperature 0, 48 tokens, the second
+of two identical requests (`scripts/file_weights_serve_check.sh`):
+
+| | packed | file-backed | file-backed, 2 GB bound |
+|---|---|---|---|
+| text | — | identical | identical |
+| ready after | 6 s | 1 s | 1 s |
+| 48 tokens | 10.55 s | 10.77 s | 11.33 s |
+| charged to the server | 7,632 MB | 1,125 MB | 1,112 MB |
+| held as device buffers | all 7.2 GB | all 7.2 GB | 2.00 GB (29,440 spans let go and re-adopted) |
+
 ⚠ The times were taken on a shared machine and are indications. A run alone on the graphics unit was
 refused twice (other programs were using it), so no figure here is a clean measurement.
 
@@ -110,7 +121,11 @@ leaves such a machine on the packed path, since there the packed kernels are the
 - A model larger than the machine it runs on. Every machine reached had more memory than any model
   on it. The push-out run shows the weights need not be held; it does not show the bounded speed on
   a machine that is actually short.
-- The bounded mode's speed under the pinned-prefix policy on a dense model, measured alone.
+- The bounded mode's speed where the pages are NOT still in the file cache. The 2 GB-of-7.2 GB run
+  above cost 5% because the machine kept every page cached; on a machine that is short each
+  re-adopted span is also a read from the drive.
+- Three of the newest families do not load in this runtime at all, file-backed or not:
+  `inkling2_loop`, `qwen4exp`, `lfm3`. The server refuses them by name.
 - MoE experts: the slabs in `qwen35`, `deepseek2` and `hyv4` are still packed and resident.
 - The LFM and Gemma loaders are wired (`lfm2.rs`, `gemma4.rs`) and unverified end to end.
 - Prefill routes that the packed path has and this does not: the Metal-4 tensor-unit route and the
