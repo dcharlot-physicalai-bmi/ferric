@@ -7026,3 +7026,118 @@ impl Tensor {
         crate::native_qgemm::qmm_unchecked(self, &w.codes, &w.aux, w.rows, w.cols, crate::native_qgemm::QFmt::Q6K, false)
     }
 }
+
+/// Blocks per row unit and bytes per block of a format that has a **file-backed** kernel
+/// (`crate::filew::QFile`), or `None` for a format that still takes the copying path.
+pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
+    match ggml_type {
+        8 => Some((32, 34)),    // Q8_0
+        12 => Some((256, 144)), // Q4_K
+        13 => Some((256, 176)), // Q5_K
+        14 => Some((256, 210)), // Q6_K
+        _ => None,
+    }
+}
+
+/// Byte readers for a kernel that indexes the file's own bytes through the `codes` binding.
+/// `fb`: one byte. `fu16`: a 16-bit value at an EVEN byte offset (never straddles a word).
+/// `fuw`: a 32-bit word at any byte offset; a block of 34 or 210 bytes puts every other block two
+/// bytes off the word grid, so the word is assembled from its two halves.
+const FILE_BYTES: &str = r#"
+fn fb(p: u32) -> u32 { return (codes[p >> 2u] >> (8u * (p & 3u))) & 0xffu; }
+fn fu16(p: u32) -> u32 { return (codes[p >> 2u] >> (8u * (p & 3u))) & 0xffffu; }
+fn fuw(p: u32) -> u32 {
+    let i = p >> 2u; let sh = 8u * (p & 3u);
+    if (sh == 0u) { return codes[i]; }
+    return (codes[i] >> sh) | (codes[i + 1u] << (32u - sh));
+}
+"#;
+const Q6_K_FILE_HELPERS: &str = r#"
+fn qlb(cb: u32, i: u32) -> u32 { return fb(cb + i); }
+fn qhb(cb: u32, i: u32) -> u32 { return fb(cb + 128u + i); }
+// Scales and `d` are read through `aux` (the same file buffer, bound at both weight slots): a
+// binding the kernel never reads is dropped from the derived layout, and the bind group would no
+// longer match it.
+fn ab8(p: u32) -> u32 { return (aux[p >> 2u] >> (8u * (p & 3u))) & 0xffu; }
+fn scb(ab: u32, i: u32) -> f32 { let b = ab8(ab + 192u + i); return f32(i32(b << 24u) >> 24u); }
+"#;
+
+/// Kernel plan for a **file-backed** weight: the same shell choice, lane layout and arithmetic as the
+/// format's portable `matmul_q*`, with the weight indices pointed into the file's own block at an
+/// offset carried in `info[1].x` (words for Q4_K and Q5_K, whose blocks are whole words; bytes for
+/// Q6_K and Q8_0, whose blocks are not).
+///
+/// Derived from the existing kernel text by replacement, and every replacement is asserted to have
+/// happened: a kernel edit that renames an index must fail here, not silently read the wrong words.
+/// Sums are formed in the same order as the copying kernel, so results are bit-identical to it.
+pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> ((u32, u32, u32), u32, String, &'static str) {
+    let n = rows * w_rows;
+    let split = q2_0_split_k(rows, w_rows, inn);
+    let swap = |s: String, from: &str, to: &str| -> String {
+        assert!(s.contains(from), "file-backed kernel (ggml type {ggml_type}): `{from}` is no longer in the kernel text");
+        s.replace(from, to)
+    };
+    let two = |s: String| -> String {
+        let s = swap(s, "info:   vec4<u32>;", "info:   array<vec4<u32>, 2>;");
+        swap(s, "info.", "info[0].")
+    };
+    let flat_grid = || { let wg = n.div_ceil(64); let gw = wg.min(32768); (((gw as u32), wg.div_ceil(gw) as u32, 1u32), (gw * 64) as u32) };
+    let packed_grid = |opw: u32| { let nwg = n.div_ceil(opw as usize); let gw = nwg.min(32768); (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32) };
+    let (grid, rs, src, label) = match ggml_type {
+        12 => {
+            let (lanes, opw) = splitk_lanes_wide(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q4_K_SPLITK_WGSL, "matmul_q4_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q4_K_FLAT_WGSL, "matmul_q4_k_flat_file") };
+            let src = two(wgsl.to_string());
+            let src = swap(src, "let ab = bi * 4u; let cb8 = bi * 32u;", "let ab = info[1].x + bi * 36u; let cb8 = ab + 4u;");
+            let src = src.replace("__HELPERS__", Q4_K_HELPERS).replace("__INNER__", Q4_K_INNER)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        13 => {
+            let (lanes, subl, opw) = splitk_lanes_sub(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q5_K_SPLITK_WGSL, "matmul_q5_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q5_K_FLAT_WGSL, "matmul_q5_k_flat_file") };
+            let src = two(wgsl.to_string());
+            // File order inside a Q5_K block: 4 words of header, 8 of high bits, 32 of codes.
+            let src = swap(src, "let ab = bi * 4u; let cb40 = bi * 40u;", "let ab = info[1].x + bi * 44u; let cb40 = ab + 12u; let qh5 = ab + 4u;");
+            let inner = swap(Q5_K_INNER.to_string(), "codes[cb40 + 32u + w]", "codes[qh5 + w]");
+            let src = src.replace("__HELPERS__", Q4_K_HELPERS).replace("__INNER__", &inner)
+                .replace("__LS__", &(lanes * subl).to_string())
+                .replace("__LH__", &(lanes * subl / 2).to_string())
+                .replace("__L__", &lanes.to_string())
+                .replace("__S__", &subl.to_string())
+                .replace("__OPW__", &opw.to_string());
+            (grid, rs, src, label)
+        }
+        14 => {
+            let (lanes, opw) = splitk_lanes_wide(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q6_K_SPLITK_WGSL, "matmul_q6_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q6_K_FLAT_WGSL, "matmul_q6_k_flat_file") };
+            let src = two(wgsl.to_string());
+            let body = swap(Q6_K_BODY.to_string(), "let cb = bi * 48u; let ab = bi * 5u;", "let cb = info[1].x + bi * 210u; let ab = cb;");
+            let body = swap(body, "let d = unpack2x16float(aux[ab]).x;", "let d = unpack2x16float((aux[(ab + 208u) >> 2u] >> (8u * ((ab + 208u) & 3u))) & 0xffffu).x;");
+            let helpers = format!("{FILE_BYTES}{Q6_K_FILE_HELPERS}");
+            let src = src.replace("__HELPERS__", &helpers).replace("__BODY__", &body)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        8 => {
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q8_0_SPLITK_WGSL, "matmul_q8_0_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q8_0_FLAT_WGSL, "matmul_q8_0_flat_file") };
+            let src = two(wgsl.to_string());
+            // A Q8_0 block in the file: the f16 scale, then 32 int8 values. 34 bytes.
+            let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 34u;");
+            let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", "let d = unpack2x16float((scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu).x;");
+            let src = swap(src, "let word = codes[o * nwords + w];", "let word = fuw(bp + 2u + (w & 7u) * 4u);");
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
+        other => panic!("no file-backed kernel for ggml type {other}"),
+    };
+    let src = if use_subgroup(ctx) { sg_reduce(&src) } else { src };
+    (grid, rs, src, label)
+}

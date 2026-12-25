@@ -26,6 +26,8 @@ pub mod iq_grids2; // IQ2_XS / IQ2_S / IQ3_S / IQ1_S grids for the raw-block ker
 pub mod iq_raw; // IQ1_S / IQ1_M / IQ2_XS / IQ2_S / IQ3_S packed matmul
 pub mod gq; // grouped-int / FP8 / FP4 packed matmul for GPTQ, AWQ, compressed-tensors, FP8, ModelOpt
 pub mod dtype; // f16/bf16 half-precision storage + on-device dequant
+#[cfg(not(target_arch = "wasm32"))]
+pub mod filew; // file-backed weights: the model file's pages are the device buffer, no copies
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
