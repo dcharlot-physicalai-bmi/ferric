@@ -33,6 +33,15 @@ fn main() {
     let max: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("no device"));
     let g = GgufFile::open(path).expect("open gguf");
+    // PrismML files refuse reads of their rotated tensors until a runtime that applies the rotation
+    // vouches for it. This program multiplies the SAME stored weights both ways, so the comparison
+    // holds whatever basis they are in; unlock so those tensors are checked too.
+    let _ = g.unlock_prism_hadamard();
+    {
+        let mut all = std::collections::BTreeMap::new();
+        for t in g.tensors.iter().filter(|t| t.dims.len() == 2) { *all.entry(t.ggml_type).or_insert(0usize) += 1; }
+        println!("  matrices in the file by ggml type: {all:?}");
+    }
     // One mapping per FILE: a sharded model keeps its tensors in several.
     let mut maps: Vec<(std::path::PathBuf, Arc<FileMap>)> = Vec::new();
     let mut map_of = |p: &std::path::Path| -> Arc<FileMap> {
