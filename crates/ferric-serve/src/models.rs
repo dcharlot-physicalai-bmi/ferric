@@ -24,7 +24,7 @@
 //!    ones whose image path is verified; a text model is served from its GGUF.
 //!
 //! Only files a chat model can be built from are listed or loaded: a GGUF whose architecture the
-//! registry refuses, a LoRA adapter, a vision projector or an encoder (served with `--embed` /
+//! registry refuses, a LoRA adapter, a vision projector or an encoder (served with `--mmproj` / `--embed` /
 //! `--rerank` / `--asr`) is left out of `/api/tags` rather than listed and then refused.
 use crate::{batch, ollama, Engine, Model, Shared};
 use ferric_gguf::{GgufFile, Meta};

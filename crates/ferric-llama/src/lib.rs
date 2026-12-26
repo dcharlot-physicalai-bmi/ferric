@@ -93,6 +93,7 @@ pub mod qwen3;
 pub mod lora; // unmerged LoRA for the Dense runtime: per-sequence adapter selection
 pub mod lfm2; // Liquid LFM2/LFM2.5 with real KV + conv state
 pub mod inkling2; // Inkling 2 (inkling2_loop): looped MoE, relative-position attention; weight multiplies on the device, the rest on the host
+pub mod inkling2_vision; // Inkling 2's projector file (inkling2v): a picture in, rows for the text model out
 pub mod dsa;
 #[cfg(test)]
 mod exact;

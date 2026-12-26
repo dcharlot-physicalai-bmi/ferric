@@ -302,7 +302,7 @@ pub fn preprocess(img: &Rgb8, cfg: &PreprocCfg, a: f64) -> Result<(Vec<f32>, Pla
 ///
 /// So `resize_cubic` — which is verified against Pillow's FLOAT path to 1.5e-5 — is the wrong
 /// primitive to call once here, and the right one to call twice.
-fn resize_rgb8_u8(img: &Rgb8, out_h: usize, out_w: usize, a: f64) -> Rgb8 {
+pub(crate) fn resize_rgb8_u8(img: &Rgb8, out_h: usize, out_w: usize, a: f64) -> Rgb8 {
     let q = |v: &f32| v.round().clamp(0.0, 255.0) as u8;
     let mut px = vec![0u8; out_h * out_w * 3];
     for c in 0..3 {

@@ -52,8 +52,9 @@
 //!   x = x + f
 //! ```
 //!
-//! Left out, and refused or ignored on purpose: the vision projector (a separate file), raw
-//! embedding input, the DSpark draft heads, `loop.varying = true` (refused at load) and LoRA adapters.
+//! Pictures come from a separate projector file ([`crate::inkling2_vision`]) and enter through
+//! [`Inkling2::forward_hidden_spliced`]. Left out, and refused or ignored on purpose: the
+//! DSpark draft heads, `loop.varying = true` (refused at load) and LoRA adapters.
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::dtype::Nvfp4Weights;
@@ -1325,14 +1326,28 @@ impl Inkling2 {
 
     /// The final hidden state `[t, d]` (after the output mix and norm), advancing `cache`.
     pub fn forward_hidden(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
-        self.forward_hidden_seqs(&[tokens], &mut [cache])
+        self.forward_hidden_seqs(&[tokens], &mut [cache], &[])
+    }
+
+    /// [`Inkling2::forward_hidden`] with some positions fed ready-made input rows instead of their
+    /// token's embedding: each `(at, rows)` replaces positions `at .. at + rows.len() / d` of
+    /// `tokens` (a picture's rows, from [`crate::inkling2_vision`]). They enter as they are: the
+    /// token-embedding norm is for token embeddings only, as in the reference. Positions, caches and
+    /// everything after the input are the same as for text.
+    pub fn forward_hidden_spliced(&self, tokens: &[u32], rows: &[(usize, &[f32])], cache: &mut Cache) -> Result<Vec<f32>, String> {
+        let d = self.cfg.d;
+        if let Some((at, r)) = rows.iter().find(|(at, r)| !r.len().is_multiple_of(d) || at + r.len() / d > tokens.len()) {
+            return Err(format!("inkling2: {} values at position {at} are not rows of {d} inside a prompt of {}", r.len(), tokens.len()));
+        }
+        self.forward_hidden_seqs(&[tokens], &mut [cache], rows)
     }
 
     /// [`Inkling2::forward_hidden`] for several sequences in one pass: sequence `j` feeds `tokens[j]`
     /// through `caches[j]`. The rows come back in sequence order. One sequence's rows never read
     /// another's state: its K/V rows, its convolution histories and its positions are its own, and
     /// every other step is per row.
-    fn forward_hidden_seqs(&self, tokens: &[&[u32]], caches: &mut [&mut Cache]) -> Result<Vec<f32>, String> {
+    /// `rows` as in [`Inkling2::forward_hidden_spliced`], counted over all sequences' tokens in order.
+    fn forward_hidden_seqs(&self, tokens: &[&[u32]], caches: &mut [&mut Cache], rows: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         if tokens.len() != caches.len() { return Err("inkling2: one cache per sequence".into()); }
         if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) { return Err("inkling2: no tokens".into()); }
@@ -1340,6 +1355,7 @@ impl Inkling2 {
         let fwd_t0 = std::time::Instant::now();
         let all: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
         let mut cur = self.embed(&all)?;
+        for (at, r) in rows { cur[at * c.d..][..r.len()].copy_from_slice(r); }
         self.trace_row("embd", 0, &cur);
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         fn seqs_at<'a>(caches: &'a mut [&mut Cache], tokens: &[&[u32]], il: usize) -> Vec<Seq<'a>> {
@@ -1394,7 +1410,7 @@ impl Inkling2 {
     /// `examples/inkling2_batched_decode.rs` checks it against each sequence decoded alone.
     pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Result<Vec<f32>, String> {
         let rows: Vec<&[u32]> = tokens.chunks(1).collect();
-        Ok(self.head(&self.forward_hidden_seqs(&rows, caches)?))
+        Ok(self.head(&self.forward_hidden_seqs(&rows, caches, &[])?))
     }
 
     /// Logits for hidden rows `[n, d]`: `[n, n_vocab]`.
