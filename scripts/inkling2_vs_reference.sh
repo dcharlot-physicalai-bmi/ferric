@@ -243,7 +243,11 @@ print(int(sys.argv[3])+next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(l
         gq="$(genline "$OUT/$p.refrt.out")"
         cmpl "$OUT/$p.imp.bin" "$OUT/$p.refrt.bin" "$nv" "  ferric vs the recorded run   " --prompt "$n" --gen-a "$gi" --gen-b "$gq" --tol "$TOL" || FAILED=1
       fi
-      RT "$OUT/$p.imp.rt" "$from" --imposed --upto "$(upto "$gi" "$gw" "$n")" --label "  what ferric would have chosen on the $who's state" || FAILED=1
+      RT "$OUT/$p.imp.rt" "$from" --imposed --upto "$(upto "$gi" "$gw" "$n")" --label "  what ferric would have chosen on the $who's state" > "$OUT/$p.a" || FAILED=1; cat "$OUT/$p.a"
+      # A choice ferric makes anyway is not touched by imposing it, so without a difference the two runs are one.
+      if grep -q ' 0 differ ' "$OUT/$p.a"; then
+        cmp "$OUT/$p.imp.bin" "$OUT/$p.fer.bin" && echo "  no choice differs, and the run with the routing imposed is the free-running one byte for byte" || { echo "  FAIL: imposing choices ferric makes anyway changed its logits"; FAILED=1; }
+      fi
       echo " ferric's own routing against the $who's:"
       RT "$OUT/$p.fer.rt" "$from" --upto "$(upto "$gf" "$gw" "$n")" --label "  free-running" || FAILED=1
     fi

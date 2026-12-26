@@ -278,7 +278,9 @@ pub fn prof_take() -> [(f64, u64); 4] {
 ///   the order of [`taken`]) and the selection score of every expert (f32 each: sigmoid + bias), all
 ///   little-endian; with another run's routing imposed this is still what this run WOULD have taken;
 /// - take the experts from such a file (`FERRIC_INKLING2_ROUTES_FROM=<file>`), its weights still being
-///   this run's own scores. A position the file does not cover is routed normally.
+///   this run's own scores. A position the file does not cover is routed normally, and one where both
+///   agree is untouched: the order in which this run adds up its experts stays its own, so imposing what
+///   it would have chosen anyway changes no bit.
 ///
 /// The reference writes the same layout (`refgen/inkling2_trace --router`), and
 /// `scripts/qwen4exp_router.py` compares two files. One sequence at a time: a pass over several
@@ -592,13 +594,14 @@ impl Inkling2 {
     /// Load for the host: every multiply on threads. The reference path.
     pub fn load(g: &impl GgufSource) -> Result<Inkling2, String> { Self::load_impl(g, None) }
 
-    /// Load with the weight multiplies on `ctx`'s device (see the module docs). Takes the host path
+    /// Load with the forward pass on `ctx`'s device (see the module docs). Takes the host path
     /// instead when `FERRIC_INKLING2_HOST=1`, or when `FERRIC_INKLING2_REF_EMU` asks for the
     /// reference's host rounding, which only the host kernels imitate.
     pub fn load_on(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Inkling2, String> {
         let host = std::env::var("FERRIC_INKLING2_HOST").is_ok_and(|v| v == "1")
             || std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2");
-        Self::load_impl(g, if host { None } else { Some(ctx) })
+        let generic = std::env::var("FERRIC_INKLING2_GENERIC").is_ok_and(|v| v == "1");
+        Self::load_impl(g, if host { None } else { Some((ctx, generic)) })
     }
 
     /// Whether the forward pass runs on a device.
@@ -618,7 +621,9 @@ impl Inkling2 {
     /// stage's share is then visible, and the sum is far more than a normal pass takes.
     pub fn take_stages(&self) -> Vec<(&'static str, u64, f64)> { self.dev.as_ref().map_or_else(Vec::new, |d| d.take_stages()) }
 
-    fn load_impl(g: &impl GgufSource, dev: Option<&Arc<Context>>) -> Result<Inkling2, String> {
+    /// `dev`: the device, and whether to multiply by the projections with the generic packed kernels even when
+    /// they are all Q8_0 (what a file with other types gets; `FERRIC_INKLING2_GENERIC=1`).
+    fn load_impl(g: &impl GgufSource, dev: Option<(&Arc<Context>, bool)>) -> Result<Inkling2, String> {
         let keep = dev.is_none();
         let md = g.metadata();
         let arch = match md.get("general.architecture") { Some(Meta::Str(s)) => s.clone(), _ => String::new() };
@@ -764,8 +769,8 @@ impl Inkling2 {
             };
             let (mut gate_up, gate_up_ty, gate_up_scale) = ex("ffn_gate_up_exps", 2 * expert_ff, d)?;
             let (mut down, down_ty, down_scale) = ex("ffn_down_exps", d, expert_ff)?;
-            if let Some(ctx) = dev {
-                let dl = dev::DevLayer::load(ctx, g, il, (&gate_up, gate_up_ty, &gate_up_scale), (&down, down_ty), (n_expert, expert_ff, d))?;
+            if let Some((ctx, generic)) = dev {
+                let dl = dev::DevLayer::load(ctx, g, il, generic, (&gate_up, gate_up_ty, &gate_up_scale), (&down, down_ty), (n_expert, expert_ff, d))?;
                 if dl.has_experts() { (gate_up, down) = (Vec::new(), Vec::new()); } else { host_experts.push((il, gate_up_ty, down_ty)); }
                 dev_layers.push(dl);
                 // A long burst of buffer creation can lose contents on Metal (`Context::flush`).
@@ -822,7 +827,7 @@ impl Inkling2 {
         let (out_norm, out_res_query) = (vec_of(g, "output_norm.weight", &[d])?, vec_of(g, "output_res_query.weight", &[d])?);
         let keep_all = std::env::var("FERRIC_INKLING2_KEEP_ALL").is_ok_and(|v| v == "1");
         let on_device = match dev {
-            Some(ctx) => {
+            Some((ctx, _)) => {
                 if !host_experts.is_empty() {
                     eprintln!("inkling2: the experts of {} of {n_layer} layers run on the host: no slab kernel for their \
                                block types, or a slab past the {} MiB one binding holds (layer, gate|up type, down type): \
@@ -997,9 +1002,10 @@ impl Inkling2 {
         let mut picks = vec![(0usize, 0f32); t * nu];
         for i in 0..t {
             let p = &probs[i * ne..(i + 1) * ne];
+            let own = taken(&scores[i * ne..(i + 1) * ne], nu);
             let order: Vec<usize> = match routes.and_then(|(r, p0)| r.forced(visit, p0 + i)) {
-                Some(ids) => ids.iter().map(|e| *e as usize).collect(),
-                None => taken(&scores[i * ne..(i + 1) * ne], nu),
+                Some(ids) if !own.iter().all(|e| ids.contains(&(*e as u32))) => ids.iter().map(|e| *e as usize).collect(),
+                _ => own,
             };
             let mut sum = 0f32;
             for &e in &order { sum += p[e]; }
@@ -1293,14 +1299,14 @@ impl Inkling2 {
     }
 
     /// Block-by-block check against a reference trace (`FERRIC_INKLING2_RESYNC=<dir>` holding
-    /// `l_out-<slot>.f32` as raw f32 for the SAME tokens in one pass): report how far this layer
+    /// `l_out-<slot>.f32` as raw f32 for the SAME tokens from position 0; `pos0` is where `cur` starts): report how far this layer
     /// visit's output is from the reference's, then continue FROM THE REFERENCE'S, so every visit is
     /// measured on the reference's own inputs and one visit's rounding cannot leak into the next.
-    fn resync(&self, slot: usize, cur: &mut [f32]) {
+    fn resync(&self, slot: usize, pos0: usize, cur: &mut [f32]) {
         if !resync_on() { return; }
         let Ok(dir) = std::env::var("FERRIC_INKLING2_RESYNC") else { return };
         let Ok(bytes) = std::fs::read(format!("{dir}/l_out-{slot}.f32")) else { return };
-        if bytes.len() != cur.len() * 4 { return; }
+        let Some(bytes) = bytes.get(pos0 * self.cfg.d * 4..).and_then(|b| b.get(..cur.len() * 4)) else { return };
         let (mut num, mut den, mut max) = (0f64, 0f64, 0f32);
         for (c, b) in cur.iter_mut().zip(bytes.as_chunks::<4>().0) {
             let r = f32::from_le_bytes(*b);
@@ -1376,6 +1382,7 @@ impl Inkling2 {
     fn hidden_host(&self, mut cur: Vec<f32>, lens: &[usize], caches: &mut [&mut Cache]) -> Vec<f32> {
         let c = &self.cfg;
         self.trace_row("embd", 0, &cur);
+        let pos0 = caches[0].pos;
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         fn seqs_at<'a>(caches: &'a mut [&mut Cache], lens: &[usize], il: usize) -> Vec<Seq<'a>> {
             caches.iter_mut().zip(lens).map(|(ch, n)| { let pos0 = ch.pos; Seq { slot: &mut ch.slots[il], pos0, n: *n } }).collect()
@@ -1383,7 +1390,7 @@ impl Inkling2 {
         for il in 0..c.loop_start {
             cur = self.layer(&mut seqs_at(caches, lens, il), il, il, cur, &mut blocks, None);
             self.trace_row("l_out", il, &cur);
-            self.resync(il, &mut cur);
+            self.resync(il, pos0, &mut cur);
         }
         // Every pass starts from the prelude output.
         let prelude = cur.clone();
@@ -1407,13 +1414,13 @@ impl Inkling2 {
                     cur = self.layer(&mut seqs_at(caches, lens, il), il, ip, cur, &mut blocks, Some(&msg));
                 }
                 self.trace_row("l_out", il, &cur);
-                self.resync(il, &mut cur);
+                self.resync(il, pos0, &mut cur);
             }
         }
         for il in c.loop_end..c.n_layer {
             cur = self.layer(&mut seqs_at(caches, lens, il), il, il, cur, &mut blocks, None);
             self.trace_row("l_out", il, &cur);
-            self.resync(il, &mut cur);
+            self.resync(il, pos0, &mut cur);
         }
         for (ch, n) in caches.iter_mut().zip(lens) { ch.pos += n; }
         let x = self.mix(&blocks, &cur, &self.out_res_query);
@@ -1679,7 +1686,9 @@ mod tests {
         assert_eq!(theirs.len(), host.cfg.n_slot * ids.len(), "one decision per visit and position");
 
         let own = Sink::default();
-        dev.routes = Some(Routes { record: Some(std::sync::Mutex::new(Box::new(own.clone()))), force: Some(theirs.clone()) });
+        // Given in another order than either router's: only which experts they are may matter.
+        let shuffled: HashMap<(u32, u32), Vec<u32>> = theirs.iter().map(|(k, v)| (*k, v.iter().rev().copied().collect())).collect();
+        dev.routes = Some(Routes { record: Some(std::sync::Mutex::new(Box::new(own.clone()))), force: Some(shuffled) });
         let got = feed(&dev, &ids, ids.len());
         let (d, row) = worst(&got, &want);
         let mine = Routes::parse(&own.0.lock().unwrap(), nu, ne).unwrap();
@@ -1692,6 +1701,9 @@ mod tests {
         // The control: a comparison that could not see a wrong window or a wrong history shows nothing.
         dev.routes = None;
         let free = feed(&dev, &ids, ids.len());
+        let before_a_flip = theirs.iter().filter(|(k, v)| set(v) != set(&mine[k])).map(|(k, _)| k.1 as usize).min().unwrap_or(ids.len());
+        assert!(free[..before_a_flip * N_VOCAB].iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "imposing the experts the router takes anyway changed a row before position {before_a_flip}");
         for (chunk, n) in [(1usize, 300usize), (5, 300), (37, 1000), (256, 2300)] {
             let y = feed(&dev, &ids[..n], chunk);
             assert!(y.iter().zip(&free).all(|(a, b)| a.to_bits() == b.to_bits()), "pieces of {chunk}: {:?} differs from one prefill", worst(&y, &free[..y.len()]));
@@ -1704,6 +1716,13 @@ mod tests {
             let z = &free[i * N_VOCAB..(i + 1) * N_VOCAB];
             assert!(y.iter().zip(z).all(|(a, b)| a.to_bits() == b.to_bits()), "position {i} alone: {:?}", worst(&y, z));
         }
+        // A file whose projections are not all Q8_0 goes through the generic packed multiplies instead.
+        let mut other = Inkling2::load_impl(&src, Some((&ctx, true))).unwrap();
+        other.routes = Some(Routes { record: None, force: Some(theirs.clone()) });
+        let y = feed(&other, &ids[..700], 256);
+        let (d, row) = worst(&y, &want[..y.len()]);
+        println!("generic multiplies vs host over 700 rows: {d:.2e} (row {row})");
+        assert!(d > 0.0 && d <= 2e-3, "generic multiplies vs host: {d:e} at row {row}");
         // Three sequences at different positions, stepped together and alone.
         let starts = [(0usize, 5usize), (40, 31), (100, 280)];
         let solo: Vec<Vec<f32>> = starts.iter().map(|(a, n)| feed(&dev, &ids[*a..a + n + 6], *n)).collect();

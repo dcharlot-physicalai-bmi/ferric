@@ -75,19 +75,18 @@ pub(super) struct DevLayer {
 }
 
 impl DevLayer {
-    pub fn load(ctx: &Arc<Context>, g: &impl super::GgufSource, il: usize, gate_up: (&[u8], u32, &[f32]), down: (&[u8], u32),
+    pub fn load(ctx: &Arc<Context>, g: &impl super::GgufSource, il: usize, generic: bool, gate_up: (&[u8], u32, &[f32]), down: (&[u8], u32),
                 shape: (usize, usize, usize)) -> Result<DevLayer, String> {
         use crate::qwen35::{qm, qm_cat};
         let b = |s: &str| format!("blk.{il}.{s}");
         let names = [b("attn_q.weight"), b("attn_rel.weight"), b("attn_gate.weight"), b("attn_k.weight"), b("attn_v.weight")];
-        let generic = std::env::var("FERRIC_INKLING2_GENERIC").is_ok_and(|v| v == "1");
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         let proj = match qm_cat(ctx, g, &refs) {
             Ok(m) if ink2::is_q8(&m) && !generic => vec![m],
             _ => names.iter().map(|n| qm(ctx, g, n)).collect::<Result<_, _>>()?,
         };
         Ok(DevLayer {
-            proj, wo: qm_cat(ctx, g, &[&b("attn_output.weight")])?,
+            proj, wo: if generic { qm(ctx, g, &b("attn_output.weight"))? } else { qm_cat(ctx, g, &[&b("attn_output.weight")])? },
             experts: Experts::build(ctx, gate_up.0, gate_up.1, down.0, down.1, gate_up.2, shape),
         })
     }
@@ -369,7 +368,7 @@ impl Dev {
                 _ => Mul::Generic,
             };
             let taps = tap_w[ip].as_ref().map(|tw| k.dense.bind(ctx, &[&w.ain, tw, &w.taps, &ink2::uniform(ctx, &[dims.tap_rows() as u32, 3, n_in as u32, 0])]));
-            let wo = if ink2::is_q8(&dl.wo) { Mul::Q8(k.q8(ctx, &dl.wo, &w.att, &w.ao, &w.rows, 1, [NONE as usize, NONE as usize])) } else { Mul::Generic };
+            let wo = if dl.proj.len() == 1 && ink2::is_q8(&dl.wo) { Mul::Q8(k.q8(ctx, &dl.wo, &w.att, &w.ao, &w.rows, 1, [NONE as usize, NONE as usize])) } else { Mul::Generic };
 
             if let Some(b) = push { blocks.push(b); }
             let fin = Mix { blocks: blocks.clone(), n_query: 1, query: o.ffn_query, weight: if later.is_some() { None } else { Some(o.ffn_norm) },
@@ -590,7 +589,7 @@ impl Dev {
             if m.trace { self.trace(m, w, v, t); }
             if super::resync_on() {
                 let mut x = ink2::read(ctx, w.stream(v.to), t * c.d);
-                m.resync(v.il, &mut x);
+                m.resync(v.il, caches[0].pos, &mut x);
                 ink2::upload(ctx, w.stream(v.to), 0, &x);
             }
             if (vi + 1) % every == 0 { ink2::submit(ctx); }

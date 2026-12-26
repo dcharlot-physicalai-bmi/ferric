@@ -683,7 +683,7 @@ impl Engine {
                     .unwrap_or_else(|e| panic!("load hyv4 (streaming, {gib:.1} GiB budget): {e}")))
             }
             ferric_llama::arch::Runtime::Inkling2 =>
-                // The weight multiplies on the device; FERRIC_INKLING2_HOST=1 keeps them on the host.
+                // The forward pass on the device; FERRIC_INKLING2_HOST=1 keeps it on the host.
                 Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(&ctx, &g)
                     .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
             // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).

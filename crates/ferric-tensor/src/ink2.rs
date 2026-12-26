@@ -1026,7 +1026,8 @@ __COUNT__
 // weight. ggml's top-k hands back its first two results swapped; the order only decides the order the
 // expert outputs are summed in, and it is kept. `scores` holds the biased scores of every expert, for
 // the routing record. `P.x = 1` takes the experts from `forced` instead (the weights stay ours),
-// except for a row whose first entry there is negative.
+// except for a row whose first entry there is negative. Only a choice is imposed: when the given experts are the
+// ones this router takes, its own order stands and the row comes out as it would have, bit for bit.
 const PICK_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       logits: array<f32>;      // [T][NE]
 @group(0) @binding(1) var<storage,read>       S: array<vec4<f32>>;
@@ -1050,7 +1051,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     workgroupBarrier();
     if (t == 0u) {
         var ids: array<u32, K>;
-        let force = P.x == 1u && forced[row * K] >= 0.0;
+        var force = P.x == 1u && forced[row * K] >= 0.0;
+        if (force) {
+            var same = 0u;
+            for (var s = 0u; s < K; s = s + 1u) { for (var o = 0u; o < K; o = o + 1u) { if (pick[s] == u32(forced[row * K + o])) { same = same + 1u; } } }
+            force = same < K;
+        }
         var sum = 0.0;
         for (var s = 0u; s < K; s = s + 1u) {
             ids[s] = pick[s];
@@ -1353,7 +1359,7 @@ fn q8_parts(rows: usize) -> usize {
     (32768 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
 }
 /// Rows of x from which the flat form is used.
-fn q8_flat_from() -> usize { lanes(4, 8) }
+fn q8_flat_from() -> usize { lanes(4, 16) }
 fn q8_source(rows: usize, cols: usize, flat: bool) -> String {
     let parts = q8_parts(rows);
     Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32)).replace("__PARTS__", &format!("{parts}u"))
