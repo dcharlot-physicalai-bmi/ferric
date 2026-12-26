@@ -39,7 +39,13 @@ for a run whose output must match another fabric bit-for-bit.
 | `FERRIC_METAL4` | Metal-4 tensor-unit resident GEMM. fp16 inputs by contract ⇒ precision-changing. |
 | `FERRIC_SUBGROUP` / `FERRIC_SGGEMV` | Subgroup-accelerated decode GEMV. |
 | `FERRIC_Q4K_TRANS` | Transposed Q4_K path. |
-| `FERRIC_Q2_0_KERNEL`, `FERRIC_Q2_0_SPLITK_MAX` | Q2_0 kernel selection / split-K bound. |
+| `FERRIC_Q2_0_KERNEL`, `FERRIC_Q2_0_SPLITK_MAX` | Kernel selection / split-K bound, for the K-quants, Q4_0 to Q8_0 and the 16-bit types as well as Q2_0. **`FERRIC_Q2_0_KERNEL=splitk` on a Radeon 8060S (RADV): prompts 3.8x (3 tokens) to 8.1x (131) as fast on Ternary-Bonsai-2.5-27B**, max logit difference 5.7e-6 on logits up to 17, top token equal on every row. By default a prompt of three rows and up takes the `flat` kernels wherever a matrix has 16,384 outputs or more, and that card runs those at 1.5 to 60 G multiply-adds a second against 460 to 900 for `splitk` on Q8_0 and Q2_0 (26 December 2026). |
+
+## Safety — how much work one submission is given
+
+| flag | effect |
+|---|---|
+| `FERRIC_SUBMIT_MS` | Budget for one submission, in milliseconds at a slow device's rate: 100 by default outside Metal, 0 turns the bounding off. Output is bit-identical whatever it is. ⛔ Do not turn it off on AMD: amdgpu on Linux 7.0 resets the GPU under a submission of more than 2,000 ms, and without the bounding a LM head over every row of a prompt is one (Ternary-Bonsai-2.5-27B at about 30 tokens beside another job, Qwen3.8-27B at 3). `examples/submit_times.rs` (ferric-llama) measures it safely. |
 
 ## B — Measured negatives (documented dead ends — do not enable)
 

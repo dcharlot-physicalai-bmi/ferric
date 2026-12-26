@@ -768,6 +768,8 @@ impl Tensor {
             Some(s) => s.contiguous(),
             None => Tensor::zeros(&self.ctx, &[h, dv, dk]),
         };
+        // each step reads the state twice and writes it once
+        work(3 * t * h * dv * dk);
         run(&self.ctx, GATED_DELTA_WGSL, "gdn",
             &[q.buf.as_ref(), k.buf.as_ref(), v.buf.as_ref(), gb.buf.as_ref(), &out, st.buf.as_ref(),
               &u32buf(&self.ctx, &[t as u32, h as u32, dk as u32, dv as u32, state.is_some() as u32])],
@@ -916,6 +918,8 @@ impl Tensor {
         assert_eq!(k.numel(), (off + t) * nkv * dh, "flash prefill: keys must be the {off} cached + {t} new rows");
         let out = empty(&self.ctx, t * nh * dh);
         let scale = 1.0 / (dh as f32).sqrt();
+        // every query against the keys up to its own, then as many values
+        work(2 * nh * dh * t * (off + t / 2 + 1));
         run(&self.ctx, FLASH_ATTN_PREFILL_WGSL, "flash_prefill",
             &[q.buf.as_ref(), k.buf.as_ref(), v.buf.as_ref(), &out,
               &unibuf(&self.ctx, &[nh as u32, nkv as u32, dh as u32, t as u32, scale.to_bits(), off as u32, 0, 0])],
@@ -940,6 +944,7 @@ impl Tensor {
             // Split-KV: partition the cache across workgroups, then merge. Two dispatches instead of
             // one, which is why it is gated on there being enough keys for the extra launch to pay.
             let part = empty(&self.ctx, nh * splits * (dh + 2));
+            work(2 * nh * dh * s);
             run(&self.ctx, FUSED_ATTN_SPLIT_WGSL, "fattn_split",
                 &[q.buf.as_ref(), k.buf.as_ref(), v.buf.as_ref(), &part,
                   &unibuf(&self.ctx, &[nh as u32, nkv as u32, dh as u32, s as u32,
@@ -949,6 +954,7 @@ impl Tensor {
                 &[&part, &out, &unibuf(&self.ctx, &[nh as u32, dh as u32, splits as u32, 0])],
                 (nh as u32, 1, 1));
         } else {
+            work(2 * nh * dh * s);
             run(&self.ctx, FUSED_ATTN_WGSL, "fattn",
                 &[q.buf.as_ref(), k.buf.as_ref(), v.buf.as_ref(), &out,
                   &unibuf(&self.ctx, &[nh as u32, nkv as u32, dh as u32, s as u32, scale.to_bits(), 0, 0, 0])],
@@ -972,6 +978,7 @@ impl Tensor {
         }
         let out = empty(&self.ctx, rows * out_f);
         let (grid, rs) = groups2d(rows * out_f);
+        work(rows * out_f * inn);
         run(&self.ctx, MATMUL_BT_WGSL, "matmul_bt", &[x.buf.as_ref(), wc.buf.as_ref(), &out, &u32buf(&self.ctx, &[rows as u32, out_f as u32, inn as u32, rs])], grid);
         Tensor::from_parts(&self.ctx, out, vec![rows, out_f])
     }
@@ -991,6 +998,7 @@ impl Tensor {
         }
         let out = empty(&self.ctx, rows * out_f);
         let (grid, rs) = groups2d(rows * out_f);
+        work(rows * out_f * inn);
         run(&self.ctx, MATMUL_BT_ACT_WGSL, "matmul_bt_act", &[x.buf.as_ref(), wc.buf.as_ref(), &out, &u32buf(&self.ctx, &[rows as u32, out_f as u32, inn as u32, act, rs])], grid);
         Tensor::from_parts(&self.ctx, out, vec![rows, out_f])
     }
@@ -1300,6 +1308,7 @@ impl Tensor {
             return Tensor::from_arc(&self.ctx, out, &oshape);
         }
         let out = empty(&self.ctx, bn * m * n);
+        work(bn * m * ka * n);
         // Pick the GEMM kernel by what the autotuner measured fastest for this shape+device (naive vs
         // register-blocked tiled). No single kernel wins on every GPU, so we select by measurement:
         // on M5 Max/Metal that's naive (~587 GFLOP/s); on GPUs where tiling wins, it's tiled. Untuned
@@ -1992,6 +2001,55 @@ enum Seg {
     External(Vec<crate::metal4::ExtOp>),
 }
 
+/// One queue submission as [`submit_log`] saw it.
+#[derive(Debug, Clone)]
+pub struct SubmitTime { pub kernels: Vec<String>, pub ms: f64 }
+
+struct SubmitLog { stop_ms: f64, separate: bool, open: Vec<String>, done: Vec<SubmitTime> }
+thread_local! { static SUBMIT_LOG: std::cell::RefCell<Option<SubmitLog>> = const { std::cell::RefCell::new(None) }; }
+
+/// **How long does one submission run?** While on, every submission made by a kernel is waited for, and
+/// its time from submit to done kept with the names of the kernels in it.
+///
+/// A graphics driver kills a submission that runs too long, whatever it was doing: amdgpu's limit is
+/// 2,000 ms on Linux 7.0 (`modinfo amdgpu`, `lockup_timeout`), after which it resets the ring and every
+/// buffer the job was to write reads back as zeros. So this must be asked with small inputs first, and
+/// a submission past `stop_ms` ends the process at once, before a longer one is tried. `separate` gives
+/// every dispatch its own submission, batched or not, to see which kernel it is.
+pub fn submit_log(stop_ms: f64, separate: bool) {
+    SUBMIT_LOG.with(|l| *l.borrow_mut() = Some(SubmitLog { stop_ms, separate, open: Vec::new(), done: Vec::new() }));
+}
+/// The submissions since the last call (or since [`submit_log`]); the log goes on.
+pub fn submit_log_take() -> Vec<SubmitTime> {
+    SUBMIT_LOG.with(|l| l.borrow_mut().as_mut().map(|l| std::mem::take(&mut l.done)).unwrap_or_default())
+}
+fn submit_separately() -> bool { SUBMIT_LOG.with(|l| l.borrow().as_ref().is_some_and(|l| l.separate)) }
+
+/// Every kernel submission goes through here.
+fn submit(ctx: &Context, enc: wgpu::CommandEncoder) {
+    let buf = enc.finish();
+    if !SUBMIT_LOG.with(|l| l.borrow().is_some()) {
+        ctx.queue.submit([buf]);
+        SUBMITS.with(|c| c.set(c.get() + 1));
+        return;
+    }
+    let t = profclock::now();
+    ctx.queue.submit([buf]);
+    SUBMITS.with(|c| c.set(c.get() + 1));
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    let ms = profclock::elapsed_ns(&t) as f64 / 1e6;
+    SUBMIT_LOG.with(|l| {
+        let mut l = l.borrow_mut();
+        let l = l.as_mut().expect("checked above");
+        let kernels = std::mem::take(&mut l.open);
+        if ms > l.stop_ms {
+            eprintln!("STOP: one submission took {ms:.0} ms (allowed here: {:.0}): {}", l.stop_ms, kernels.join(" "));
+            std::process::exit(4);
+        }
+        l.done.push(SubmitTime { kernels, ms });
+    });
+}
+
 /// (dispatches, submits) issued so far on this thread.
 pub fn op_counters() -> (u64, u64) { (DISPATCHES.with(|c| c.get()), SUBMITS.with(|c| c.get())) }
 /// Dispatches issued per kernel LABEL since the last reset. Empty unless `FERRIC_CENSUS` is set.
@@ -2052,10 +2110,140 @@ fn run(ctx: &Context, wgsl: &str, label: &str, binds: &[&wgpu::Buffer], g: (u32,
     if std::env::var("FERRIC_CENSUS").is_ok() {
         CENSUS.with(|c| *c.borrow_mut().entry(label.to_string()).or_insert(0) += 1);
     }
+    // A gather only lines an input up for the kernel the estimate is for.
+    let macs = if label == "gather" { 0 } else { WORK.take() };
+    if macs > 0 && let Some(budget) = submission_budget_ms(ctx) {
+        let cost = estimated_ms(label, macs);
+        if cost > budget && run_in_pieces(ctx, wgsl, label, binds, g, cost, budget) { return; }
+        charge(ctx, cost, budget);
+    }
     let _t = profclock::now();
     let (pipe, bgl) = pipeline_for(ctx, wgsl, label);
     add_ns(0, profclock::elapsed_ns(&_t));
     record_dispatch(ctx, label, &pipe, &bgl, binds, g);
+}
+
+// ---- no submission runs long enough for a driver to kill it ----
+//
+// A graphics driver resets the ring under a submission that runs past its limit: 2,000 ms on amdgpu
+// (Linux 7.0). The job's outputs then read back as zeros, everything else on that GPU suffers, and
+// another program's job in the meantime makes ours take longer still. Ferric met it twice on a Radeon
+// 8060S: a LM head over every row of a 30-token prompt, and over 131 rows, one dispatch each.
+//
+// So the kernels whose work grows with the prompt say how many multiply-adds they are about to do
+// (`work`), and outside Metal no submission is given more than about `BUDGET_MS` of them: a dispatch
+// larger than that is run in pieces, and an open batch is submitted before it grows past it.
+//
+// The pieces are ranges of the SAME workgroup grid, with the range's start added to the workgroup id, so
+// every output is computed by the same instructions from the same inputs as before: bit-identical, with
+// nothing copied. (WebGPU has no way to start a dispatch elsewhere than at 0.)
+
+thread_local! {
+    /// Multiply-adds of the next kernel, as its caller counted them.
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Estimated milliseconds already in the open batch.
+    static BATCH_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// The next kernel this thread runs does `macs` multiply-adds.
+pub(crate) fn work(macs: usize) { WORK.set(macs as u64); }
+
+/// Estimated milliseconds one submission may hold. The estimate is a slow device's (see
+/// [`estimated_ms`]) and the smallest limit known is 2,000 ms.
+const BUDGET_MS: f64 = 100.0;
+
+/// `None` where submissions are not bounded: Metal, whose limit is long and whose kernels were measured
+/// without this, and the browser. `FERRIC_SUBMIT_MS=<ms>` sets the budget anywhere, 0 turns it off.
+fn submission_budget_ms(ctx: &Context) -> Option<f64> {
+    if let Some(b) = SUBMIT_BUDGET.get() { return Some(b).filter(|b| *b > 0.0); }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static ASKED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+        if let Some(b) = *ASKED.get_or_init(|| std::env::var("FERRIC_SUBMIT_MS").ok().and_then(|v| v.parse().ok())) {
+            return Some(b).filter(|b| *b > 0.0);
+        }
+    }
+    (!matches!(ctx.backend, wgpu::Backend::Metal | wgpu::Backend::BrowserWebGpu)).then_some(BUDGET_MS)
+}
+thread_local! { static SUBMIT_BUDGET: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) }; }
+/// Set this thread's budget (0: unbounded), or give it back to the default: for tests and measurements.
+pub fn set_submission_budget_ms(ms: Option<f64>) { SUBMIT_BUDGET.set(ms); }
+
+/// What a kernel takes on a slow device, in milliseconds. The rates are at or under the lowest ones seen
+/// on a Radeon 8060S (RADV, Mesa 26.2.4) on 26 December 2026, by `examples/submit_rates.rs` and by
+/// ferric-llama's `examples/submit_times.rs` on three real models. On that card a kernel that gives each of
+/// 64 lanes its own weight row to stream falls far behind, the more so the larger the weight: Q8_0 does
+/// 460 G multiply-adds a second with the `splitk` kernel and 3 with `flat`; Q6_K `flat` does 6.8 on a
+/// 32,768 x 2,048 matrix and 1.5 on a 248,320 x 5,120 head. So every `flat` kernel is taken at the slowest
+/// one's rate, Q2_0 excepted (26 on a real 27B). In G/s: 16-bit flat 1.4, matmul_bt 1.5, NVFP4 1.9, IQ4
+/// 6.4, MXFP4 6.5 (small matrix only), K-quants splitk 9.4, fused SwiGLU 18.8, attention 25, delta net 36,
+/// plain matmul 200. A guess too low costs a few more submissions; one too high is what this exists to
+/// prevent.
+fn estimated_ms(label: &str, macs: u64) -> f64 {
+    let g_per_s = if label == "matmul_q2_0_flat" { 10.0 }
+        else if label.contains("_flat") || label.starts_with("matmul_bt") || label.contains("nvfp4") || label.contains("mxfp4") { 1.4 }
+        else if label.contains("_iq4_") { 5.0 }
+        else if label.starts_with("matmul") { 8.0 }
+        else { 20.0 };
+    macs as f64 / (g_per_s * 1e6)
+}
+
+/// Count `ms` against the open batch, and submit what it holds first if together they are too much.
+fn charge(ctx: &Context, ms: f64, budget: f64) {
+    if !BATCH.with(|b| b.borrow().is_some()) { return; }
+    let held = BATCH_MS.get();
+    if held > 0.0 && held + ms > budget {
+        let segs = BATCH.with(|b| b.borrow_mut().replace(Vec::new())).expect("checked above");
+        submit_segments(ctx, segs);
+        BATCH_MS.set(ms);
+    } else {
+        BATCH_MS.set(held + ms);
+    }
+}
+
+/// `wgsl` with `piece_base` (a uniform at binding `at`) added to its workgroup id, or `None` for a kernel
+/// this cannot be done to by its text: one that asks how many workgroups there are, or for neither id.
+fn with_base(wgsl: &str, at: usize) -> Option<String> {
+    if wgsl.contains("num_workgroups") { return None; }
+    let main = wgsl.find("fn main(")?;
+    let open = main + wgsl[main..].find('{')?;
+    let size: Vec<&str> = {
+        let w = wgsl[..main].rfind("@workgroup_size(")? + "@workgroup_size(".len();
+        wgsl[w..w + wgsl[w..].find(')')?].split(',').map(str::trim).collect()
+    };
+    let axis = |i: usize| size.get(i).copied().unwrap_or("1");
+    let (mut head, mut lets) = (wgsl[main..open].to_string(), String::new());
+    for (what, scale) in [("@builtin(global_invocation_id) ", format!(" * vec3<u32>({}, {}, {})", axis(0), axis(1), axis(2))), ("@builtin(workgroup_id) ", String::new())] {
+        let Some(i) = head.find(what).map(|i| i + what.len()) else { continue };
+        let name = head[i..i + head[i..].find(':')?].trim().to_string();
+        head.replace_range(i..i + name.len(), &format!("{name}_in_piece"));
+        lets.push_str(&format!(" let {name} = {name}_in_piece + piece_base.xyz{scale};"));
+    }
+    if lets.is_empty() { return None; }
+    Some(format!("{}{head}{{{lets}{}\n@group(0) @binding({at}) var<uniform> piece_base: vec4<u32>;\n", &wgsl[..main], &wgsl[open + 1..]))
+}
+
+/// Run one dispatch as several, each a range of its grid along the longest axis. `false`: not possible,
+/// nothing was run.
+fn run_in_pieces(ctx: &Context, wgsl: &str, label: &str, binds: &[&wgpu::Buffer], g: (u32, u32, u32), cost: f64, budget: f64) -> bool {
+    let Some(src) = with_base(wgsl, binds.len()) else { return false };
+    let g = [g.0, g.1, g.2];
+    let axis = (0..3).max_by_key(|&i| (g[i], std::cmp::Reverse(i))).expect("three axes");
+    let pieces = ((cost / budget).ceil() as u32).clamp(1, g[axis]);
+    let (pipe, bgl) = pipeline_for(ctx, &src, label);
+    let step = g[axis].div_ceil(pieces);
+    for from in (0..g[axis]).step_by(step as usize) {
+        let mut size = g;
+        size[axis] = step.min(g[axis] - from);
+        let mut base = [0u32; 4];
+        base[axis] = from;
+        charge(ctx, cost * size[axis] as f64 / g[axis] as f64, budget);
+        let base = unibuf(ctx, &base);
+        let mut all = binds.to_vec();
+        all.push(&base);
+        record_dispatch(ctx, label, &pipe, &bgl, &all, (size[0], size[1], size[2]));
+    }
+    true
 }
 
 /// Bind `binds` (as bindings 0..n of group 0) and dispatch `pipe` — into the open batch's compute
@@ -2072,6 +2260,7 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
     });
     add_ns(1, profclock::elapsed_ns(&_t));
     DISPATCHES.with(|c| c.set(c.get() + 1));
+    SUBMIT_LOG.with(|l| if let Some(l) = l.borrow_mut().as_mut() { l.open.push(label.to_string()); });
     // Kernel-name tracing, cached: this sits on the hot path (hundreds of dispatches per token), so the
     // env lookup happens once rather than per dispatch. Worth keeping — tracing labels is what showed the
     // per-token cost was 3 `gather` copies per layer rather than the attention everyone assumes.
@@ -2135,8 +2324,7 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
     if let Some(bg) = bg {
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         record(&mut enc, &bg);
-        ctx.queue.submit([enc.finish()]);
-        SUBMITS.with(|c| c.set(c.get() + 1));
+        submit(ctx, enc);
     }
 }
 
@@ -2150,14 +2338,18 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
 /// recorded after this fall back to per-op submits: correctness over batching.
 pub(crate) fn flush_batch(ctx: &Context) {
     let Some(segs) = BATCH.with(|b| b.borrow_mut().take()) else { return };
+    BATCH_MS.set(0.0);
+    submit_segments(ctx, segs);
+}
+
+fn submit_segments(ctx: &Context, segs: Vec<Seg>) {
     for seg in segs {
         match seg {
             Seg::Wgsl(enc, _keep, pass) => {
                 // ⚠ ORDER. The pass borrows the encoder's recording state; `forget_lifetime` hid
                 // that from the compiler, so dropping it first is now a hand-maintained invariant.
                 drop(pass);
-                ctx.queue.submit([enc.finish()]);
-                SUBMITS.with(|c| c.set(c.get() + 1));
+                submit(ctx, enc);
             }
             #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
             Seg::External(ops) => {
@@ -2174,10 +2366,12 @@ pub(crate) fn flush_batch(ctx: &Context) {
 }
 
 pub fn batch<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
+    if submit_separately() { return f(); }
     // Re-entrant safe: an inner batch() just joins the outer one.
     let outermost = BATCH.with(|b| {
         if b.borrow().is_some() { false } else {
             *b.borrow_mut() = Some(Vec::new());
+            BATCH_MS.set(0.0);
             true
         }
     });
@@ -5001,5 +5195,88 @@ mod flash_offset_tests {
             let err = got.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0f64, f64::max);
             assert!(err < 2e-5, "T={t} off={off}: max |Δ| vs float64 {err:.2e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+
+    #[test]
+    fn the_start_of_a_piece_is_added_to_the_workgroup_id() {
+        let flat = "@group(0) @binding(0) var<uniform> d: vec4<u32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n    let i = gid.x;\n}\n";
+        let s = with_base(flat, 3).unwrap();
+        assert!(s.contains("fn main(@builtin(global_invocation_id) gid_in_piece: vec3<u32>) { let gid = gid_in_piece + piece_base.xyz * vec3<u32>(64, 1, 1);\n    let i = gid.x;"), "{s}");
+        assert!(s.contains("@group(0) @binding(3) var<uniform> piece_base: vec4<u32>;"));
+        let split = "@compute @workgroup_size(8, 4)\nfn main(@builtin(workgroup_id) wg: vec3<u32>,\n        @builtin(local_invocation_id) lid: vec3<u32>) {\n    let i = wg.x + lid.x;\n}\n";
+        let s = with_base(split, 1).unwrap();
+        assert!(s.contains("let wg = wg_in_piece + piece_base.xyz;") && s.contains("@builtin(local_invocation_id) lid: vec3<u32>) {"), "{s}");
+        assert!(with_base("@compute @workgroup_size(1)\nfn main(@builtin(num_workgroups) n: vec3<u32>) { }", 1).is_none());
+        assert!(with_base("@compute @workgroup_size(1)\nfn main(@builtin(local_invocation_index) n: u32) { }", 1).is_none());
+    }
+
+    /// Every kernel that is ever split, whole and in pieces, alone and inside a batch: the same bits.
+    #[test]
+    fn work_done_in_pieces_is_bit_identical() {
+        let Ok(ctx) = pollster::block_on(Context::new()) else { eprintln!("no GPU context — skipping"); return };
+        let ctx = Arc::new(ctx);
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut noise = |n: usize| -> Vec<f32> { (0..n).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 33) as i32 % 2001 - 1000) as f32 / 700.0 }).collect() };
+        // (values per block, bytes per block) and where a block's half-float scales sit: random codes, sane scales
+        let packed = |ty: u32, rows: usize, cols: usize, r: &mut dyn FnMut(usize) -> Vec<f32>| -> QMatrix {
+            let (bv, bb) = QMatrix::block_bytes(ty).unwrap();
+            let mut b: Vec<u8> = r(rows * cols / bv * bb).iter().map(|x| (x * 90.0) as i32 as u8).collect();
+            let at: &[usize] = match ty { 12 | 13 => &[0, 2], 14 => &[208], _ => &[0] };
+            for blk in b.chunks_exact_mut(bb) { for &o in at { blk[o..o + 2].copy_from_slice(&0x2800u16.to_le_bytes()); } }
+            QMatrix::from_bytes(&ctx, &b, ty, rows, cols).unwrap()
+        };
+        // The LM head's shape class (16,384 outputs and up takes the `flat` kernels past two rows) and a small one.
+        let mut mats = Vec::new();
+        for ty in [2u32, 6, 8, 12, 13, 14, 23, 42] { for rows in [16384usize, 512] { mats.push((ty, packed(ty, rows, 256, &mut noise))); } }
+        let half: Vec<u8> = noise(512 * 256).iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        mats.push((30, QMatrix::from_bytes(&ctx, &half, 30, 512, 256).unwrap()));
+        let x9 = Tensor::from_vec(&ctx, &noise(9 * 256), &[9, 256]);
+        let (a, b) = (Tensor::from_vec(&ctx, &noise(3 * 40 * 24), &[3, 40, 24]), Tensor::from_vec(&ctx, &noise(3 * 24 * 50), &[3, 24, 50]));
+        let w = Tensor::from_vec(&ctx, &noise(300 * 256), &[300, 256]);
+        let (q, kv) = (Tensor::from_vec(&ctx, &noise(33 * 4 * 16), &[33, 64]), Tensor::from_vec(&ctx, &noise(33 * 2 * 16), &[33, 32]));
+        let (gq, gk, gv, gb) = (Tensor::from_vec(&ctx, &noise(5 * 2 * 8), &[5, 2, 8]), Tensor::from_vec(&ctx, &noise(5 * 2 * 8), &[5, 2, 8]),
+                                Tensor::from_vec(&ctx, &noise(5 * 2 * 80), &[5, 2, 80]), Tensor::from_vec(&ctx, &noise(5 * 4), &[5, 4]));
+        type Op<'a> = Box<dyn Fn() -> Tensor + 'a>;
+        let mut ops: Vec<(String, u64, Op)> = Vec::new();
+        for (ty, m) in &mats {
+            for t in [1usize, 2, 3, 9] {
+                let x = x9.narrow(0, 0, t).contiguous();
+                let macs = (t * 256 * m.rows()) as u64;
+                ops.push((format!("type {ty} [{}x256], {t} rows", m.rows()), macs, Box::new(move || x.matmul_q(m))));
+            }
+        }
+        for (ty, m) in mats.iter().filter(|(ty, m)| [12, 13, 14].contains(ty) && m.rows() == 512) {
+            let x = x9.clone();
+            ops.push((format!("type {ty} swiglu"), 9 * 256 * 512, Box::new(move || x.try_matmul_swiglu(m).unwrap())));
+        }
+        ops.push(("bmm".into(), 3 * 40 * 24 * 50, Box::new(|| a.matmul(&b))));
+        ops.push(("matmul_bt".into(), 9 * 256 * 300, Box::new(|| x9.matmul_bt(&w))));
+        ops.push(("flash_prefill".into(), 2 * 4 * 16 * 33 * 17, Box::new(|| q.flash_attention_prefill(&kv, &kv, 4, 2, 16))));
+        ops.push(("gdn".into(), 3 * 5 * 2 * 80 * 8, Box::new(|| gq.gated_delta_rule(&gk, &gv, &gb, 2, 8, 80))));
+        let run = |f: &Op, budget: f64, batched: bool| -> (Vec<u32>, u64) {
+            set_submission_budget_ms(Some(budget));
+            reset_op_counters();
+            let y = if batched { batch(&ctx, || f().add(&f())) } else { f() };
+            let n = op_counters().1;
+            let v = pollster::block_on(y.to_vec()).iter().map(|x| x.to_bits()).collect();
+            set_submission_budget_ms(None);
+            (v, n)
+        };
+        for (name, macs, f) in &ops {
+            for batched in [false, true] {
+                let (whole, n0) = run(f, 0.0, batched);
+                assert!(whole.iter().any(|x| f32::from_bits(*x) != 0.0), "{name}: all zeros");
+                // about five pieces at the fast kernels' rate, more at the slow ones'
+                let (parts, n1) = run(f, estimated_ms("", *macs) / 4.5, batched);
+                assert!(n1 > n0, "{name}: {n1} submissions in pieces, {n0} whole: it was not split");
+                assert!(parts == whole, "{name}{}: in pieces, {} of {} values differ", if batched { " (batched)" } else { "" }, parts.iter().zip(&whole).filter(|(a, b)| a != b).count(), whole.len());
+            }
+        }
+        eprintln!("{} kernels and shapes, the same bits in pieces", ops.len());
     }
 }

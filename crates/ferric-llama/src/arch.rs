@@ -515,8 +515,34 @@ pub const REGISTRY: &[Arch] = &[
                   reference's on all four, with logits drifting by ~1 as the reference's own \
                   batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
                   llama-tokenize; chat ids equal to the reference server's on two conversations. \
-                  NOT done: the next-N draft block (blk.40, not loaded), images, batched decode. \
-                  Gate: scripts/qwen4exp_vs_reference.sh" },
+                  ⭐ Batched decode: examples/batched_decode_qwen4exp.rs, 24 greedy steps, batches of 2, 3 \
+                  and 4 sequences (6 to 77 ids) and one of 2,060/33/2,075 ids (two past the selector's \
+                  budget): every sequence has the ids it has alone, logits within 1.7e-5. The next-N \
+                  draft block (blk.40, opt-in: FERRIC_Q4_DRAFT=<K>): scripts/qwen4exp_draft_vs_reference.sh, \
+                  the block run on the reference's trunk residuals over 5/45/504 prompt ids plus a chain \
+                  of 4 drafts: worst |logit diff| 7.7e-3, 5.8e-3, 4.9e-3 on logits up to 39, top token \
+                  equal on all 9/49/508 rows, draft chains identical; 96 greedy tokens with 1, 2 and 3 \
+                  drafts per pass on the 45- and 504-id prompts have the ids of plain decode. \
+                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file), on \
+                  three of 100, 112 and 300 tokens. Tower: rows within 1.2e-5, 7.1e-6 and 4.7e-4 \
+                  (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
+                  float32, same projector weights); llama.cpp's own rows are 7.4e-3 to 9.8e-3 from it \
+                  (its merger takes the GELU by the tanh formula; on the third picture most of the gap has \
+                  another cause, not found). Language side, both runtimes on ferric's rows, the \
+                  reference's Metal backend kept to its float kernels, 131/138/332 prompt ids plus 32 \
+                  greedy steps: with its routing imposed worst |logit diff| 3.9e-3, 1.6e-3, 1.5e-2, median \
+                  row about 2e-4, top token equal on every row, greedy ids identical. Routing for itself \
+                  ferric makes 149 of 24,040 prompt decisions differently, all behind one near-tie of \
+                  3.8e-6 router logits, and the greedy ids are identical on two prompts and for 20 steps \
+                  (the whole answer) on the third. Another picture, a blank one or its squares shuffled \
+                  moves the last row by 9.9 to 18.3 logits; its own by 0. (The reference's batched kernels, \
+                  half precision, stand 0.6 to 2.5 logits from its float ones on the picture rows and \
+                  answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
+                  Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
+                  the reference server, the fourth but for a full stop. \
+                  NOT done: video, more than one picture per request, drafting after a picture. \
+                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh, \
+                  scripts/qwen4exp_picture_answers.sh" },
 
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,
