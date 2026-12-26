@@ -1293,6 +1293,7 @@ impl Tensor {
     /// (caller falls back to `matmul_q(w).swiglu(n_ff)`).
     pub fn try_matmul_swiglu(&self, w: &QMatrix) -> Option<Tensor> {
         if w.shards.len() == 1 {
+            crate::work(self.numel() * w.shards[0].rows());
             match &w.shards[0] {
                 QShard::Q4_K(sh) => return Some(self.matmul_q4_k_swiglu(sh)),
                 QShard::Q5_K(sh) => return Some(self.matmul_q5_k_swiglu(sh)),
@@ -1313,6 +1314,7 @@ impl Tensor {
                 }
                 _ => {}
             }
+            crate::work(0);
         }
         None
     }
@@ -1347,7 +1349,8 @@ impl Tensor {
         Tensor::from_parts(&self.ctx, out, vec![rows, n_embd])
     }
     fn matmul_qshard(&self, w: &QShard) -> Tensor {
-        match w {
+        crate::work(self.numel() * w.rows());
+        let y = match w {
             // Opt-in NVIDIA tensor-core prefill (`FERRIC_COOP16`): a multi-row (prefill) Q2_0 matmul on
             // (matmul_q2_0 itself carries the opt-in coop16 prefill fast-path — see there.)
             QShard::Iq2Xxs(w) => self.matmul_iq2_xxs(w),
@@ -1374,7 +1377,9 @@ impl Tensor {
             #[cfg(not(target_arch = "wasm32"))]
             QShard::File(w) => self.matmul_q_file(w),
             QShard::Dense(w) => self.matmul(&w.wt),
-        }
+        };
+        crate::work(0); // a path that bypassed `run` leaves the estimate unused
+        y
     }
 }
 
@@ -2541,6 +2546,7 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q4_K_SWIGLU_ID_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
+        crate::work(2 * n * inn);
         run(&self.ctx, &src, "matmul_q4_k_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
@@ -2561,6 +2567,7 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q6_K_ID_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
+        crate::work(n * inn);
         run(&self.ctx, &src, "matmul_q6_k_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32])], grid);
@@ -2583,6 +2590,7 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
+        crate::work(n * k * inn);
         run(&self.ctx, &src, "matmul_q6_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
@@ -2607,6 +2615,7 @@ impl Tensor {
         let wg = n.div_ceil(64);
         let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(n * k * inn);
         run(&self.ctx, MATMUL_Q5_0_ID_WSUM_WGSL, "matmul_q5_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
               &u32buf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32])], grid);
@@ -2634,6 +2643,7 @@ impl Tensor {
         let wg = n.div_ceil(64);
         let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(2 * n * inn);
         run(&self.ctx, MATMUL_Q5_0_RELU2_ID_WGSL, "matmul_q5_0_relu2_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
               &u32buf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32])], grid);
@@ -2651,6 +2661,7 @@ impl Tensor {
         let n = t * k * eff;
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(2 * n * inn);
         run(&self.ctx, MATMUL_Q8_0_SWIGLU_ID_WGSL, "matmul_q8_0_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
@@ -2668,6 +2679,7 @@ impl Tensor {
         let n = t * out_pe;
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(n * k * inn);
         run(&self.ctx, MATMUL_Q8_0_ID_WSUM_WGSL, "matmul_q8_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
@@ -2686,6 +2698,7 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q4_K_ID_WSUM_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
+        crate::work(n * k * inn);
         run(&self.ctx, &src, "matmul_q4_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
@@ -4899,6 +4912,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "f32").replace("__HELPERS__", NVFP4_HELPERS)
             .replace("__ROWDOT__", &SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY));
+        crate::work(2 * n * inn);
         run(&self.ctx, &src, "matmul_nvfp4_situ_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
@@ -4926,6 +4940,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "vec4<f32>").replace("__HELPERS__", Q4_K_HELPERS)
             .replace("__ROWDOT__", &SITU_ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER));
+        crate::work(2 * n * inn);
         run(&self.ctx, &src, "matmul_q5_k_situ_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
@@ -4952,6 +4967,7 @@ impl Tensor {
             "NVFP4 rewrites the template's block stride and expects exactly one site");
         let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("in_dim / 256u", "in_dim / 64u")
             .replace("__HELPERS__", NVFP4_HELPERS).replace("__BODY__", NVFP4_BODY);
+        crate::work(n * k * inn);
         run(&self.ctx, &src, "matmul_nvfp4_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
               &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
