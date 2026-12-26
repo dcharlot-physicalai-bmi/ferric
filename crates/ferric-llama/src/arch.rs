@@ -523,20 +523,26 @@ pub const REGISTRY: &[Arch] = &[
                   of 4 drafts: worst |logit diff| 7.7e-3, 5.8e-3, 4.9e-3 on logits up to 39, top token \
                   equal on all 9/49/508 rows, draft chains identical; 96 greedy tokens with 1, 2 and 3 \
                   drafts per pass on the 45- and 504-id prompts have the ids of plain decode. \
-                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file): the \
-                  tower is checked, the language side is NOT. On three pictures (320x320, 500x220, \
-                  640x488: 100, 112, 300 tokens) the tower's rows are within 1.2e-5, 7.1e-6 and 4.7e-4 \
+                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file), on \
+                  three of 100, 112 and 300 tokens. Tower: rows within 1.2e-5, 7.1e-6 and 4.7e-4 \
                   (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
-                  float32, on the same projector weights). llama.cpp's own rows are 7.4e-3, 9.8e-3 and \
-                  9.7e-3 from it: its merger takes the GELU by the tanh formula. Given that formula ferric \
-                  is within 6.8e-4, 9.8e-4 and 8.5e-3 of llama.cpp, so on the third picture most of the \
-                  gap has another cause, not found. Rotary positions equal the reference's on \
-                  all three prompts (131, 138 and 332 ids). ⚠ No logits and no answer have been compared: the first prompt with a \
-                  picture hung the Radeon 8060S (RADV; ring gfx_0.0.0 timeout, driver reset) and nothing was \
-                  retried. No earlier run of this family on an AMD GPU is recorded (the text comparisons above \
-                  are Metal), so whether text hangs that card too is not known. Until scripts/qwen4exp_mm_vs_reference.sh passes, a picture answer is unverified. \
+                  float32, same projector weights); llama.cpp's own rows are 7.4e-3 to 9.8e-3 from it \
+                  (its merger takes the GELU by the tanh formula; on the third picture most of the gap has \
+                  another cause, not found). Language side, both runtimes on ferric's rows, the \
+                  reference's Metal backend kept to its float kernels, 131/138/332 prompt ids plus 32 \
+                  greedy steps: with its routing imposed worst |logit diff| 3.9e-3, 1.6e-3, 1.5e-2, median \
+                  row about 2e-4, top token equal on every row, greedy ids identical. Routing for itself \
+                  ferric makes 149 of 24,040 prompt decisions differently, all behind one near-tie of \
+                  3.8e-6 router logits, and the greedy ids are identical on two prompts and for 20 steps \
+                  (the whole answer) on the third. Another picture, a blank one or its squares shuffled \
+                  moves the last row by 9.9 to 18.3 logits; its own by 0. (The reference's batched kernels, \
+                  half precision, stand 0.6 to 2.5 logits from its float ones on the picture rows and \
+                  answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
+                  Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
+                  the reference server, the fourth but for a full stop. \
                   NOT done: video, more than one picture per request, drafting after a picture. \
-                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh" },
+                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh, \
+                  scripts/qwen4exp_picture_answers.sh" },
 
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,

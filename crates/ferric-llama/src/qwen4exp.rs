@@ -83,10 +83,9 @@
 //!   block's pooled key is rotated to is the three-part position of its first member. Attention
 //!   stays causal inside a picture.
 //!
-//! ⚠ What has been checked of this: the tower's rows and the positions, on the real file; and, on a
-//! tiny model of noise, that a picture prompt gives the same rows however it is fed and that the
-//! picture, its shape and its hashed id all matter. NOT the logits or an answer of the real model with
-//! a picture: that run hung the one GPU it was tried on (the registry note in `arch.rs` says where).
+//! `scripts/qwen4exp_mm_vs_reference.sh` compares every stage with the reference, and the tower with the
+//! authors' own class; the numbers are in the registry note in `arch.rs`. Hold ferric to the reference's
+//! float kernels there, not to its batched ones: on picture rows those two are whole logits apart.
 //!
 //! **Left out, on purpose:** video; the draft block after a picture; sequence edits other than
 //! appending. Expert
