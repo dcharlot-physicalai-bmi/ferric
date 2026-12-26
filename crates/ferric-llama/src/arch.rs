@@ -546,10 +546,10 @@ pub const REGISTRY: &[Arch] = &[
                   FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.2e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
                   greedy ids identical, the selector's 7,450 selections included, and one-token decode \
                   equals prefill BIT FOR BIT (1,443 rows). Against the host path with its routing imposed, \
-                  504 prompt ids and 32 steps: 1.8e-4 on an NVIDIA Thor (Q4_K_XL), 4.4e-4 on a Radeon 8060S \
+                  504 prompt ids and 32 steps: 2.0e-4 on an NVIDIA Thor (Q4_K_XL), 4.4e-4 on a Radeon 8060S \
                   (Q4_K_M). Decode there 39 and 48 tokens/s where the reference's server does 41 and 47; a \
                   504-id prompt 2.1 s and 0.8 s where it takes 0.6 s and 0.5 s, its matrix units working in half precision. \
-                  Longest submission on the Radeon at prompts of 1 to 2,800 rows: 27 ms. \
+                  Longest submission on the Radeon at prompts of 1 to 2,800 rows: 28 ms. \
                   NOT done: video, more than one picture per request, drafting after a picture. \
                   Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh, \
                   scripts/qwen4exp_picture_answers.sh; speed: scripts/qwen4exp_speed.sh" },
