@@ -11,14 +11,14 @@
 # Both servers open the GPU: run this under gpu-lock on a shared host. Ports: FERRIC_PORT (18475), REF_PORT
 # (18476). REF_ARGS: default `-ngl 99 -ub 16 --mmproj-device BLAS`, the paths that keep activations in
 # float32 (see scripts/inkling2_vs_reference.sh). OUT: a folder to keep the replies in. ASK: which of
-# circle page photo large circle-thinking to ask (`large` is the photograph at 2240x1400, over the cap:
+# circle page photo large circle-thinking text to ask (`large` is the photograph at 2240x1400, over the cap:
 # 1000 rows, about half a minute of prompt on each side).
 set -u
 S="$1"; M="$2"; P="$3"; R="${4:-}"
 cd "$(dirname "$0")/.."
 FP="${FERRIC_PORT:-18475}"; RP="${REF_PORT:-18476}"
 D="$(mktemp -d)"; O="${OUT:-$D}"; mkdir -p "$O"
-ASK="${ASK:-circle page photo large circle-thinking}"
+ASK="${ASK:-circle page photo large circle-thinking text}"
 PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null; wait $p 2>/dev/null; done; rm -rf "$D"' EXIT
 up() { # port pid log: /health answers 200 once the model is loaded
@@ -49,6 +49,8 @@ for name, path, q, n, effort in jobs:
         {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": q}]}]}
     if effort: r["chat_template_kwargs"] = {"reasoning_effort": effort}
     json.dump(r, open(f"{out}/{name}.req", "w"))
+    if name == "circle":  # after the pictures, a question without one: nothing of them may be left
+        json.dump({**r, "max_tokens": 80, "messages": [{"role": "user", "content": "What is the capital of France? Answer in one word."}]}, open(f"{out}/text.req", "w"))
     if name == "circle":  # two pictures in one conversation: refused by name, not answered about one
         r["messages"][0]["content"].insert(0, r["messages"][0]["content"][0])
         json.dump(r, open(f"{out}/two.req", "w"))
@@ -70,7 +72,7 @@ fi
 python3 - "$O" "${R:+ref}" "$ASK" <<'PY'
 import json, sys
 out, ref, asked = sys.argv[1:]
-must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "large": ["bed"], "circle-thinking": ["red", "circle"]}
+must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "large": ["bed"], "circle-thinking": ["red", "circle"], "text": ["paris"]}
 bad, seen = [], {}
 two = open(f"{out}/two.ferric.txt").read()
 print("two pictures at once:", two[:300])

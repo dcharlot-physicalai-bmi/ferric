@@ -203,9 +203,11 @@ fn main() {
             // How much of that is the text model's own amplification: the same rows, each value moved by
             // 1e-5 of the rows' RMS one way or the other, against the same rows untouched, in ferric alone.
             let rms = (refrows.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / refrows.len() as f64).sqrt() as f32;
-            let mut s = 1u64;
-            let nudged: Vec<f32> = refrows.iter().map(|&x| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x + if s >> 63 == 0 { 1e-5 } else { -1e-5 } * rms }).collect();
-            report("  those nudged by 1e-5, self vs self", &from_ref, &all(&nudged).0, None);
+            for seed in 1..=4u64 {
+                let mut s = seed;
+                let nudged: Vec<f32> = refrows.iter().map(|&x| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x + if s >> 63 == 0 { 1e-5 } else { -1e-5 } * rms }).collect();
+                report(&format!("  those nudged by 1e-5, {seed}, vs self"), &from_ref, &all(&nudged).0, None);
+            }
             if ids.len() > 600 { println!("  (a long prompt: no controls)"); continue; }
             if j == 0 {
                 let mut c = Cache::new(&m.cfg);
