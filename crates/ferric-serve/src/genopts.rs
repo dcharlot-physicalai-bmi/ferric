@@ -734,6 +734,8 @@ impl Emitter {
 pub(crate) struct ReasoningSplit {
     open: String,
     close: String,
+    /// Markers dropped from the ANSWER (outside the reasoning block): a block format's framing.
+    framing: Vec<String>,
     inside: bool,
     buf: String,
     pub reasoning: String,
@@ -744,26 +746,43 @@ impl ReasoningSplit {
     /// `started` = the prompt already opened the block (a template that ends its generation prompt with
     /// `<think>\n`): everything up to the close marker is reasoning.
     pub fn new(open: &str, close: &str, started: bool) -> ReasoningSplit {
-        ReasoningSplit { open: open.into(), close: close.into(), inside: started, buf: String::new(),
+        ReasoningSplit { open: open.into(), close: close.into(), framing: Vec::new(), inside: started, buf: String::new(),
                          reasoning: String::new(), content: String::new() }
+    }
+
+    /// Also drop these markers wherever they appear outside the reasoning block. Inkling's reply is
+    /// `<|message_model|><|content_thinking|>…<|end_message|><|message_model|><|content_text|>…<|end_message|>`:
+    /// the thinking block is the reasoning, and the headers and the closing marker of a text block
+    /// are framing, not text.
+    pub fn with_framing(mut self, markers: &[&str]) -> ReasoningSplit {
+        self.framing = markers.iter().map(|m| m.to_string()).collect();
+        self
     }
 
     pub fn push(&mut self, piece: &str) -> (String, String) {
         self.buf.push_str(piece);
         let (mut r, mut c) = (String::new(), String::new());
         loop {
-            let marker = if self.inside { self.close.clone() } else { self.open.clone() };
-            if let Some(p) = self.buf.find(&marker) {
+            // The marker that flips the state, then (outside the block only) the framing to drop.
+            let mut markers: Vec<String> = vec![if self.inside { self.close.clone() } else { self.open.clone() }];
+            if !self.inside { markers.extend(self.framing.iter().cloned()); }
+            // The earliest occurrence wins; at one position, the flipping marker.
+            let found = markers.iter().enumerate()
+                .filter_map(|(i, m)| self.buf.find(m.as_str()).map(|p| (p, i)))
+                .min();
+            if let Some((p, i)) = found {
                 let head: String = self.buf[..p].to_string();
                 if self.inside { r.push_str(&head) } else { c.push_str(&head) }
-                self.buf = self.buf[p + marker.len()..].to_string();
-                self.inside = !self.inside;
+                self.buf = self.buf[p + markers[i].len()..].to_string();
+                if i == 0 { self.inside = !self.inside; }
                 continue;
             }
-            // Keep the longest tail that is a proper prefix of the marker; release the rest.
+            // Keep the longest tail that is a proper prefix of a marker; release the rest.
             let mut hold = 0;
-            for k in (1..marker.len().min(self.buf.len() + 1)).rev() {
-                if marker.is_char_boundary(k) && self.buf.ends_with(&marker[..k]) { hold = k; break; }
+            for marker in &markers {
+                for k in (1..marker.len().min(self.buf.len() + 1)).rev() {
+                    if marker.is_char_boundary(k) && self.buf.ends_with(&marker[..k]) { hold = hold.max(k); break; }
+                }
             }
             let mut cut = self.buf.len() - hold;
             while !self.buf.is_char_boundary(cut) { cut -= 1; }
@@ -787,6 +806,11 @@ impl ReasoningSplit {
         let rest = std::mem::take(&mut self.buf);
         if self.inside { self.reasoning.push_str(&rest); (rest, String::new()) } else { self.content.push_str(&rest); (String::new(), rest) }
     }
+}
+
+/// Is this the Inkling chat template? The reference's own test (`is_inkling_template`).
+pub(crate) fn is_inkling_template(src: &str) -> bool {
+    src.contains("<|message_user|>") && src.contains("<|content_image|>")
 }
 
 /// OpenAI message `content`: a string, null, or an array of parts. Text parts are joined with a newline
@@ -978,6 +1002,16 @@ mod tests {
         let mut sp = ReasoningSplit::new("<|channel>thought", "<channel|>", false);
         assert_eq!(split_all(&mut sp, &["<|channel>thought\nParis is the capital.<channel|>Paris"]),
                    ("Paris is the capital.".to_string(), "Paris".to_string()));
+        // Inkling's blocks: the thinking block is the reasoning, the framing of the text block is dropped,
+        // whatever the token boundaries.
+        let ink = || ReasoningSplit::new("<|content_thinking|>", "<|end_message|>", false)
+            .with_framing(&["<|message_model|>", "<|content_text|>", "<|end_message|>"]);
+        assert_eq!(split_all(&mut ink(), &["<|message_model|>", "<|content_thinking|>", "One word", ".", "<|end_message|>",
+                                           "<|message_model|>", "<|content_text|>", "Paris", "<|end_message|>"]),
+                   ("One word.".to_string(), "Paris".to_string()));
+        assert_eq!(split_all(&mut ink(), &["<|message_mo", "del|><|content_te", "xt|>Par", "is<|end_mess", "age|>"]),
+                   (String::new(), "Paris".to_string()));
+        assert_eq!(split_all(&mut ink(), &["<|message_model|><|content_text|>a < b <| c"]), (String::new(), "a < b <| c".to_string()));
         // no block at all: all content
         let mut sp = ReasoningSplit::new("<think>", "</think>", false);
         assert_eq!(split_all(&mut sp, &["Just ", "an answer."]), (String::new(), "Just an answer.".to_string()));

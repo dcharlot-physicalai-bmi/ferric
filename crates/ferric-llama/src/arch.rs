@@ -67,6 +67,9 @@ pub enum Runtime {
     /// have loaded a hyv4 checkpoint AS A DEEPSEEK2 MODEL — the exact "fluent, confident, wrong
     /// text" failure the registry exists to prevent. Only `Status::Untried` stood in the way.
     Hyv4,
+    /// [`crate::inkling2`] — looped MoE with relative-position attention, sinks, short convolutions
+    /// and depth mixing. Computes on the host.
+    Inkling2,
 }
 
 impl Runtime {
@@ -83,6 +86,7 @@ impl Runtime {
             Runtime::DeepSeek2 => "deepseek2",
             Runtime::Cosmos => "cosmos",
             Runtime::Hyv4 => "hyv4",
+            Runtime::Inkling2 => "inkling2",
         }
     }
 }
@@ -518,6 +522,32 @@ pub const REGISTRY: &[Arch] = &[
                   implementation (FERRIC_MOE_REF) and agrees to 1.8e-8, but nothing has been diffed \
                   against a REFERENCE RUNTIME, so this is not Verified" },
 
+    Arch { name: "inkling2_loop", runtime: Runtime::Inkling2, status: Status::Verified,
+           note: "Inkling-2-Mini (128 experts, top-8; 24 blocks of which 6..18 run 3 times through \
+                  loop controllers, so 48 layer visits each with its own KV and conv state): \
+                  relative-position attention with a per-query sink, short convolutions on K, V and \
+                  both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale. \
+                  COMPUTES ON THE HOST (threads), not the GPU: about 12 prompt ids/s and 2-3 new ids/s \
+                  on an M3 Ultra. Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own \
+                  code) on Inkling-2-Mini-UD-Q4_K_M, 2026-12-25, scripts/inkling2_vs_reference.sh. \
+                  Against its GPU kernels at micro-batch 16 (the reference path that keeps \
+                  activations in f32, as ferric does), every row of 12 / 54 / 443 / 1255 ids plus 31 \
+                  greedy steps each (1255 is past the 1024 window): max |logit difference| 2.5e-5 / \
+                  2.1e-5 / 9.3e-5 / 3.8e-4 of ~29.9, the same argmax on all 1888 rows, all four \
+                  32-id greedy continuations identical. Decode-by-one and chunked feeding equal one \
+                  prefill bit for bit. ⚠ Do NOT expect that against the reference's other paths: its \
+                  host kernels round activations to 8-bit blocks and its large-batch GPU kernels \
+                  round too, and this model amplifies it; the reference then differs from ITSELF by \
+                  2-17 at the worst logit and in up to 5% of argmaxes (measured, in the script's \
+                  header), and ferric differs from those paths by the same amount. Block by block \
+                  against the host kernels with that rounding imitated, each of the 48 visits on \
+                  the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
+                  pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
+                  22/22 multi-script strings; ferric-serve renders the file's template and answers \
+                  \"Paris\" with the thinking block split off. Not done: GPU kernels, batched decode, \
+                  tool-call parsing of the block format, the vision projector, DSpark draft heads, \
+                  loop.varying, positions past 8192 free-running (checked block by block only)" },
+
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
            note: "AR text tower only; loads from safetensors, not GGUF" },
@@ -708,7 +738,7 @@ mod tests {
             let generates_text = match a.runtime {
                 Runtime::Dense | Runtime::Hybrid | Runtime::Lfm2 | Runtime::Gemma4
                     | Runtime::DeepSeek2 | Runtime::NemotronH | Runtime::Cosmos
-                    | Runtime::Hyv4 => true,
+                    | Runtime::Hyv4 | Runtime::Inkling2 => true,
                 // Encoder: embeddings and cross-encoder scores, no LM head.
                 Runtime::Bert => false,
                 // Encoder too — a different one, but the same answer: no LM head to generate from.

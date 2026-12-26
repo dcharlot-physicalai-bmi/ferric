@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Inkling 2 (inkling2_loop) on ferric against llama.cpp snapshot 4530d1c836d8, on identical token ids.
+#
+#   scripts/inkling2_vs_reference.sh <Inkling-2-*.gguf> [phase ...]
+#
+# Phases (default: ref ferric report):
+#   ref      the reference tool `dumplogits` on four prompts (12, 54, 443 and 1255 ids; the last is
+#            longer than the 1024 sliding window), each with a 32-token greedy continuation, with
+#            REF_ARGS (default `--ngl 99 --ubatch 16`), once as is and once with `--noflash`
+#   ferric   the same ids through `examples/inkling2_logits`: one prefill + 32 greedy steps, the
+#            prompt again one id at a time (decode-by-one), and again in chunks of 37
+#   report   THE GATE, per prompt: ferric vs the reference on every row (max |d| <= 1e-3, the same
+#            argmax on every row, the same 32 greedy ids), and decode-by-one and chunked vs prefill
+#            (<= 1e-6). Exits 1 if any fails. Per-row tables go to $OUT/<prompt>.rows.tsv
+#   blocks   (on request) the block-by-block check, if INKLING2_TRACE names a built
+#            crates/ferric-llama/examples/refgen/inkling2_trace: every one of the 48 layer visits
+#            measured on the REFERENCE'S input to that visit (FERRIC_INKLING2_RESYNC), with the
+#            host kernels' activation rounding imitated (FERRIC_INKLING2_REF_EMU=1)
+#
+# ⚠ WHICH reference path, and why it matters. ferric multiplies the dequantized weights by f32
+# activations. The reference does the same only in its GPU kernels at small micro-batches, which is
+# what REF_ARGS selects. Its other paths round the activations first:
+#   - host kernels (`--ngl 0`): to 8-bit blocks (Q8_0, Q8_K for the K-quant experts) before every
+#     matmul with a quantized weight, to BF16 before a BF16 weight; and the flash attention kernel
+#     does the K.Q dot products in half precision;
+#   - GPU kernels at micro-batches of ~32 and more: the large-batch kernels.
+# This model amplifies such rounding (48 layer visits, each routing 8 of 128 experts): two reference
+# runs that differ only in it end up 2-17 apart at the worst logit (of ~29.9) and pick a different
+# argmax on up to 5% of rows. So against those paths no implementation can meet the gate, the
+# reference against itself included; `REF_ARGS="--ngl 0"` or REF_HOST_ONLY=1 show it (run report
+# to see the numbers; it will say FAIL).
+#
+# Measured 2026-12-25 on Inkling-2-Mini-UD-Q4_K_M (M3 Ultra), all rows (prompt + 31 greedy steps):
+#   ferric vs reference `--ngl 99 --ubatch 16`  max |d| / mean of row max |d| / argmax / greedy
+#     12 ids    2.5e-5 / 1.3e-5 / 43 of 43     / 32 of 32
+#     54 ids    2.1e-5 / 1.3e-5 / 85 of 85     / 32 of 32
+#     443 ids   9.3e-5 / 1.6e-5 / 474 of 474   / 32 of 32      (`--ubatch 1`: 8.9e-5)
+#     1255 ids  3.8e-4 / 2.3e-5 / 1286 of 1286 / 32 of 32
+#   decode-by-one and chunks of 37 vs one prefill: 0.000e+00 on all four.
+#   The reference against itself, same file, same ids (max |d| / mean / argmax):
+#     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
+#     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286
+#   ferric vs the host kernels is the same size as those (1.9 / 1.7 / 5.3 / 17.0).
+#   blocks (host rounding imitated), relative error of a layer visit, median / worst of 48:
+#     1 id 1.1e-7 / 1.7e-4   12 ids 3.7e-4 / 2.8e-3   54 ids 9.3e-4 / 4.7e-3   443 ids 1.3e-3 / 5.9e-3
+#     1255 ids 1.8e-3 / 7.6e-3 (a visit agrees to 1e-7 until an 8-bit code flips inside it); not
+#     imitated: 4.0e-3 .. 8.0e-3 / 1.5e-2 .. 2.9e-2. Each visit's Q, K, V, bias directions and
+#     attention output: ~2e-7 per token, on both sides of the 1024 window. Positions 20000.. (the
+#     log-scaled q and r): full-attention visits 1.4e-3, against 1.4e-2 .. 2.5e-2 when the reference
+#     is left at position 0.
+#
+# Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize), REF_ARGS,
+# OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from
+# INKLING2_TRACE with no device, host kernels only), GPU_LOCK (default ~/.local/bin/gpu-lock when
+# it exists: the ref phase runs under it), GPU_LANE (default kiln-intelligence), INKLING2_TRACE,
+# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3).
+set -u -o pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+M="${1:-}"
+[ -f "$M" ] || { echo "usage: $0 <Inkling-2-*.gguf> [ref|ferric|report|blocks ...]"; exit 2; }
+shift
+PHASES="${*:-ref ferric report}"
+REF_DIR="${REF_DIR:-$HOME/kiln-engines/llama-ref}"
+OUT="${OUT:-$(mktemp -d)}"; mkdir -p "$OUT"
+GEN="${GEN:-32}"
+GPU_LOCK="${GPU_LOCK-$HOME/.local/bin/gpu-lock}"
+CMP="$ROOT/scripts/inkling2_cmp_logits.py"
+echo "model $M"; echo "out   $OUT"
+
+# ---- the prompts -----------------------------------------------------------------------------
+P1='What is the capital of France? Answer in one word.'
+P2='The lighthouse keeper climbed the spiral stairs every evening at dusk, counting each of the ninety-three steps aloud, because his father had done so before him and because the sea, he said, respects a man who keeps his numbers straight.'
+A='A river does not choose its course in a single season. It tests the ground for centuries, wearing a channel through soft clay, sliding around granite, and abandoning whole valleys when an earthquake tilts the plain by the width of a hand. Engineers who build beside one learn to read these old decisions in the gravel: a band of rounded stones ten metres above the present bank means the water once ran there, and may again. The bridge at the edge of town was set on piles driven through three such bands, and its builders left a brass plate that reads, in letters worn almost flat, that the river is patient and the town should be too.'
+B='In the winter of 1887 the observatory received a wooden crate from Lisbon containing a brass sextant, two chronometers wrapped in wool, and a notebook whose first forty pages were filled with star positions measured from the deck of a ship that never reached port. The director, a careful woman named Ottilie Brandt, compared the figures against her own tables and found them accurate to within four seconds of arc, which was better than her instruments could manage on a still night. She wrote to the shipping company three times. Nobody could tell her who had made the measurements, only that the crate had been found floating, sealed with tar, 600 kilometres from the nearest shipping lane.'
+C='To bake the bread, first dissolve 7 grams of yeast in 350 millilitres of warm water and leave it until the surface foams. Stir in 500 grams of strong flour and 10 grams of salt, then knead for twelve minutes; the dough should stretch thin enough to see light through it without tearing. Let it rise under a damp cloth for ninety minutes, fold it twice, and let it rise again for forty. Heat the oven to 240 degrees with a cast-iron pot inside. Turn the dough into the pot, cut a shallow cross on top, cover, and bake for 25 minutes, then uncover and bake 20 more until the crust is the colour of dark honey and sounds hollow when tapped.'
+D='def merge_intervals(intervals): intervals.sort(key=lambda p: p[0]); merged = []; for start, end in intervals: if merged and start <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], end); else: merged.append([start, end]); return merged. The function above assumes closed intervals, mutates its argument by sorting it in place, and runs in O(n log n) time because of the sort; the single pass afterwards is linear. A caller who needs the input preserved should pass a copy, and a caller who has half-open intervals should change the comparison from <= to <, otherwise [1, 2) and [2, 3) are fused into one interval even though they share no point.'
+E='The committee met on Thursday to settle the budget for the coming year. Of the 48,500 francs available, 19,200 were assigned to repairing the school roof, 8,750 to the new well, 6,300 to the road past the mill, and 4,000 to the library, which had asked for twice that. Madame Okonkwo objected that the well would serve only eleven households while the library served the whole valley, and proposed moving 2,000 francs from one to the other. The vote was five to four against her. She recorded her dissent in the minutes, in her own hand, and added underneath that she expected the question to return within a year, when the first dry summer arrived.'
+PROMPTS="short mid long window"
+text_of() {
+  case "$1" in
+    short)  printf '%s' "$P1" ;;
+    mid)    printf '%s' "$P2" ;;
+    long)   printf '%s %s %s' "$A" "$B" "$C" ;;
+    window) printf '%s %s %s %s %s %s %s %s' "$A" "$B" "$C" "$D" "$E" "$B" "$D" "$A" ;;
+  esac
+}
+ids_of() { # reference tokenization, cached
+  [ -s "$OUT/$1.ids" ] || "$REF_DIR/llama-tokenize" -m "$M" -p "$(text_of "$1")" --no-bos --ids --log-disable 2>/dev/null \
+    | tail -1 | tr -d '[] ' > "$OUT/$1.ids"
+  cat "$OUT/$1.ids"
+}
+genline() { grep '^gen=' "$1" 2>/dev/null | tail -1 | cut -d= -f2; }
+
+for ph in $PHASES; do case "$ph" in
+ref)
+  for p in $PROMPTS; do ids_of "$p" > /dev/null; done
+  # REF_HOST_ONLY=1: the same loop from refgen/inkling2_trace with no device at all (--nooffload),
+  # so every reference op runs in ggml's host kernels and no GPU is touched.
+  if [ "${REF_HOST_ONLY:-0}" = 1 ]; then
+    REFTOOL="${INKLING2_TRACE:-}"; REFARGS="--nooffload"; GPU_LOCK=""
+    [ -x "$REFTOOL" ] || { echo "REF_HOST_ONLY=1 needs INKLING2_TRACE"; exit 2; }
+  else
+    REFTOOL="$REF_DIR/dumplogits"; REFARGS="${REF_ARGS:---ngl 99 --ubatch 16}"
+    [ -x "$REFTOOL" ] || { echo "no $REFTOOL"; exit 2; }
+  fi
+  cat > "$OUT/ref.sh" <<EOS
+set -u
+for p in $PROMPTS; do
+  "$REFTOOL" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.ref.bin" --gen $GEN $REFARGS > "$OUT/\$p.ref.out" 2> "$OUT/\$p.ref.err" || echo "reference failed on \$p"
+  "$REFTOOL" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.refnf.bin" --gen $GEN $REFARGS --noflash > "$OUT/\$p.refnf.out" 2> "$OUT/\$p.refnf.err" || echo "reference (noflash) failed on \$p"
+done
+EOS
+  if [ -n "$GPU_LOCK" ] && [ -x "$GPU_LOCK" ]; then
+    "$GPU_LOCK" run --lane "${GPU_LANE:-kiln-intelligence}" --job inkling2-ref -- bash "$OUT/ref.sh"
+  else
+    bash "$OUT/ref.sh"
+  fi
+  ;;
+ferric)
+  BIN="${FERRIC_BIN:-}"
+  if [ -z "$BIN" ]; then
+    (cd "$ROOT" && cargo build -q --release -p ferric-llama --example inkling2_logits) || exit 2
+    BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/inkling2_logits"
+  fi
+  for p in $PROMPTS; do
+    ids="$(ids_of "$p")"
+    "$BIN" "$M" "$ids" "$OUT/$p.fer.bin" --gen "$GEN" > "$OUT/$p.fer.out" 2> "$OUT/$p.fer.err" || { echo "ferric failed on $p"; tail -3 "$OUT/$p.fer.err"; }
+    "$BIN" "$M" "$ids" "$OUT/$p.dec.bin" --chunk 1 > "$OUT/$p.dec.out" 2> "$OUT/$p.dec.err" || echo "ferric decode-by-one failed on $p"
+    # and in uneven chunks, so a chunk boundary falls inside the conv history and the window
+    "$BIN" "$M" "$ids" "$OUT/$p.chk.bin" --chunk 37 > "$OUT/$p.chk.out" 2> "$OUT/$p.chk.err" || echo "ferric chunked failed on $p"
+    echo "ferric $p: $(grep -E '^(prompt|decode)' "$OUT/$p.fer.err" | tr '\n' ' ') | by one: $(grep '^prompt' "$OUT/$p.dec.err")"
+  done
+  ;;
+report)
+  FAILED=0; TOL="${TOL:-1e-3}"
+  for p in $PROMPTS; do
+    n="$(tr ',' '\n' < "$OUT/$p.ids" | wc -l | tr -d ' ')"
+    nv="$(grep -o 'n_vocab=[0-9]*' "$OUT/$p.fer.out" | cut -d= -f2)"
+    echo "== $p: $n ids"
+    gf="$(genline "$OUT/$p.fer.out")"; gr="$(genline "$OUT/$p.ref.out")"; gn="$(genline "$OUT/$p.refnf.out")"
+    if [ -s "$OUT/$p.ref.bin" ]; then
+      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gf" --gen-b "$gr" --rows "$OUT/$p.rows.tsv" --tol "$TOL" || FAILED=1
+      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.refnf.bin" "$nv" "  ferric vs reference --noflash" --prompt "$n" --gen-a "$gf" --gen-b "$gn" --tol "$TOL" || FAILED=1
+      python3 "$CMP" "$OUT/$p.ref.bin" "$OUT/$p.refnf.bin" "$nv" "  reference vs its --noflash   " --prompt "$n" --gen-a "$gr" --gen-b "$gn"
+    else
+      echo "  FAIL: no reference output for $p (run the ref phase)"; FAILED=1
+    fi
+    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+  done
+  if [ "$FAILED" = 0 ]; then echo "PASS: ferric matches the reference within $TOL on every row, argmax and greedy ids identical; decode-by-one equals prefill"
+  else echo "FAIL (see above)"; exit 1; fi
+  ;;
+blocks)
+  T="${INKLING2_TRACE:-}"
+  [ -x "$T" ] || { echo "blocks: skipped (set INKLING2_TRACE to a built refgen/inkling2_trace)"; continue; }
+  BIN="${FERRIC_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/inkling2_logits}"
+  for p in $PROMPTS; do
+    ids="$(ids_of "$p")"
+    d="$OUT/blocks.$p"; rm -rf "$d"; mkdir -p "$d/refd"
+    (cd "$d" && "$T" "$M" "$ids" ref.bin --nooffload --noflash --dump --trace l_out > /dev/null 2>&1)
+    for e in 1 0; do
+      (cd "$d" && FERRIC_INKLING2_RESYNC=refd FERRIC_INKLING2_REF_EMU=$e "$BIN" "$M" "$ids" "fer$e.bin" 2>&1 | grep RESYNC > "rs$e.txt")
+      python3 - "$d/rs$e.txt" "$p" "$e" <<'PY'
+import sys
+rows = [l.split() for l in open(sys.argv[1])]
+rel = [float(r[4]) for r in rows]
+if not rel:
+    print(f"== blocks {sys.argv[2]}: no layer visits compared"); sys.exit(0)
+worst = rows[rel.index(max(rel))][2]
+print(f"== blocks {sys.argv[2]}, rounding imitated: {'yes' if sys.argv[3] == '1' else 'no '}  {len(rel)} layer visits on the reference's inputs: "
+      f"relative error max {max(rel):.2e} (slot {worst}), median {sorted(rel)[len(rel) // 2]:.2e}; "
+      f"under 1e-5: {sum(x < 1e-5 for x in rel)}, under 1e-3: {sum(x < 1e-3 for x in rel)}, under 1e-2: {sum(x < 1e-2 for x in rel)}")
+PY
+      nv="$(grep -o 'n_vocab=[0-9]*' "$OUT/$p.fer.out" 2>/dev/null | cut -d= -f2)"; nv="${nv:-200058}"
+      python3 "$CMP" "$d/fer$e.bin" "$d/ref.bin" "$nv" "   logits from the reference's last block"
+    done
+  done
+  ;;
+*) echo "unknown phase $ph"; exit 2 ;;
+esac; done
