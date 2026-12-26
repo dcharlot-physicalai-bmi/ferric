@@ -338,7 +338,7 @@ pub struct Layout { pub each: usize, pub share: bool }
 /// The layouts a device is given: `small`, and `large` from so many rows and so many threads with work of their own on; and
 /// the routed experts', which have a few rows each whatever the prompt's length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: LargeFrom, pub experts: Layout }
+pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: LargeFrom, pub experts: Layout, /** Outputs a lane computes for few rows, for a matrix with fewer than 8,192. */ pub few_each: usize }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LargeFrom { pub rows: usize, pub threads: usize }
 pub fn cut(outputs: usize, units: usize) -> Cut {
@@ -475,8 +475,8 @@ impl Tune {
     /// a cache. Other devices take the Radeon's: it is the one that cannot fall far behind.
     pub fn of(ctx: &Context) -> Tune {
         let (shared, whole) = (Layout { each: 4, share: true }, |each| Layout { each, share: false });
-        if ctx.adapter_name.contains("NVIDIA") { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 12, threads: 8000 }, experts: whole(4) } }
-        else { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 256, threads: 0 }, experts: shared } }
+        if ctx.adapter_name.contains("NVIDIA") { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 12, threads: 8000 }, experts: whole(4), few_each: 2 } }
+        else { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 256, threads: 0 }, experts: shared, few_each: 4 } }
     }
 }
 
@@ -708,7 +708,7 @@ impl Kernels {
             ("q4x.delta", format!("{h}{}", delta_source())),
             ("q4x.kv", format!("{h}{KV}")), ("q4x.att", att(&ATT.replace("__AS__", &f(1.0 / (c.head_dim as f32).sqrt())))), ("q4x.join", att(ATT_JOIN)),
             ("q4x.keys", format!("{h}{SEL_KEYS}")), ("q4x.pool", format!("{h}{SEL_POOL}")), ("q4x.select", format!("{h}{}", SELECT.replace("__WS__", &f(1.0 / (c.idx_dim as f32).sqrt())))),
-            ("q4x.pick", format!("{h}{}", PICK.replace("__NEN__", &c.n_expert.to_string()).replace("__KN__", &c.n_used.to_string()))),
+            ("q4x.pick", format!("{h}{}", PICK.replace("__NEN__", &c.n_expert.to_string()).replace("__NEN4__", &(c.n_expert / 4).to_string()).replace("__KN__", &c.n_used.to_string()))),
             ("q4x.group", format!("{h}{}", GROUP.replace("__NEN__", &c.n_expert.to_string()))), ("q4x.sum", format!("{h}{SUM}")),
         ];
         if c.ple_taps > 0 {
@@ -746,11 +746,14 @@ impl Kernels {
     pub fn comb_go(&self, ctx: &Context, add: Add, bg: &BindGroup, t: usize) { self.comb[add as usize].go(ctx, bg, (self.dims.hc, t, 1)); }
 
     /// The three shapes of a multiply, by layout.
-    fn shapes(&self, f: impl Fn(Layout) -> Shape) -> [Shape; 3] { [f(FEW), f(self.tune.small), f(self.tune.large)] }
+    fn shapes(&self, rows: usize, f: impl Fn(Layout) -> Shape) -> [Shape; 3] {
+        let few = Layout { each: if rows < 8192 { self.tune.few_each } else { 4 }, share: false };
+        [f(few), f(self.tune.small), f(self.tune.large)]
+    }
     /// `out[row][..] = W . x[row]`, for a matrix whose outputs are stored `stride` apart from row to row.
     #[allow(clippy::too_many_arguments)]
     pub fn mul(&self, ctx: &Context, label: &'static str, w: &Mat, x: &Buffer, x_stride: usize, out: &Buffer, out_stride: usize, rows: &Buffer) -> Mul {
-        let s = self.shapes(|l| {
+        let s = self.shapes(w.rows, |l| {
             let e = if w.rows.is_multiple_of(l.each) { l.each } else { 1 };
             Shape { stride: x_stride, of: Shape::beside(e), more: String::new(), share: l.share,
                     post: (0..e).map(|j| format!("out[(G.w + row) * {out_stride}u + g * {e}u + {j}u] = s{j}; ")).collect() }
@@ -760,7 +763,7 @@ impl Kernels {
     /// A mixer's low rows: `silu` of the first `rank`, and the stream weights `2 sigmoid` of the rest (none for the head).
     pub fn low(&self, ctx: &Context, w: &Mat, xn: &Buffer, low: &Buffer, rows: &Buffer) -> Mul {
         let c = &self.dims;
-        let s = self.shapes(|l| Shape { stride: c.wide(), of: Shape::beside(l.each), more: String::new(), share: l.share,
+        let s = self.shapes(w.rows, |l| Shape { stride: c.wide(), of: Shape::beside(l.each), more: String::new(), share: l.share,
             post: (0..l.each).map(|j| format!("{{ let o = g * {}u + {j}u; let v = s{j} * {}; if (o < {}u) {{ out[row * {}u + o] = xsilu(v); }} else {{ out[row * {}u + o] = 2.0 * xsig(v); }} }} ",
                 l.each, f(1.0 / c.hc as f32), c.rank, c.low(), c.low())).collect() });
         Mul::new(ctx, &self.pipes, "q4x.low", w, s.each_ref(), self.tune.large_from, xn, low, rows, &[])
@@ -773,11 +776,20 @@ impl Kernels {
                         more: format!("@group(0) @binding({}) var<storage,read> xn: array<f32>;", Shape::MORE) };
         Mul::new(ctx, &self.pipes, "q4x.up", w, [&s; 3], LargeFrom { rows: 0, threads: 0 }, low, h, rows, &[xn])
     }
-    /// The router's logits, and after them the sigmoid of the shared expert's gate.
+    /// The router's rows with the shared expert's gate after them, filled up to a multiple of four.
+    pub fn router_mat(&self, ctx: &Context, mut v: Vec<f32>) -> Mat {
+        let c = &self.dims;
+        assert_eq!(v.len(), c.routed() * c.d, "the router and the shared expert's gate");
+        let rows = c.routed().next_multiple_of(4);
+        v.resize(rows * c.d, 0.0);
+        Mat::from_f32(ctx, &v, rows, c.d)
+    }
+    /// The router's logits, and after them the sigmoid of the shared expert's gate. `w`: [`Self::router_mat`].
     pub fn router(&self, ctx: &Context, w: &Mat, h: &Buffer, rt: &Buffer, rows: &Buffer) -> Mul {
         let c = &self.dims;
-        let s = self.shapes(|l| Shape { stride: c.d, of: vec!["g".into()], more: String::new(), share: l.share,
-                        post: format!("if (g < {}u) {{ out[row * {}u + g] = s0; }} else {{ out[row * {}u + g] = xsig(s0); }}", c.n_expert, c.routed(), c.routed()) });
+        let s = self.shapes(w.rows, |l| Shape { stride: c.d, of: Shape::beside(l.each), more: String::new(), share: l.share,
+            post: (0..l.each).map(|j| format!("{{ let o = g * {}u + {j}u; if (o < {ne}u) {{ out[row * {rt}u + o] = s{j}; }} else if (o == {ne}u) {{ out[row * {rt}u + o] = xsig(s{j}); }} }} ",
+                l.each, ne = c.n_expert, rt = c.routed())).collect() });
         Mul::new(ctx, &self.pipes, "q4x.router", w, s.each_ref(), self.tune.large_from, h, rt, rows, &[])
     }
     /// `silu(gate) * up` for one stacked matrix `[gate; up]`.
@@ -786,7 +798,7 @@ impl Kernels {
         let two = Shape { stride: self.dims.d, of: vec!["g * 2u".into(), format!("g * 2u + {ff}u"), "g * 2u + 1u".into(), format!("g * 2u + {}u", ff + 1)], more: String::new(), share: false,
                           post: format!("out[row * {ff}u + g * 2u] = xsilu(s0) * s1; out[row * {ff}u + g * 2u + 1u] = xsilu(s2) * s3;") };
         let one = Shape { of: vec!["g".into(), format!("g + {ff}u")], post: format!("out[row * {ff}u + g] = xsilu(s0) * s1;"), ..two.clone() };
-        let s = self.shapes(|l| Shape { share: l.share, ..if l.each == 4 { two.clone() } else { one.clone() } });
+        let s = self.shapes(w.rows, |l| Shape { share: l.share, ..if l.each == 4 { two.clone() } else { one.clone() } });
         Mul::new(ctx, &self.pipes, "q4x.glu", w, s.each_ref(), self.tune.large_from, h, act, rows, &[])
     }
 
@@ -1224,31 +1236,40 @@ const PICK: &str = r#"
 @group(0) @binding(1) var<storage,read_write> selw: array<f32>;    // [T][2 K]
 @group(0) @binding(2) var<storage,read>       forced: array<f32>;  // [T][K]
 @group(0) @binding(3) var<uniform>            P: vec4<u32>;
-var<workgroup> lg: array<f32, __NEN__>;
-var<workgroup> red: array<f32, __NEN__>;
+var<workgroup> lg: array<vec4<f32>, __NEN4__>;
+var<workgroup> pr: array<f32, __NEN__>;
+var<workgroup> part: array<f32, 16>;
 var<workgroup> pick: array<u32, __KN__>;
 @compute @workgroup_size(__NEN__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let row = wg.x;
-    lg[t] = rt[row * RT + t];
+    let t = lid.x; let row = wg.x; let b = row * RT; let s = rt[b + t];
+    if (t < NE / 4u) { let i = b + 4u * t; lg[t] = vec4<f32>(rt[i], rt[i + 1u], rt[i + 2u], rt[i + 3u]); }
     workgroupBarrier();
-    let s = lg[t]; var rank = 0u; var m = s;
-    for (var o = 0u; o < NE; o = o + 1u) { let v = lg[o]; if (v > s || (v == s && o < t)) { rank = rank + 1u; } m = max(m, v); }
+    // How many experts go before this one, four at a time.
+    var before = vec4<u32>(0u); var m = vec4<f32>(s);
+    for (var o = 0u; o < NE / 4u; o = o + 1u) {
+        let v = lg[o]; let id = vec4<u32>(4u * o) + vec4<u32>(0u, 1u, 2u, 3u);
+        before = before + select(vec4<u32>(0u), vec4<u32>(1u), (v > vec4<f32>(s)) | ((v == vec4<f32>(s)) & (id < vec4<u32>(t))));
+        m = max(m, v);
+    }
+    let rank = before.x + before.y + before.z + before.w;
     if (rank < K) { pick[rank] = t; }
-    red[t] = xexp(s - m);
+    pr[t] = xexp(s - max(max(m.x, m.y), max(m.z, m.w)));
+    workgroupBarrier();
+    if (t < 16u) { var a = 0.0; for (var o = t; o < NE; o = o + 16u) { a = a + pr[o]; } part[t] = a; }
     workgroupBarrier();
     if (t == 0u) {
         let force = P.x == 1u && forced[row * K] >= 0.0;
         var total = 0.0;
-        for (var o = 0u; o < NE; o = o + 1u) { total = total + red[o]; }
+        for (var o = 0u; o < 16u; o = o + 1u) { total = total + part[o]; }
         var ids: array<u32, K>; var sum = 0.0;
         for (var i = 0u; i < K; i = i + 1u) {
             ids[i] = pick[i];
             if (force) { ids[i] = u32(forced[row * K + i]); }
-            sum = sum + red[ids[i]] / total;
+            sum = sum + pr[ids[i]] / total;
         }
         sum = max(sum, 0.00006103515625);
-        for (var i = 0u; i < K; i = i + 1u) { selw[row * 2u * K + i] = red[ids[i]] / total / sum; selw[row * 2u * K + K + i] = f32(ids[i]); }
+        for (var i = 0u; i < K; i = i + 1u) { selw[row * 2u * K + i] = pr[ids[i]] / total / sum; selw[row * 2u * K + K + i] = f32(ids[i]); }
     }
 }
 "#;

@@ -35,7 +35,7 @@ enum MixW {
 struct SelW { q: Mat, k: Mat, norms: Buffer }
 struct PleW { kv: Mat, norms: Buffer, taps: Buffer }
 /// One block's weights.
-pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, router: Mat, experts: [Mat; 3], shared: [Mat; 2], ple: Option<PleW> }
+pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, /** Its rows, then the shared expert's gate. */ router: Vec<f32>, experts: [Mat; 3], shared: [Mat; 2], ple: Option<PleW> }
 
 /// The matrices of a block, in the merged form or apart.
 const BLOCK_MATS: [&str; 26] = ["hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up",
@@ -147,7 +147,7 @@ impl DevLayer {
         let (ne, ff, d) = (c.n_expert, c.expert_ff, c.d);
         let slab = |n: &str, rows: usize, cols: usize| expect(src.mat(&[&b(n)])?, n, ne * rows, cols);
         Ok(DevLayer {
-            attn: side("attn")?, ffn: side("ffn")?, mixer, ple, router: Mat::from_f32(ctx, &router, ne + 1, d),
+            attn: side("attn")?, ffn: side("ffn")?, mixer, ple, router,
             experts: [slab("ffn_gate_exps.weight", ff, d)?, slab("ffn_up_exps.weight", ff, d)?, slab("ffn_down_exps.weight", d, ff)?],
             shared: [expect(src.mat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?, "shared expert", 2 * c.shared_ff, d)?,
                      expect(src.mat(&[&b("ffn_down_shexp.weight")])?, "shared expert down", d, c.shared_ff)?],
@@ -284,7 +284,7 @@ impl Dev {
                 ple: l.ple.as_ref().map(|p| (k.mul(ctx, "q4x.ple_kv", &p.kv, &w.pemb, p.kv.cols, &w.pk, dims.wide() + dims.d, &w.rows),
                                              k.ple_gate.as_ref().expect("a model with an n-gram block").bind(ctx, &[&w.pk, &w.x, &p.norms, &w.pg, &w.pn]))),
                 attn: side(&l.attn), mixer, mixed: k.comb(ctx, Add::Mixer, &w.x, &w.xn, &l.ffn.norm, &w.low, &w.y, [&w.sh, &w.rt]), ffn: side(&l.ffn),
-                router: k.router(ctx, &l.router, &w.h, &w.rt, &w.rows), experts: k.experts(ctx, &l.experts[0], &l.experts[1], &l.experts[2], &bufs)?,
+                router: k.router(ctx, &k.router_mat(ctx, l.router.clone()), &w.h, &w.rt, &w.rows), experts: k.experts(ctx, &l.experts[0], &l.experts[1], &l.experts[2], &bufs)?,
                 shared: [k.glu(ctx, &l.shared[0], &w.h, &w.sact, &w.rows), k.mul(ctx, "q4x.shared_down", &l.shared[1], &w.sact, dims.shared_ff, &w.sh, dims.d, &w.rows)],
                 fed: k.comb(ctx, Add::Experts, &w.x, &w.xn, next, &w.low, &w.moe, [&w.sh, &w.rt]),
             });
