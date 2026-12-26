@@ -258,13 +258,13 @@ pub(super) struct Dev {
 impl Dev {
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str) -> Result<Dev, String> {
         let dims = dims(c)?;
+        let k = Kernels::new(ctx, &dims)?; // first: if the device cannot run them, nothing has been read yet
         let mut layers = Vec::with_capacity(c.n_layer);
         // Every matrix of the blocks and the head (their vectors are too small to matter).
         let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])
             .filter_map(|n| g.tensor(&n).and_then(|t| ferric_gguf::type_size(t.ggml_type, t.dims.iter().product::<u64>() as usize).ok())).sum::<usize>() as u64;
         let src = From::new(ctx, g, expected);
         for il in 0..c.n_layer { layers.push(DevLayer::load(&src, c, il)?); ctx.flush(); }
-        let k = Kernels::new(ctx, &dims)?;
         let w = Work::new(ctx, &dims, c.n_vocab, c.ple.as_ref().map_or(0, |p| p.n_heads() * p.dim));
         let head_side = Side { low: src.mat(&["output_hc_down.weight"])?, up: src.mat(&["output_hc_up.weight"])?, norm: vecs(ctx, g, &["output_hc_norm.weight".into()], dims.wide())? };
         let lm = src.mat(&[head])?;

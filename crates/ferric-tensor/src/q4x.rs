@@ -722,6 +722,10 @@ impl Kernels {
 
     pub fn new(ctx: &Context, dims: &Dims) -> Result<Kernels, String> {
         dims.check()?;
+        let l = ctx.device.limits();
+        if l.max_storage_buffers_per_shader_stage < 10 || l.max_compute_invocations_per_workgroup < 256 || l.max_compute_workgroup_size_x < 256 || l.max_compute_workgroup_storage_size < 16384 {
+            return Err(format!("this device takes {} storage buffers a kernel and workgroups of {} with {} bytes", l.max_storage_buffers_per_shader_stage, l.max_compute_invocations_per_workgroup, l.max_compute_workgroup_storage_size));
+        }
         let src = Self::sources(dims);
         let has = |label: &'static str| src.iter().find(|s| s.0 == label).map(|(l, s)| Kernel::new(ctx, l, s));
         let k = |label: &'static str| has(label).expect("a kernel of this module");
@@ -1074,7 +1078,7 @@ __COUNT__
         for (var j = 0u; j < 16u; j = j + 1u) { ls = ls + r16[j]; }
         l_run = l_run * corr + ls;
         var a = vec4<f32>(0.0);
-        for (var i = sh; i < clen; i = i + PART) { a = a + sc[i] * vc[(c0 + i) * NKV * H4 + ko + c]; }
+        for (var i = sh; i < clen; i = i + PART) { let w = sc[i]; if (w != 0.0) { a = a + w * vc[(c0 + i) * NKV * H4 + ko + c]; } }
         acc = acc * corr + a;
         m_run = m_new;
         workgroupBarrier();
