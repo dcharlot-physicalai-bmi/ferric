@@ -4862,7 +4862,164 @@ impl Tensor {
               &unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs])], grid);
         Tensor::from_parts(&self.ctx, out, vec![rows, w.rows])
     }
+
+    /// Batched selected-expert gate|up with the **SiTU** activation fused, for an NVFP4 expert slab
+    /// (Inkling 2's routed FFN). `self` is `[T, in]`; `w` packs every expert's gate|up rows
+    /// expert-major (`rows = n_expert * 2 * eff`: an expert's `eff` gate rows, then its `eff` up
+    /// rows); `selw` is `[T, 2k]`, weights then expert ids (the `moe_topk` layout); `escale` is
+    /// `[n_expert]`, the per-expert factor on both products (`*.scale` in the file, 1.0 without one).
+    /// Returns `[T, k, eff]` with
+    /// `beta * tanh(g / beta) * sigmoid(g) * lin_beta * tanh(u / lin_beta)` (the last factor is `u`
+    /// itself when `lin_beta <= 0`), `g` and `u` being the scaled gate and up products.
+    ///
+    /// One sum per weight row in block order, for any `T`: a row's value does not depend on how many
+    /// rows are computed beside it.
+    ///
+    /// ⚠ The grid goes two-dimensional past 32768 workgroups (`T * k * eff > 2,097,152`), and a
+    /// thread's output index is `gid.x + gid.y * (threads per grid row)`: the stride is the row's
+    /// THREADS (`gw * 64`), not its workgroups. Passing `gw`, as the older `*_id` kernels in this file
+    /// do, makes the second row write over the first and leaves the outputs past `gw * 65` unwritten,
+    /// with no error; it only shows on a prompt of a few hundred tokens. The test
+    /// `slab_kernels_cover_a_two_dimensional_grid` holds this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nvfp4_situ_id(&self, w: &Nvfp4Weights, selw: &Tensor, k: usize, eff: usize, escale: &Tensor,
+                                beta: f32, lin_beta: f32) -> Tensor {
+        let x = self.contiguous();
+        let (t, inn) = (x.shape[0], x.shape[1]);
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(w.rows % (2 * eff), 0, "the slab must hold whole experts");
+        assert_eq!(escale.numel(), w.rows / (2 * eff), "one scale per expert");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let es = escale.contiguous();
+        let n = t * k * eff;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "f32").replace("__HELPERS__", NVFP4_HELPERS)
+            .replace("__ROWDOT__", &SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY));
+        run(&self.ctx, &src, "matmul_nvfp4_situ_id",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
+    }
+
+    /// [`Tensor::matmul_nvfp4_situ_id`] for a **Q5_K** gate|up slab (a mixed-precision file keeps
+    /// some layers' experts in k-quants). Same arguments, same result shape; the per-row sum is the
+    /// flat Q5_K kernel's, block by block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_q5_k_situ_id(&self, w: &Q5_KWeights, selw: &Tensor, k: usize, eff: usize, escale: &Tensor,
+                               beta: f32, lin_beta: f32) -> Tensor {
+        let x = self.contiguous();
+        let (t, inn) = (x.shape[0], x.shape[1]);
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(w.rows % (2 * eff), 0, "the slab must hold whole experts");
+        assert_eq!(escale.numel(), w.rows / (2 * eff), "one scale per expert");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let es = escale.contiguous();
+        let n = t * k * eff;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "vec4<f32>").replace("__HELPERS__", Q4_K_HELPERS)
+            .replace("__ROWDOT__", &SITU_ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER));
+        run(&self.ctx, &src, "matmul_q5_k_situ_id",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
+    }
+
+    /// Batched selected-expert down projection with the weighted sum fused, for an NVFP4 expert slab:
+    /// the companion of [`Tensor::matmul_nvfp4_situ_id`]. `self` is `[T, k, in]`; returns `[T, out_pe]`
+    /// with row t = sum over s of `selw[t][s] * down_{e_{t,s}}(x_{t,s})`, slots added in order. A
+    /// per-expert output scale belongs in the `selw` weights.
+    pub fn matmul_nvfp4_id_wsum(&self, w: &Nvfp4Weights, selw: &Tensor, out_pe: usize) -> Tensor {
+        let x = self.contiguous();
+        let (t, k, inn) = if x.shape.len() == 3 { (x.shape[0], x.shape[1], x.shape[2]) } else { (1, x.shape[0], x.shape[1]) };
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert_eq!(w.rows % out_pe, 0, "the slab must hold whole experts");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let n = t * out_pe;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        debug_assert_eq!(MATMUL_Q6_K_ID_WSUM_WGSL.matches("in_dim / 256u").count(), 1,
+            "NVFP4 rewrites the template's block stride and expects exactly one site");
+        let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("in_dim / 256u", "in_dim / 64u")
+            .replace("__HELPERS__", NVFP4_HELPERS).replace("__BODY__", NVFP4_BODY);
+        run(&self.ctx, &src, "matmul_nvfp4_id_wsum",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
+    }
 }
+
+// Selected-expert gate|up + SiTU (Inkling 2), for any block format: `__ROWDOT__` supplies
+// `row_dot(row, r, in_dim)`, the product of weight row `row` of the slab with activation row `r`.
+const MOE_SITU_ID_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>        x:      array<__XTYPE__>;
+@group(0) @binding(1) var<storage,read>        codes:  array<u32>;
+@group(0) @binding(2) var<storage,read>        aux:    array<u32>;
+@group(0) @binding(3) var<storage,read_write>  out:    array<f32>;
+@group(0) @binding(4) var<storage,read>        selw:   array<f32>; // [T, w | idx]
+@group(0) @binding(5) var<storage,read>        escale: array<f32>; // [n_expert]
+@group(0) @binding(6) var<uniform>             info:   array<vec4<u32>, 2>;  // k, eff, in, threads per grid row | tot, beta, lin_beta
+__HELPERS__
+__ROWDOT__
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * info[0].w; let k = info[0].x; let eff = info[0].y; let in_dim = info[0].z;
+    if (idx >= info[1].x) { return; }
+    let beta = bitcast<f32>(info[1].y); let lb = bitcast<f32>(info[1].z);
+    let ti = idx / (k * eff); let rem = idx % (k * eff);
+    let slot = rem / eff; let o = rem % eff;
+    let e = u32(selw[ti * 2u * k + k + slot]);
+    let base = e * (2u * eff);
+    let esc = escale[e];
+    let g = row_dot(base + o, ti, in_dim) * esc;
+    var u = row_dot(base + eff + o, ti, in_dim) * esc;
+    // tanh is 1.0 in f32 from 9.1 on, and its exp form overflows past ~44 on some fabrics: clamp.
+    let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
+    if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+    out[idx] = a * u;
+}
+"#;
+
+// The block walk is NVFP4_BODY (reads `bi`, `r`, `blk`, `in_dim`; adds into `acc`).
+const SITU_ROWDOT_NVFP4: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+    let nblk = in_dim / 64u;
+    var acc = 0.0;
+    for (var blk: u32 = 0u; blk < nblk; blk = blk + 1u) {
+        let bi = row * nblk + blk;
+__BODY__
+    }
+    return acc;
+}
+"#;
+
+// The loops of MATMUL_Q5_K_FLAT_WGSL around Q5_K_INNER, for one weight row.
+const SITU_ROWDOT_Q5_K: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+    let nblk = in_dim / 256u;
+    var acc = 0.0;
+    for (var blk: u32 = 0u; blk < nblk; blk = blk + 1u) {
+        let bi = row * nblk + blk; let ab = bi * 4u; let cb40 = bi * 40u;
+        let dd = unpack2x16float(aux[ab]); let d = dd.x; let dmin = dd.y;
+        let xbb = r * in_dim + blk * 256u;
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {
+__INNER__
+        }
+    }
+    return acc;
+}
+"#;
+
 
 const MATMUL_Q6_K_FLAT_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>        x:      array<f32>;
@@ -6028,6 +6185,206 @@ mod mxfp4_kernel_tests {
         assert!(scale > 1e-3, "reference is ~zero across the grid; this would pass on anything");
         eprintln!("NVFP4 vs ggml C over 256x16x2: max |Δ| = {worst:.3e} on magnitudes up to {scale:.3e}");
         assert!(worst <= 1e-4 * scale, "NVFP4 kernel diverges from ggml by {worst:.3e}");
+    }
+
+    /// The NVFP4 expert-slab kernels against the dense NVFP4 kernel on the selected experts' rows.
+    /// Each token picks different experts in a different order, the per-expert scales all differ, and
+    /// the same rows are run for T = 1 and T = 3: a wrong slab offset, slot order, scale or activation
+    /// moves the result far past the bound, and a value that depended on T would show too.
+    #[test]
+    fn nvfp4_slab_kernels_match_the_dense_kernel_on_the_selected_experts() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED nvfp4_slab_kernels_match_the_dense_kernel_on_the_selected_experts: no GPU. \
+                       NOTHING about the kernels was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k, t) = (5usize, 64usize, 128usize, 3usize, 3usize);
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        // Scale bytes kept in a band of ordinary magnitudes (exp 5..8), codes over all 16 values.
+        let mut blocks = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; rows * (cols / 64) * 36];
+            for b in raw.chunks_mut(36) {
+                for v in b.iter_mut().take(4) { *v = (((5 + rnd() % 4) << 3) | (rnd() % 8)) as u8; }
+                for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+            }
+            raw
+        };
+        let gu_raw = blocks(ne * 2 * eff, d);
+        let dn_raw = blocks(ne * d, eff);
+        let gu = Nvfp4Weights::from_bytes(&ctx, &gu_raw, ne * 2 * eff, d);
+        let dn = Nvfp4Weights::from_bytes(&ctx, &dn_raw, ne * d, eff);
+        let gsc: Vec<f32> = (0..ne).map(|e| 0.02 + 0.01 * e as f32).collect();
+        let dsc: Vec<f32> = (0..ne).map(|e| 0.05 - 0.006 * e as f32).collect();
+        let (beta, lb) = (4.0f32, 25.0f32);
+        let xv: Vec<f32> = (0..t * d).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        let picks: [[usize; 3]; 3] = [[4, 0, 2], [1, 3, 4], [2, 2, 0]];
+        let wts: [[f32; 3]; 3] = [[0.5, 0.3, 0.2], [1.5, 0.25, 0.125], [0.7, 0.2, 0.1]];
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        // The oracle: the dense kernel over the WHOLE slab, then rows picked on the host.
+        let dense_gu = pollster::block_on(Tensor::from_vec(&ctx, &xv, &[t, d]).matmul_nvfp4(&gu).to_vec());
+        let mut want = vec![0f32; t * d];
+        let mut want_act = vec![0f32; t * k * eff];
+        for ti in 0..t {
+            for s in 0..k {
+                let e = picks[ti][s];
+                let act: Vec<f32> = (0..eff).map(|o| {
+                    let g = dense_gu[ti * ne * 2 * eff + e * 2 * eff + o] * gsc[e];
+                    let u = dense_gu[ti * ne * 2 * eff + e * 2 * eff + eff + o] * gsc[e];
+                    (g / beta).tanh() * beta * sig(g) * ((u / lb).tanh() * lb)
+                }).collect();
+                want_act[(ti * k + s) * eff..(ti * k + s + 1) * eff].copy_from_slice(&act);
+                let y = pollster::block_on(Tensor::from_vec(&ctx, &act, &[1, eff]).matmul_nvfp4(&dn).to_vec());
+                for o in 0..d { want[ti * d + o] += wts[ti][s] * dsc[e] * y[e * d + o]; }
+            }
+        }
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-2, "the oracle is ~zero ({scale:e}); this would pass on anything");
+        let run = |rows: std::ops::Range<usize>| -> (Vec<f32>, Vec<f32>) {
+            let n = rows.len();
+            let mut selw = Vec::new();
+            for ti in rows.clone() {
+                for s in 0..k { selw.push(wts[ti][s] * dsc[picks[ti][s]]); }
+                for s in 0..k { selw.push(picks[ti][s] as f32); }
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let x = Tensor::from_vec(&ctx, &xv[rows.start * d..rows.end * d], &[n, d]);
+            let es = Tensor::from_vec(&ctx, &gsc, &[ne]);
+            let act = x.matmul_nvfp4_situ_id(&gu, &sw, k, eff, &es, beta, lb);
+            let out = act.matmul_nvfp4_id_wsum(&dn, &sw, d);
+            (pollster::block_on(act.to_vec()), pollster::block_on(out.to_vec()))
+        };
+        let (act_all, out_all) = run(0..t);
+        let worst_act = act_all.iter().zip(&want_act).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = out_all.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("NVFP4 slab vs dense: activations max |d| {worst_act:.3e}, output max |d| {worst:.3e} on magnitudes up to {scale:.3e}");
+        assert!(worst <= 1e-4 * scale, "NVFP4 slab output is {worst:.3e} from the dense kernel");
+        for ti in 0..t {
+            let (_, one) = run(ti..ti + 1);
+            assert!(one.iter().zip(&out_all[ti * d..(ti + 1) * d]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "row {ti} computed alone differs from the same row in a batch of {t}");
+        }
+    }
+
+    /// More than 32768 workgroups of outputs, so the dispatch grid has a second row. Row `i` of the
+    /// input repeats row `i % 3` and picks the same experts, so its output must be bit for bit the
+    /// output of that row in a three-row run. A grid stride in workgroups instead of threads left the
+    /// rows past the first grid row unwritten here.
+    #[test]
+    fn slab_kernels_cover_a_two_dimensional_grid() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED slab_kernels_cover_a_two_dimensional_grid: no GPU. NOTHING was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k) = (3usize, 64usize, 64usize, 8usize);
+        let t = 32768 * 64 / (k * eff) + 300;   // 4396 rows: 2,250,752 gate|up outputs
+        let mut seed = 0x1234_5677u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        let mut blocks = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; rows * (cols / 64) * 36];
+            for b in raw.chunks_mut(36) {
+                for v in b.iter_mut().take(4) { *v = (((4 + rnd() % 3) << 3) | (rnd() % 8)) as u8; }
+                for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+            }
+            raw
+        };
+        let gu = Nvfp4Weights::from_bytes(&ctx, &blocks(ne * 2 * eff, d), ne * 2 * eff, d);
+        // The down slab has 4096 outputs per expert so that ITS grid is two-dimensional as well.
+        let dout = 4096usize;
+        let dn = Nvfp4Weights::from_bytes(&ctx, &blocks(ne * dout, eff), ne * dout, eff);
+        let es = Tensor::from_vec(&ctx, &[0.03, 0.05, 0.04], &[ne]);
+        let base: Vec<f32> = (0..3 * d).map(|i| ((i * 29 % 97) as f32 - 48.0) * 0.02).collect();
+        let pick = |i: usize, s: usize| (i % 3 + s) % ne;
+        let run = |n: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut xv = Vec::with_capacity(n * d);
+            let mut selw = Vec::with_capacity(n * 2 * k);
+            for i in 0..n {
+                xv.extend_from_slice(&base[(i % 3) * d..(i % 3 + 1) * d]);
+                selw.extend((0..k).map(|s| 0.1 + 0.05 * s as f32));
+                selw.extend((0..k).map(|s| pick(i, s) as f32));
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let act = Tensor::from_vec(&ctx, &xv, &[n, d]).matmul_nvfp4_situ_id(&gu, &sw, k, eff, &es, 4.0, 25.0);
+            let out = act.matmul_nvfp4_id_wsum(&dn, &sw, dout);
+            (pollster::block_on(act.to_vec()), pollster::block_on(out.to_vec()))
+        };
+        let (act3, out3) = run(3);
+        assert!(out3.iter().fold(0f32, |m, v| m.max(v.abs())) > 1e-2, "the three-row run is ~zero; this would pass on anything");
+        let (act, out) = run(t);
+        assert!(t * k * eff > 32768 * 64 && t * dout > 32768 * 64, "the grids must have a second row");
+        for i in 0..t {
+            let a = &act[i * k * eff..(i + 1) * k * eff];
+            assert!(a.iter().zip(&act3[(i % 3) * k * eff..(i % 3 + 1) * k * eff]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "gate|up row {i} of {t} differs from the same row computed in a three-row run");
+            let o = &out[i * dout..(i + 1) * dout];
+            assert!(o.iter().zip(&out3[(i % 3) * dout..(i % 3 + 1) * dout]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "down row {i} of {t} differs from the same row computed in a three-row run");
+        }
+    }
+
+    /// The Q5_K SiTU slab kernel against the dense Q5_K kernel on the selected experts' rows, with the
+    /// same guards as the NVFP4 one: every token picks different experts, the scales differ, and a
+    /// row computed alone must equal that row in the batch.
+    #[test]
+    fn q5_k_situ_slab_kernel_matches_the_dense_kernel_on_the_selected_experts() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED q5_k_situ_slab_kernel_matches_the_dense_kernel_on_the_selected_experts: no GPU. \
+                       NOTHING about the kernel was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k, t) = (4usize, 48usize, 512usize, 3usize, 3usize);
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        // Q5_K block: d (f16), dmin (f16), 12 scale bytes, 32 bytes qh, 128 bytes qs.
+        let mut raw = vec![0u8; ne * 2 * eff * (d / 256) * 176];
+        for b in raw.chunks_mut(176) {
+            b[..2].copy_from_slice(&half::f16::from_f32(1e-4 + (rnd() % 100) as f32 * 1e-6).to_le_bytes());
+            b[2..4].copy_from_slice(&half::f16::from_f32(5e-5 + (rnd() % 100) as f32 * 1e-6).to_le_bytes());
+            for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+        }
+        let gu = Q5_KWeights::from_bytes(&ctx, &raw, ne * 2 * eff, d);
+        let gsc: Vec<f32> = (0..ne).map(|e| 0.6 + 0.3 * e as f32).collect();
+        let (beta, lb) = (4.0f32, 25.0f32);
+        let xv: Vec<f32> = (0..t * d).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        let picks: [[usize; 3]; 3] = [[3, 0, 2], [1, 3, 0], [2, 2, 1]];
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let dense = pollster::block_on(Tensor::from_vec(&ctx, &xv, &[t, d]).matmul_q5_k(&gu).to_vec());
+        let mut want = vec![0f32; t * k * eff];
+        for (ti, row) in picks.iter().enumerate() {
+            for (s, &e) in row.iter().enumerate() {
+                for o in 0..eff {
+                    let g = dense[ti * ne * 2 * eff + e * 2 * eff + o] * gsc[e];
+                    let u = dense[ti * ne * 2 * eff + e * 2 * eff + eff + o] * gsc[e];
+                    want[(ti * k + s) * eff + o] = (g / beta).tanh() * beta * sig(g) * ((u / lb).tanh() * lb);
+                }
+            }
+        }
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-2, "the oracle is ~zero ({scale:e}); this would pass on anything");
+        let run = |rows: std::ops::Range<usize>| -> Vec<f32> {
+            let n = rows.len();
+            let mut selw = Vec::new();
+            for row in &picks[rows.clone()] {
+                selw.extend([1.0f32; 3]);
+                selw.extend(row.iter().map(|&e| e as f32));
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let x = Tensor::from_vec(&ctx, &xv[rows.start * d..rows.end * d], &[n, d]);
+            let es = Tensor::from_vec(&ctx, &gsc, &[ne]);
+            pollster::block_on(x.matmul_q5_k_situ_id(&gu, &sw, k, eff, &es, beta, lb).to_vec())
+        };
+        let all = run(0..t);
+        let worst = all.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("Q5_K SiTU slab vs dense: max |d| {worst:.3e} on magnitudes up to {scale:.3e}");
+        assert!(worst <= 1e-4 * scale, "Q5_K SiTU slab is {worst:.3e} from the dense kernel");
+        for ti in 0..t {
+            let one = run(ti..ti + 1);
+            assert!(one.iter().zip(&all[ti * k * eff..(ti + 1) * k * eff]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "row {ti} computed alone differs from the same row in a batch of {t}");
+        }
     }
 
     /// Every one of the 256 E8M0 scale bytes x 16 E2M1 codes x both nibble halves — 8192 blocks, one

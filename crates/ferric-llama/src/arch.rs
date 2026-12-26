@@ -68,7 +68,7 @@ pub enum Runtime {
     /// text" failure the registry exists to prevent. Only `Status::Untried` stood in the way.
     Hyv4,
     /// [`crate::inkling2`] — looped MoE with relative-position attention, sinks, short convolutions
-    /// and depth mixing. Computes on the host.
+    /// and depth mixing. Weight multiplies on the device, the family's own operators on the host.
     Inkling2,
     /// [`crate::qwen4exp`] — gated delta net / attention on hyper-connected streams, MoE with a
     /// shared expert, hashed n-gram per-layer embeddings, block-pooled sparse attention.
@@ -555,15 +555,30 @@ pub const REGISTRY: &[Arch] = &[
                   loop controllers, so 48 layer visits each with its own KV and conv state): \
                   relative-position attention with a per-query sink, short convolutions on K, V and \
                   both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale. \
-                  COMPUTES ON THE HOST (threads), not the GPU: about 12 prompt ids/s and 2-3 new ids/s \
-                  on an M3 Ultra. Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own \
+                  THE WEIGHT MULTIPLIES RUN ON THE DEVICE (packed Q8_0 projections and head; the \
+                  experts as NVFP4, Q5_K and Q8_0 slabs, two dispatches per layer visit); the \
+                  attention, convolutions, depth mixing, loop controllers and router stay on the \
+                  host, so a layer visit is three round trips. FERRIC_INKLING2_HOST=1 computes \
+                  everything on the host (the path first verified). Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own \
                   code) on Inkling-2-Mini-UD-Q4_K_M, 2026-12-25, scripts/inkling2_vs_reference.sh. \
                   Against its GPU kernels at micro-batch 16 (the reference path that keeps \
                   activations in f32, as ferric does), every row of 12 / 54 / 443 / 1255 ids plus 31 \
                   greedy steps each (1255 is past the 1024 window): max |logit difference| 2.5e-5 / \
                   2.1e-5 / 9.3e-5 / 3.8e-4 of ~29.9, the same argmax on all 1888 rows, all four \
                   32-id greedy continuations identical. Decode-by-one and chunked feeding equal one \
-                  prefill bit for bit. ⚠ Do NOT expect that against the reference's other paths: its \
+                  prefill bit for bit. Those figures are the HOST path. THE DEVICE PATH, 2026-12-26, \
+                  same prompts: 7.7e-5 / 3.2e-5 / 1.3e-4 against the reference on the first three, \
+                  the same argmax on all 1888 rows and all four greedy continuations identical, \
+                  decode-by-one and chunked equal to one prefill bit for bit; but on the 1255-id \
+                  prompt 31 rows exceed the 1e-3 bound (row 507: 0.66, then its neighbours; median \
+                  row 2.9e-5), because at that token one layer visit's 8th and 9th experts are \
+                  1.9e-7 apart and the device's order of additions takes the other one. So the \
+                  device path does NOT pass the gate on that prompt; the host path does. Speed, a \
+                  shared M3 Ultra under load, host -> device: prompt 12 -> 46 ids/s, greedy decode \
+                  2-3 -> 3.4-5.2 tokens/s; decode is bound by 144 device round trips per token. \
+                  Batched decode (forward_batch): token ids and logits identical to each sequence \
+                  alone at n = 2/3/4/8, 22.7 tokens/s over 8 sequences \
+                  (examples/inkling2_batched_decode.rs). ⚠ Do NOT expect that against the reference's other paths: its \
                   host kernels round activations to 8-bit blocks and its large-batch GPU kernels \
                   round too, and this model amplifies it; the reference then differs from ITSELF by \
                   2-17 at the worst logit and in up to 5% of argmaxes (measured, in the script's \
@@ -572,9 +587,11 @@ pub const REGISTRY: &[Arch] = &[
                   the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
                   pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
                   22/22 multi-script strings; ferric-serve renders the file's template and answers \
-                  \"Paris\" with the thinking block split off. Not done: GPU kernels, batched decode, \
-                  tool-call parsing of the block format, the vision projector, DSpark draft heads, \
-                  loop.varying, positions past 8192 free-running (checked block by block only)" },
+                  \"Paris\" with the thinking block split off. Not done: the family's own operators \
+                  on the device (attention, convolutions, mixing: what would end the round trips), \
+                  batched decode switched on in ferric-serve, tool-call parsing of the block \
+                  format, the vision projector, DSpark draft heads, loop.varying, positions past \
+                  8192 free-running (checked block by block only)" },
 
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
