@@ -265,6 +265,11 @@ pub struct Kernels {
     pub situ_q5k: Kernel,
     pub down_nvfp4: Kernel,
     pub down_q8: Kernel,
+    /// The same experts for many rows at once: rows gathered by expert, a weight read once for 8 of them.
+    pub group: Kernel,
+    pub situ_grouped: Kernel,
+    pub down_grouped: Kernel,
+    pub sum: Kernel,
     /// `x * W^T` for Q8_0 matrices, one pipeline per shape.
     q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Kernel>>>,
     k_cap: Kernel,
@@ -345,12 +350,20 @@ impl Kernels {
             format!("{h}{}", DOWN_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__PARTS__", &parts.to_string())
                 .replace("__LANES__", &(parts * c.n_used).to_string()))
         };
+        let tiled = |src: &str, nblk: usize, want: usize| {
+            // `down` never takes more lanes a slot than its ungrouped form (see there).
+            let parts = if src == DOWN_TILED_WGSL { split(nblk, want).min(256 / c.n_used) } else { split(nblk, want) };
+            format!("{h}{NVFP4_VEC}{}", src.replace("__PARTS__", &parts.to_string()).replace("__OPW__", &(64 / parts).to_string())
+                .replace("__LANES__", &(64 / parts * parts).to_string()).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta)))
+        };
         vec![
             ("ink2.mix", mix_plain), ("ink2.fin", fin), ("ink2.fout", fout),
             ("ink2.ctrl_low", format!("{h}{CTRL_LOW_WGSL}")), ("ink2.ctrl_mix", format!("{h}{CTRL_MIX_WGSL}")), ("ink2.norm", format!("{h}{NORM_WGSL}")),
             ("ink2.dense", format!("{h}{DENSE_WGSL}")),
             ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(false)), ("ink2.att_f", att(true)),
-            ("ink2.pick", pick),
+            ("ink2.pick", pick), ("ink2.group", format!("{h}{}", GROUP_WGSL.replace("__NEN__", &c.n_expert.to_string()))),
+            ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, lanes(0, 9))), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, lanes(1, 6))),
+            ("ink2.sum", format!("{h}{SUM_WGSL}")),
             ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
             ("ink2.cap", CAP_WGSL.replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
@@ -370,6 +383,7 @@ impl Kernels {
             kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], pick: k("ink2.pick"),
             situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"),
             down_nvfp4: k("ink2.down_nvfp4"), down_q8: k("ink2.down_q8"),
+            group: k("ink2.group"), situ_grouped: k("ink2.situ_grouped"), down_grouped: k("ink2.down_grouped"), sum: k("ink2.sum"),
             q8: Default::default(), k_cap: k("ink2.cap"),
         })
     }
@@ -406,6 +420,20 @@ impl Kernels {
         (self.dims.ff.div_ceil(64 / split(self.dims.d / blk, lanes(0, 9))), self.dims.n_used, t)
     }
     pub fn down_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.d, t, 1) }
+    /// Bind the grouped form of an expert layer, if both its slabs are NVFP4: gate|up, down.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped(&self, ctx: &Context, up: SlabRef, down: SlabRef, x: &Buffer, scale: &Buffer, act: &Buffer, each: &Buffer, order: &Buffer, tiles: &Buffer)
+                   -> Option<(BindGroup, BindGroup)> {
+        let (SlabRef::Nvfp4(u), SlabRef::Nvfp4(d)) = (up, down) else { return None };
+        Some((self.situ_grouped.bind(ctx, &[x, &u.codes, &u.aux, act, order, tiles, scale]),
+              self.down_grouped.bind(ctx, &[act, &d.codes, &d.aux, each, order, tiles])))
+    }
+    /// The most groups of 8 rows of one expert that `t` rows can make.
+    pub fn tiles(&self, t: usize) -> usize { let n = t * self.dims.n_used; n.min(n / 8 + self.dims.n_expert) }
+    pub fn situ_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.ff.div_ceil(64 / split(self.dims.d / 64, lanes(0, 9))), self.tiles(t), 1) }
+    pub fn down_grouped_groups(&self, t: usize) -> (usize, usize, usize) {
+        (self.dims.d.div_ceil(64 / split(self.dims.ff / 64, lanes(1, 6)).min(256 / self.dims.n_used)), self.tiles(t), 1)
+    }
 
     /// Bind the gate|up slab: activations of the picked experts, `[T][k][ff]`.
     pub fn situ(&self, ctx: &Context, w: SlabRef, x: &Buffer, selw: &Buffer, scale: &Buffer, out: &Buffer) -> Slab<'_> {
@@ -994,6 +1022,150 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         out[wg.y * D + wg.x] = total;
     }
+}
+"#;
+
+// The picks of a pass gathered by expert: `order` holds pick numbers (row * K + slot) sorted by expert, `tiles`
+// (expert, how many picks, the first one's place in `order`) for up to 8 picks each, padded with empty ones.
+// One workgroup, a lane per expert.
+const GROUP_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>       selw: array<f32>;            // [T][w | id]
+@group(0) @binding(1) var<storage,read_write> order: array<u32>;           // [T K]
+@group(0) @binding(2) var<storage,read_write> tiles: array<vec4<u32>>;
+@group(0) @binding(3) var<uniform>            G: vec4<u32>;                // rows
+var<workgroup> cnt: array<u32, __NEN__>;
+fn id(i: u32) -> u32 { return u32(selw[(i / K) * 2u * K + K + i % K]); }
+@compute @workgroup_size(__NEN__)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let e = lid.x; let n = G.x * K;
+    var c = 0u;
+    for (var i = 0u; i < n; i = i + 1u) { if (id(i) == e) { c = c + 1u; } }
+    cnt[e] = c;
+    workgroupBarrier();
+    var first = 0u; var tile = 0u; var all = 0u;
+    for (var o = 0u; o < NE; o = o + 1u) {
+        if (o < e) { first = first + cnt[o]; tile = tile + (cnt[o] + 7u) / 8u; }
+        all = all + (cnt[o] + 7u) / 8u;
+    }
+    var j = first;
+    for (var i = 0u; i < n; i = i + 1u) { if (id(i) == e) { order[j] = i; j = j + 1u; } }
+    for (var k = 0u; k * 8u < c; k = k + 1u) { tiles[tile + k] = vec4<u32>(e, min(8u, c - k * 8u), first + k * 8u, 0u); }
+    for (var i = all + e; i < min(n, n / 8u + NE); i = i + NE) { tiles[i] = vec4<u32>(0u); }
+}
+"#;
+
+// `SITU_WGSL` for the rows of a tile: the same shares of a weight row, summed the same way, so a row's result is
+// the same bits as when it is computed alone. NVFP4 only.
+const SITU_TILED_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>        x:      array<vec4<f32>>;   // [T][D4]
+@group(0) @binding(1) var<storage,read>        codes:  array<u32>;
+@group(0) @binding(2) var<storage,read>        aux:    array<u32>;
+@group(0) @binding(3) var<storage,read_write>  out:    array<f32>;         // [T K][FF]
+@group(0) @binding(4) var<storage,read>        order:  array<u32>;
+@group(0) @binding(5) var<storage,read>        tiles:  array<vec4<u32>>;
+@group(0) @binding(6) var<storage,read>        escale: array<f32>;
+const PARTS = __PARTS__u; const OPW = __OPW__u; const NBLK = D / 64u;
+var<workgroup> red: array<array<vec2<f32>, 8>, __LANES__>;
+@compute @workgroup_size(__LANES__)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x; let part = t % PARTS; let o = wg.x * OPW + t / PARTS;
+    let tile = tiles[wg.y]; let e = tile.x; let n = tile.y;
+    if (n == 0u) { return; }
+    if (o < FF) {
+        var xr: array<u32, 8>; var acc: array<vec2<f32>, 8>;
+        for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] / K) * D4; acc[i] = vec2<f32>(0.0); }
+        let bg = (e * (2u * FF) + o) * NBLK; let bu = bg + FF * NBLK;
+        for (var blk = part; blk < NBLK; blk = blk + PARTS) {
+            let sg = aux[bg + blk]; let su = aux[bu + blk];
+            for (var sb = 0u; sb < 4u; sb = sb + 1u) {
+                let ga = codes[(bg + blk) * 8u + 2u * sb]; let gb = codes[(bg + blk) * 8u + 2u * sb + 1u];
+                let ua = codes[(bu + blk) * 8u + 2u * sb]; let ub = codes[(bu + blk) * 8u + 2u * sb + 1u];
+                let g0 = km(low4(ga)); let g1 = km(low4(gb)); let g2 = km(high4(ga)); let g3 = km(high4(gb));
+                let u0 = km(low4(ua)); let u1 = km(low4(ub)); let u2 = km(high4(ua)); let u3 = km(high4(ub));
+                let dg = ue4m3((sg >> (8u * sb)) & 0xffu); let du = ue4m3((su >> (8u * sb)) & 0xffu);
+                for (var i = 0u; i < n; i = i + 1u) {
+                    let xb = xr[i] + blk * 16u + sb * 4u;
+                    let x0 = x[xb]; let x1 = x[xb + 1u]; let x2 = x[xb + 2u]; let x3 = x[xb + 3u];
+                    let a = dot(x0, g0) + dot(x1, g1) + dot(x2, g2) + dot(x3, g3);
+                    let b = dot(x0, u0) + dot(x1, u1) + dot(x2, u2) + dot(x3, u3);
+                    acc[i].x = acc[i].x + dg * a;
+                    acc[i].y = acc[i].y + du * b;
+                }
+            }
+        }
+        for (var i = 0u; i < n; i = i + 1u) { red[t][i] = acc[i]; }
+    }
+    workgroupBarrier();
+    if (part == 0u && o < FF) {
+        for (var i = 0u; i < n; i = i + 1u) {
+            var s = vec2<f32>(0.0);
+            for (var j = 0u; j < PARTS; j = j + 1u) { s = s + red[t + j][i]; }
+            s = s * escale[e];
+            let g = s.x; var u = s.y;
+            let beta = __BETA__; let lb = __LB__;
+            let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
+            if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+            out[order[tile.z + i] * FF + o] = a * u;
+        }
+    }
+}
+"#;
+
+// `DOWN_WGSL` for the rows of a tile, one output vector per pick; `SUM_WGSL` then weighs and adds a row's picks.
+const DOWN_TILED_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>        x:      array<vec4<f32>>;   // [T K][FF / 4]
+@group(0) @binding(1) var<storage,read>        codes:  array<u32>;
+@group(0) @binding(2) var<storage,read>        aux:    array<u32>;
+@group(0) @binding(3) var<storage,read_write>  out:    array<f32>;         // [T K][D]
+@group(0) @binding(4) var<storage,read>        order:  array<u32>;
+@group(0) @binding(5) var<storage,read>        tiles:  array<vec4<u32>>;
+const PARTS = __PARTS__u; const OPW = __OPW__u; const NBLK = FF / 64u;
+var<workgroup> red: array<array<f32, 8>, __LANES__>;
+@compute @workgroup_size(__LANES__)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x; let part = t % PARTS; let o = wg.x * OPW + t / PARTS;
+    let tile = tiles[wg.y]; let n = tile.y;
+    if (n == 0u) { return; }
+    if (o < D) {
+        var xr: array<u32, 8>; var acc: array<f32, 8>;
+        for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] * FF) >> 2u; acc[i] = 0.0; }
+        let b0 = (tile.x * D + o) * NBLK;
+        for (var blk = part; blk < NBLK; blk = blk + PARTS) {
+            let sc = aux[b0 + blk];
+            for (var sb = 0u; sb < 4u; sb = sb + 1u) {
+                let a = codes[(b0 + blk) * 8u + 2u * sb]; let b = codes[(b0 + blk) * 8u + 2u * sb + 1u];
+                let k0 = km(low4(a)); let k1 = km(low4(b)); let k2 = km(high4(a)); let k3 = km(high4(b));
+                let d = ue4m3((sc >> (8u * sb)) & 0xffu);
+                for (var i = 0u; i < n; i = i + 1u) {
+                    let xb = xr[i] + blk * 16u + sb * 4u;
+                    let s = dot(x[xb], k0) + dot(x[xb + 1u], k1) + dot(x[xb + 2u], k2) + dot(x[xb + 3u], k3);
+                    acc[i] = acc[i] + d * s;
+                }
+            }
+        }
+        for (var i = 0u; i < n; i = i + 1u) { red[t][i] = acc[i]; }
+    }
+    workgroupBarrier();
+    if (part == 0u && o < D) {
+        for (var i = 0u; i < n; i = i + 1u) {
+            var a = 0.0;
+            for (var j = 0u; j < PARTS; j = j + 1u) { a = a + red[t + j][i]; }
+            out[order[tile.z + i] * D + o] = a;
+        }
+    }
+}
+"#;
+const SUM_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>       each: array<f32>;   // [T K][D]
+@group(0) @binding(1) var<storage,read>       selw: array<f32>;
+@group(0) @binding(2) var<storage,read_write> out: array<f32>;    // [T][D]
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let o = wg.x * 64u + lid.x;
+    if (o >= D) { return; }
+    var total = 0.0;
+    for (var s = 0u; s < K; s = s + 1u) { let a = each[(wg.y * K + s) * D + o]; total = total + selw[wg.y * 2u * K + s] * a; }
+    out[wg.y * D + o] = total;
 }
 "#;
 

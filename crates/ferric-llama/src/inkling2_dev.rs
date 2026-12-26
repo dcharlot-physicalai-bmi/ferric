@@ -20,8 +20,10 @@ use std::sync::{Arc, Mutex};
 
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
 const ROWS: usize = 256;
-/// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`).
-const PROF_REPEAT: usize = 64;
+/// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
+const GROUP_FROM: usize = 16;
+/// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`), for a step of a few rows and for a long one.
+const PROF_REPEAT: [usize; 2] = [64, 4];
 /// Rows of logits computed and read at a time (a row is 0.8 MB).
 const HEAD_ROWS: usize = 32;
 
@@ -111,6 +113,8 @@ struct Visit {
     ctrl_ffn: Option<Ctrl>,
     router: BindGroup, pick: BindGroup,
     experts: Option<(ink2_slab::Bound, ink2_slab::Bound)>,
+    /// The same for rows gathered by expert.
+    grouped: Option<(BindGroup, BindGroup)>,
     /// The stream this visit reads and the one it writes.
     from: Stream, to: Stream,
 }
@@ -154,6 +158,8 @@ struct Work {
     finp: Buffer, fmix: Buffer, fx: Buffer,
     low: Buffer, router: Buffer, selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
     act: Buffer, moe: Buffer,
+    /// Picks gathered by expert, and the expert outputs before they are weighed: `[T][k][d]`.
+    order: Buffer, tiles: Buffer, each: Buffer,
     hidden: Buffer, logits: Buffer,
     /// `[rows, first row]` for the multiplies: of the pass, and of the head.
     rows: Buffer, head_rows: Buffer,
@@ -168,7 +174,8 @@ impl Work {
             pj: w(c.proj_rows()), small: w(c.small_rows()), att: w(c.n_head * c.head_dim), ao: w(c.d),
             finp: w(c.d), fmix: w(c.d), fx: w(c.d),
             low: w(4 * c.gate_rank), router: w(c.n_expert), selw: w(2 * c.n_used), scores: w(c.n_expert), forced: w(c.n_used), route_par: ink2::uniform(ctx, &[0; 4]),
-            act: w(c.n_used * c.ff), moe: w(c.d), hidden: w(c.d), logits: ink2::work(ctx, HEAD_ROWS * n_vocab),
+            act: w(c.n_used * c.ff), moe: w(c.d),
+            order: w(c.n_used), tiles: w(4 * c.n_used), each: w(c.n_used * c.d), hidden: w(c.d), logits: ink2::work(ctx, HEAD_ROWS * n_vocab),
             rows: ink2::uniform(ctx, &[0; 4]), head_rows: ink2::uniform(ctx, &[0; 4]),
         }
     }
@@ -211,6 +218,8 @@ pub(super) struct Dev {
     /// Per physical layer: every vector of it (see `Dims::offsets`).
     statics: Vec<Buffer>,
     visits: Vec<Visit>,
+    /// Gathering a pass's picks by expert, and weighing what the experts then give.
+    group: BindGroup, sum: BindGroup,
     /// The final mix over (blocks, stream) into `hidden`.
     out_mix: BindGroup,
     head: QMatrix,
@@ -222,6 +231,8 @@ pub(super) struct Dev {
     w: Mutex<Work>,
     /// Device time by stage, under `FERRIC_INKLING2_PROF=2`.
     stages: Option<Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>>>,
+    /// The pass being measured has many rows.
+    long: std::sync::atomic::AtomicBool,
 }
 
 fn pow2(n: usize) -> usize { n.next_power_of_two() }
@@ -373,9 +384,10 @@ impl Dev {
                 (Bound { bg: a, which: if matches!(e.gate_up, Slab::Nvfp4(_)) { Which::SituNvfp4 } else { Which::SituQ5K } },
                  Bound { bg: b, which: if matches!(e.down, Slab::Nvfp4(_)) { Which::DownNvfp4 } else { Which::DownQ8 } })
             });
+            let grouped = dl.experts.as_ref().and_then(|e| k.grouped(ctx, e.gate_up.as_ref(), e.down.as_ref(), &w.fx, &e.scale, &w.act, &w.each, &w.order, &w.tiles));
             debug_assert_eq!(vi, visits.len());
             visits.push(Visit { ip, il, kind, msg, mix_in, ctrl_in, n_in, proj, small, small_rows: *small_rows, wo,
-                                fin_par: ink2::uniform(ctx, &fin.words()), ctrl_ffn, router, pick, experts, from, to });
+                                fin_par: ink2::uniform(ctx, &fin.words()), ctrl_ffn, router, pick, experts, grouped, from, to });
             at = to;
         }
         let out_static = ink2::weights(ctx, &[out_query, out_norm].concat());
@@ -383,11 +395,14 @@ impl Dev {
         let out_mix = k.mix.bind(ctx, &[&w.states, &out_static, &w.hidden, &ink2::uniform(ctx, &par.words()), w.stream(at)]);
         let head_mul = ink2::is_q8(&head).then(|| k.q8(ctx, &head, &w.hidden, &w.logits, &w.head_rows, 1, [NONE as usize, NONE as usize]));
         let cap = (c.softcap != 0.0).then(|| k.cap(ctx, &w.logits));
+        let group = k.group.bind(ctx, &[&w.selw, &w.order, &w.tiles, &w.rows]);
+        let sum = k.sum.bind(ctx, &[&w.each, &w.selw, &w.moe]);
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Dev {
-            ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), k, layers: dev_layers, statics, visits, out_mix,
+            ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), k, layers: dev_layers, statics, visits, group, sum, out_mix,
             head, head_mul, cap, n_vocab: c.n_vocab, keep_all, w: Mutex::new(w),
             stages: std::env::var("FERRIC_INKLING2_PROF").is_ok_and(|v| v == "2").then(Default::default),
+            long: false.into(),
         })
     }
 
@@ -452,12 +467,13 @@ impl Dev {
         ink2::submit(&self.ctx);
         ferric_tensor::device_sync(&self.ctx);
         let t = std::time::Instant::now();
-        for _ in 0..PROF_REPEAT { f(); }
+        let n = PROF_REPEAT[self.long.load(std::sync::atomic::Ordering::Relaxed) as usize];
+        for _ in 0..n { f(); }
         ink2::submit(&self.ctx);
         ferric_tensor::device_sync(&self.ctx);
         let mut m = st.lock().expect("stages");
         let e = m.entry(name).or_insert((0, 0.0));
-        *e = (e.0 + 1, e.1 + t.elapsed().as_secs_f64() / PROF_REPEAT as f64);
+        *e = (e.0 + 1, e.1 + t.elapsed().as_secs_f64() / n as f64);
     }
 
     /// The stage times since the last call: (name, runs, seconds), under `FERRIC_INKLING2_PROF=2`.
@@ -502,6 +518,7 @@ impl Dev {
         // Submissions: often enough that the device is never waiting for the host to finish encoding.
         let every = if t > 32 { 1 } else { 6 };
         let mut waited = 0f64;
+        self.long.store(t > 8, std::sync::atomic::Ordering::Relaxed);
         for (vi, v) in self.visits.iter().enumerate() {
             if let Some(b) = &v.msg { self.stage("msg", || k.mix.go(ctx, b, (t, 1, 1))); }
             self.stage("mix_in", || k.mix.go(ctx, &v.mix_in, (t, 1, 1)));
@@ -526,13 +543,19 @@ impl Dev {
             if let Some(r) = routes.filter(|r| r.imposing()) { self.impose(r, w, vi, caches[0].pos, t, dims); }
             self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
             self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
-            match &v.experts {
-                Some((a, b)) => {
+            match (&v.experts, &v.grouped) {
+                (_, Some((a, b))) if t >= GROUP_FROM => {
+                    self.stage("group", || k.group.go(ctx, &self.group, (1, 1, 1)));
+                    self.stage("situ/8", || k.situ_grouped.go(ctx, a, k.situ_grouped_groups(t)));
+                    self.stage("down/8", || k.down_grouped.go(ctx, b, k.down_grouped_groups(t)));
+                    self.stage("sum", || k.sum.go(ctx, &self.sum, (dims.d.div_ceil(64), t, 1)));
+                }
+                (Some((a, b)), _) => {
                     let g = self.layers[v.ip].experts.as_ref().expect("bound at load").gate_up.as_ref();
                     self.stage("situ", || a.kernel(k).go(ctx, &a.bg, k.situ_groups(g, t)));
                     self.stage("down", || b.kernel(k).go(ctx, &b.bg, k.down_groups(t)));
                 }
-                None => {
+                (None, _) => {
                     // No slab for this layer's blocks: the experts run on the host, two round trips.
                     let tw = std::time::Instant::now();
                     let (x, sel) = (ink2::read(ctx, &w.fx, t * c.d), ink2::read(ctx, &w.selw, t * 2 * c.n_expert_used));
