@@ -78,7 +78,7 @@ use ferric_tensor::Tensor;
 /// + periodic full attention). Both expose a `forward_cached` returning logits, so the generate loop and
 /// guided decoding are architecture-agnostic; only the KV/recurrent cache type differs.
 pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4), Qwen4(ferric_llama::qwen4exp::Qwen4Exp),
-    /// Computes on the host; the context is only for handing rows back as a `Tensor` where a caller wants one.
+    /// Its logits come back as host rows; the context hands them on as a `Tensor` where a caller wants one.
     Inkling2(ferric_llama::inkling2::Inkling2, Arc<Context>) }
 pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache), Inkling2(ferric_llama::inkling2::Cache), Qwen4(ferric_llama::qwen4exp::Cache) }
 impl Model {
@@ -224,10 +224,11 @@ impl Model {
             // adapters; three mutations (rope from sequence 0, top-k offset from sequence 0, n_past
             // never advancing) are all caught by it.
             Model::Hyv4(_) => true,
-            // `Inkling2::forward_batch` exists and is checked (examples/inkling2_batched_decode.rs),
-            // but the server's batched path has not been run against its serial path on this
-            // family yet, so it stays off here.
-            Model::Inkling2(..) => false,
+            // Each sequence carries 48 slots of KV rows and conv histories and its own positions.
+            // `Inkling2::forward_batch` keeps them apart, and `examples/inkling2_batched_decode.rs`
+            // checks it: token ids identical to each sequence decoded alone at n = 2/3/4/8, on
+            // prompts of different lengths and on two of the same length with different text.
+            Model::Inkling2(..) => true,
             // No `forward_batch` exists for it: the delta-net state, the selector's block keys and
             // the per-layer embedding's token history are all per sequence, and nothing has shown
             // a batched path keeps them apart. Serial until that exists and is checked.
