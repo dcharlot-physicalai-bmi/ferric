@@ -11,6 +11,9 @@ use wgpu::util::DeviceExt;
 /// Inkling 2's own operators (a child module: it reads the packed weights' private buffers).
 #[path = "ink2.rs"]
 pub mod ink2;
+/// Qwen4's own operators, the same way.
+#[path = "q4x.rs"]
+pub mod q4x;
 
 /// The Metal-4 tensor-unit prefill route (opt-in `FERRIC_QGEMM`, see `native_qgemm`): a multi-row
 /// `x·Wᵀ` on the matrix units straight from the packed blocks. Returns from the enclosing matmul

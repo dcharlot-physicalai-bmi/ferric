@@ -120,7 +120,7 @@ pub struct Offsets {
 pub struct Kernel { label: &'static str, pipe: wgpu::ComputePipeline, bgl: wgpu::BindGroupLayout }
 
 impl Kernel {
-    fn new(ctx: &Context, label: &'static str, wgsl: &str) -> Kernel {
+    pub(crate) fn new(ctx: &Context, label: &'static str, wgsl: &str) -> Kernel {
         let desc = wgpu::ShaderModuleDescriptor {
             label: Some(label), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)) };
         // Two things wgpu adds to every kernel are left out of these (`FERRIC_INK2_GUARDED=1` puts them
@@ -153,37 +153,16 @@ impl Kernel {
             .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(self.label), layout: &self.bgl, entries: &entries })
     }
+    /// As [`Self::bind`], with the binding numbers given.
+    pub(crate) fn bind_at(&self, ctx: &Context, bufs: &[(u32, &Buffer)]) -> BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry> = bufs.iter().map(|(i, b)| wgpu::BindGroupEntry { binding: *i, resource: b.as_entire_binding() }).collect();
+        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(self.label), layout: &self.bgl, entries: &entries })
+    }
     /// Dispatch into the open [`crate::batch`], or as a submission of its own.
     pub fn go(&self, ctx: &Context, bg: &BindGroup, g: (usize, usize, usize)) {
         let g = (g.0 as u32, g.1 as u32, g.2 as u32);
         debug_assert!(g.0 <= 65535 && g.1 <= 65535 && g.2 <= 65535, "{}: {g:?} workgroups", self.label);
-        crate::DISPATCHES.with(|c| c.set(c.get() + 1));
-        let batched = crate::BATCH.with(|b| {
-            let mut b = b.borrow_mut();
-            let Some(segs) = b.as_mut() else { return false };
-            if !matches!(segs.last_mut(), Some(crate::Seg::Wgsl(..))) {
-                segs.push(crate::Seg::Wgsl(ctx.device.create_command_encoder(&Default::default()), Vec::new(), None));
-            }
-            #[allow(irrefutable_let_patterns)] // `Seg` has a second variant on macOS only
-            let Some(crate::Seg::Wgsl(enc, keep, pass)) = segs.last_mut() else { unreachable!() };
-            let pass = pass.get_or_insert_with(|| enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ink2"), timestamp_writes: None }).forget_lifetime());
-            pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(g.0, g.1, g.2);
-            keep.push(bg.clone());
-            true
-        });
-        if batched { return; }
-        let mut enc = ctx.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(self.label), timestamp_writes: None });
-            pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(g.0, g.1, g.2);
-        }
-        ctx.queue.submit([enc.finish()]);
-        crate::SUBMITS.with(|c| c.set(c.get() + 1));
+        crate::record_bound(ctx, self.label, &self.pipe, bg.clone(), g);
     }
 }
 
