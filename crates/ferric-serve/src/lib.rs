@@ -331,6 +331,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+/// `developer` is OpenAI's newer name for the system role; most chat templates know only `system`.
+fn developer_is_system(messages: &mut [Value]) {
+    for m in messages { if m["role"] == "developer" { m["role"] = json!("system"); } }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn developer_becomes_system_and_nothing_else_changes() {
+        let mut m = vec![json!({"role": "developer", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                         json!({"role": "system", "content": "b"}), json!({"content": "no role"})];
+        developer_is_system(&mut m);
+        assert_eq!(m, vec![json!({"role": "system", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                           json!({"role": "system", "content": "b"}), json!({"content": "no role"})]);
+    }
+}
+
 /// `FERRIC_Q4_DRAFT=<K>`: Qwen4 loads its next-N draft block and drafts K tokens per trunk pass
 /// (K from 1 to 8; unset, empty or 0 is off).
 fn q4_draft_k() -> Option<usize> {
@@ -497,8 +516,8 @@ pub(crate) struct Engine {
     /// `<arch>.context_length`: the prompt plus everything generated must fit. A request with no
     /// `max_tokens` generates until a stop token or this limit, as OpenAI, llama-server and Ollama do.
     n_ctx: usize,
-    /// The image path (`vision`): a model served from its authors' checkpoint directory, or Inkling 2
-    /// with its projector file (`--mmproj`).
+    /// The image path (`vision`): a model served from its authors' checkpoint directory, or Qwen4 or
+    /// Inkling 2 with its projector file (`--mmproj`).
     vision: Option<vision::Vision>,
     /// LoRA adapters named on the command line (`--lora name=path`), uploaded once: (name, adapter, card).
     adapters: Vec<(String, Arc<ferric_llama::lora::DeviceLora>, ollama::Card)>,
@@ -684,7 +703,7 @@ impl Engine {
                     .unwrap_or_else(|e| panic!("load hyv4 (streaming, {gib:.1} GiB budget): {e}")))
             }
             ferric_llama::arch::Runtime::Inkling2 =>
-                // The weight multiplies on the device; FERRIC_INKLING2_HOST=1 keeps them on the host.
+                // The forward pass on the device; FERRIC_INKLING2_HOST=1 keeps it on the host.
                 Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(&ctx, &g)
                     .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
             // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
@@ -932,8 +951,13 @@ impl Engine {
         true
     }
 
+    /// Validates a conversation before it is answered, so it must read roles as the answering paths do:
+    /// this once passed `developer` through, and the serial path refused a request the batched one
+    /// answered, on every model whose template does not know that role.
     fn chat_ids(&self, messages: &[Value]) -> Result<Vec<u32>, String> {
-        self.chat_ids_with(messages, None, &Default::default())
+        let mut messages = messages.to_vec();
+        developer_is_system(&mut messages);
+        self.chat_ids_with(&messages, None, &Default::default())
     }
 
     /// Whether `tools` go to the model's own template (it reads them) rather than into a Hermes system
@@ -988,7 +1012,7 @@ impl Engine {
     pub(crate) fn chat_request_ids(&self, req: &Value) -> Result<Vec<u32>, String> {
         let empty = vec![];
         let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
-        for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+        developer_is_system(&mut messages);
         self.chat_prompt(&messages, None, &template_kwargs(req)).map(|(p, _)| p)
     }
 
@@ -1246,6 +1270,8 @@ impl Engine {
                     delta = d;
                     row
                 }
+                (Some(mm), ModelCache::Qwen4(c)) if step == 0 =>
+                    self.vision_prefill_qwen4(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 (Some(mm), ModelCache::Inkling2(c)) if step == 0 =>
                     self.vision_prefill_inkling(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 // Generated token k-1 sits at position len + delta + (k-1) — see `vision_decode`.
@@ -1808,7 +1834,7 @@ pub fn run() {
             "--embed" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_EMBED_MODEL", p) }; } i += 2; }
             "--rerank" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_RERANK_MODEL", p) }; } i += 2; }
             "--asr" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_ASR_MODEL", p) }; } i += 2; }
-            // The picture half of a model that keeps it in a second file (Inkling 2), as llama-server's flag.
+            // The picture half of a model that keeps it in a second file (Qwen4, Inkling 2), as llama-server's flag.
             "--mmproj" => {
                 if let Some(p) = args.get(i + 1) {
                     if let Err(e) = vision::check_mmproj(p) { eprintln!("ferric-serve: {e}"); std::process::exit(2); }
@@ -2239,7 +2265,7 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
     let empty = vec![];
     let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
     // `developer` is OpenAI's newer name for the system role (Cursor sends it).
-    for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+    developer_is_system(&mut messages);
     let mut opts = eng.gen_opts(req, true)?;
     opts.with_specials = eng.reasoning_markers.is_some();
     // A thinking model's reasoning is split from its answer; the block may already be open in the prompt.

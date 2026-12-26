@@ -35,3 +35,4 @@ crates/*/examples/*_offset_probe.rs
 # applied at 0cea36222. Rebuildable from the script's header; not vendored because it is a
 # verification tool, not a dependency.
 .reference/
+__pycache__/

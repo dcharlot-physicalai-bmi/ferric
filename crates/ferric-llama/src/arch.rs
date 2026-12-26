@@ -515,8 +515,34 @@ pub const REGISTRY: &[Arch] = &[
                   reference's on all four, with logits drifting by ~1 as the reference's own \
                   batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
                   llama-tokenize; chat ids equal to the reference server's on two conversations. \
-                  NOT done: the next-N draft block (blk.40, not loaded), images, batched decode. \
-                  Gate: scripts/qwen4exp_vs_reference.sh" },
+                  ⭐ Batched decode: examples/batched_decode_qwen4exp.rs, 24 greedy steps, batches of 2, 3 \
+                  and 4 sequences (6 to 77 ids) and one of 2,060/33/2,075 ids (two past the selector's \
+                  budget): every sequence has the ids it has alone, logits within 1.7e-5. The next-N \
+                  draft block (blk.40, opt-in: FERRIC_Q4_DRAFT=<K>): scripts/qwen4exp_draft_vs_reference.sh, \
+                  the block run on the reference's trunk residuals over 5/45/504 prompt ids plus a chain \
+                  of 4 drafts: worst |logit diff| 7.7e-3, 5.8e-3, 4.9e-3 on logits up to 39, top token \
+                  equal on all 9/49/508 rows, draft chains identical; 96 greedy tokens with 1, 2 and 3 \
+                  drafts per pass on the 45- and 504-id prompts have the ids of plain decode. \
+                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file), on \
+                  three of 100, 112 and 300 tokens. Tower: rows within 1.2e-5, 7.1e-6 and 4.7e-4 \
+                  (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
+                  float32, same projector weights); llama.cpp's own rows are 7.4e-3 to 9.8e-3 from it \
+                  (its merger takes the GELU by the tanh formula; on the third picture most of the gap has \
+                  another cause, not found). Language side, both runtimes on ferric's rows, the \
+                  reference's Metal backend kept to its float kernels, 131/138/332 prompt ids plus 32 \
+                  greedy steps: with its routing imposed worst |logit diff| 3.9e-3, 1.6e-3, 1.5e-2, median \
+                  row about 2e-4, top token equal on every row, greedy ids identical. Routing for itself \
+                  ferric makes 149 of 24,040 prompt decisions differently, all behind one near-tie of \
+                  3.8e-6 router logits, and the greedy ids are identical on two prompts and for 20 steps \
+                  (the whole answer) on the third. Another picture, a blank one or its squares shuffled \
+                  moves the last row by 9.9 to 18.3 logits; its own by 0. (The reference's batched kernels, \
+                  half precision, stand 0.6 to 2.5 logits from its float ones on the picture rows and \
+                  answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
+                  Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
+                  the reference server, the fourth but for a full stop. \
+                  NOT done: video, more than one picture per request, drafting after a picture. \
+                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh, \
+                  scripts/qwen4exp_picture_answers.sh" },
 
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,
@@ -559,29 +585,33 @@ pub const REGISTRY: &[Arch] = &[
                   loop controllers, so 48 layer visits each with its own KV and conv state): \
                   relative-position attention with a per-query sink, short convolutions on K, V and \
                   both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale. \
-                  THE WEIGHT MULTIPLIES RUN ON THE DEVICE (packed Q8_0 projections and head; the \
-                  experts as NVFP4, Q5_K and Q8_0 slabs, two dispatches per layer visit); the \
-                  attention, convolutions, depth mixing, loop controllers and router stay on the \
-                  host, so a layer visit is three round trips. FERRIC_INKLING2_HOST=1 computes \
-                  everything on the host (the path first verified). Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own \
-                  code) on Inkling-2-Mini-UD-Q4_K_M, 2026-12-25, scripts/inkling2_vs_reference.sh. \
-                  Against its GPU kernels at micro-batch 16 (the reference path that keeps \
-                  activations in f32, as ferric does), every row of 12 / 54 / 443 / 1255 ids plus 31 \
-                  greedy steps each (1255 is past the 1024 window): max |logit difference| 2.5e-5 / \
-                  2.1e-5 / 9.3e-5 / 3.8e-4 of ~29.9, the same argmax on all 1888 rows, all four \
-                  32-id greedy continuations identical. Decode-by-one and chunked feeding equal one \
-                  prefill bit for bit. Those figures are the HOST path. THE DEVICE PATH, 2026-12-26, \
-                  same prompts: 7.7e-5 / 3.2e-5 / 1.3e-4 against the reference on the first three, \
-                  the same argmax on all 1888 rows and all four greedy continuations identical, \
-                  decode-by-one and chunked equal to one prefill bit for bit; but on the 1255-id \
-                  prompt 31 rows exceed the 1e-3 bound (row 507: 0.66, then its neighbours; median \
-                  row 2.9e-5), because at that token one layer visit's 8th and 9th experts are \
-                  1.9e-7 apart and the device's order of additions takes the other one. So the \
-                  device path does NOT pass the gate on that prompt; the host path does. Speed, a \
-                  shared M3 Ultra under load, host -> device: prompt 12 -> 46 ids/s, greedy decode \
-                  2-3 -> 3.4-5.2 tokens/s; decode is bound by 144 device round trips per token. \
+                  THE WHOLE FORWARD PASS RUNS ON THE DEVICE since 2026-12-26 (inkling2_dev.rs, kernels \
+                  in ferric-tensor ink2.rs): a decoded token is one readback, its logits. \
+                  FERRIC_INKLING2_HOST=1 computes everything on the host (the path first verified). \
+                  Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own code) on \
+                  Inkling-2-Mini-UD-Q4_K_M, scripts/inkling2_vs_reference.sh, against its GPU kernels at \
+                  micro-batch 16 (the reference path that keeps activations in f32, as ferric does), \
+                  every row of 12 / 54 / 443 / 1255 ids plus 31 greedy steps each (1255 is past the 1024 \
+                  window). DEVICE PATH, choosing its own experts: max |logit difference| 2.2e-5 / 1.8e-5 \
+                  / 1.1e-4 / 9.9e-4 of ~29.9, the same argmax on all 1888 rows, all four 32-id greedy \
+                  continuations identical, none of 90,624 routing decisions different, decode-by-one \
+                  and pieces of 37 equal to one prefill bit for bit. HOST PATH: 2.5e-5 / 2.1e-5 / 9.3e-5 \
+                  / 3.8e-4. ⚠ THE LAST FIGURE IS WITHIN 1% OF THE 1e-3 BOUND AND THAT IS LUCK EITHER WAY: \
+                  at a few positions of the long prompt (989, 1062, 880) the model magnifies rounding \
+                  thousands of times; at 989 every implementation is 2e-4 to 6e-4 from an f64 run (the \
+                  device 5.6e-4, the reference 4.3e-4 the other way), and two builds of the device path \
+                  the same day, right in every other respect, missed: one by 1.07e-3 there, one by \
+                  sending position 932 to another expert on a 1.3e-7 tie (151 rows over the bound; \
+                  within 3.5e-4 with the reference's routing imposed). So the gate asks both questions \
+                  apart, arithmetic with the routing imposed and the free-running pass, and says which \
+                  one fails. Against the f64 run the device is the closest of the three (mean row \
+                  1.27e-5; reference 1.38e-5, host path 1.53e-5). Speed, a shared M3 Ultra, before -> \
+                  after in one GPU hold at load 6: greedy decode 6.9 / 6.7 / 6.2 / 5.8 -> 63 / 62 / 60 / 57 \
+                  tokens/s after 12 / 54 / 443 / 1255 ids (144 round trips a token -> 1), prompts 25 / \
+                  45 / 57 / 57 -> 72 / 298 / 373 / 352 ids/s with logits for every row, 8 sequences \
+                  together 27 -> 116 tokens/s. \
                   Batched decode (forward_batch): token ids and logits identical to each sequence \
-                  alone at n = 2/3/4/8, 22.7 tokens/s over 8 sequences \
+                  alone, bit for bit, at n = 2/3/4/8 \
                   (examples/inkling2_batched_decode.rs). ⚠ Do NOT expect that against the reference's other paths: its \
                   host kernels round activations to 8-bit blocks and its large-batch GPU kernels \
                   round too, and this model amplifies it; the reference then differs from ITSELF by \
@@ -603,10 +633,7 @@ pub const REGISTRY: &[Arch] = &[
                   ferric-serve and the reference's llama-server gave the same prompt lengths and the \
                   same text, word for word (scripts/inkling2_picture_answers.sh). One picture per \
                   request; no video. A prompt with a picture costs what its rows cost as text (about \
-                  38 ids/s), the tower 0.2 to 5.7 s. Not done: the family's own operators \
-                  on the device (attention, convolutions, mixing: what would end the round trips), \
-                  batched decode switched on in ferric-serve, tool-call parsing of the block \
-                  format, several pictures in one request, DSpark draft heads, loop.varying, positions past \
+                  38 ids/s), the tower 0.2 to 5.7 s. Not done here: DSpark draft heads, loop.varying, positions past \
                   8192 free-running (checked block by block only)" },
 
     // ---- safetensors-only ----------------------------------------------------------------

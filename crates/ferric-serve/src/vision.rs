@@ -23,11 +23,19 @@
 //! cache above all — could answer one request about another request's picture. Image prompts are never
 //! seeded from, or offered to, the prefix cache, and never batched.
 //!
-//! **Inkling 2** is the other way in: its text model is a GGUF and its tower a second GGUF, the projector,
-//! named with `--mmproj <file>` (or `FERRIC_MMPROJ`). The template places one `<|unused_200054|>` per image,
-//! that token becomes the tower's rows, and positions are plain (one per row), so decode steps after an
-//! image are the text path's own. Checked against llama.cpp, not the authors' code
-//! (`scripts/inkling2_vision_vs_reference.sh`).
+//! **`--mmproj <file>`** (or `FERRIC_MMPROJ`) is the other way in, for two families whose text model is a
+//! GGUF and whose tower is a second GGUF, the projector; the projector's type says which family it is.
+//!
+//! **Qwen4** (`qwen4exp`). The projector is Qwen3-VL's tower without deepstack,
+//! so decoding, planning and patching are the same calls; `qwen4exp::Cache` keeps where the picture lies,
+//! so the decode steps after it are the text path's own (`vision_prefill_qwen4`). What was compared with
+//! what is in the registry note for `qwen4exp` and `scripts/qwen4exp_mm_vs_reference.sh`.
+//!
+//! **Inkling 2** (`inkling2_loop`). A tower of its own (`inkling2_vision`); the template places one
+//! `<|unused_200054|>` per image, that token becomes the tower's rows, and positions are plain (one per
+//! row), so the decode steps after it are the text path's own (`vision_prefill_inkling`). Compared with
+//! llama.cpp, not the authors' code: the registry note for `inkling2_loop` and
+//! `scripts/inkling2_vision_vs_reference.sh`.
 //!
 //! Limits, refused by name: one image per request (the verified path; Qwen3-VL's deepstack features land
 //! at one image's rows), no video, no remote URLs (the server does not fetch: send a `data:` URL).
@@ -58,7 +66,6 @@ pub(crate) struct Vision {
 
 enum Kind {
     Qwen { tower: Box<Tower>, pcfg: PreprocCfg },
-    /// Its projector file; the text model is the engine's `Model::Inkling2`.
     Inkling(Box<inkling2_vision::VisionTower>),
 }
 
@@ -75,36 +82,58 @@ pub(crate) struct MmInput {
 enum Picture {
     /// Qwen's flattened patch rows and their grid.
     Patches { px: Vec<f32>, gh: usize, gw: usize },
+    /// Inkling's prepared pixels.
     Pixels(inkling2_vision::Pixels),
 }
 
+/// The projector types of `--mmproj`'s file that are read here.
+const QWEN4_PROJECTOR: &str = "qwen3vl_merger";
+const INKLING_PROJECTOR: &str = "inkling2v";
 /// The image placeholder in Inkling 2's chat template.
 const INKLING_IMAGE: &str = "<|unused_200054|>";
+
+fn projector_type(g: &ferric_gguf::GgufFile) -> Option<&str> {
+    match g.metadata.get("clip.projector_type").or_else(|| g.metadata.get("clip.vision.projector_type")) {
+        Some(ferric_gguf::Meta::Str(t)) => Some(t),
+        _ => None,
+    }
+}
 
 /// `--mmproj <file>`: refuse at startup what cannot be served, rather than answer about no image later.
 pub(crate) fn check_mmproj(path: &str) -> Result<(), String> {
     let g = ferric_gguf::GgufFile::open(path).map_err(|e| format!("--mmproj {path}: {e}"))?;
-    if !inkling2_vision::is_projector(&g) {
-        return Err(format!("--mmproj {path}: only Inkling 2 projectors (clip.vision.projector_type \"inkling2v\") are read from a file; \
-                            {} are served from their checkpoint directory", VL_TYPES.join(", ")));
+    match projector_type(&g) {
+        Some(QWEN4_PROJECTOR | INKLING_PROJECTOR) => Ok(()),
+        Some(t) => Err(format!("--mmproj {path}: a projector of type {t:?}; {QWEN4_PROJECTOR:?} (Qwen4) and {INKLING_PROJECTOR:?} (Inkling 2) are read from a file")),
+        None => Err(format!("--mmproj {path}: not a vision projector (no clip.projector_type)")),
     }
-    Ok(())
 }
 
 /// The projector `--mmproj` / `FERRIC_MMPROJ` names, for a text model it belongs to. `Ok(None)`: none is
-/// named, or this is another family (served without images). An Inkling 2 of another width is an error.
+/// named, or this is another family (served without images). One made for another width is an error.
 pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &HashMap<String, u32>) -> Result<Option<Vision>, String> {
     let Some(path) = std::env::var("FERRIC_MMPROJ").ok().filter(|p| !p.is_empty()) else { return Ok(None) };
-    let Model::Inkling2(m, _) = model else {
-        eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images");
-        return Ok(None);
+    let g = ferric_gguf::GgufFile::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let (kind, width, d, image) = match (model, projector_type(&g)) {
+        (Model::Qwen4(m), Some(QWEN4_PROJECTOR)) => {
+            let tower = ferric_llama::qwen3vl_vision::VisionTower::load_gguf(ctx, &g).map_err(|e| format!("{path}: {e}"))?;
+            if m.cfg.rope_sections.is_none() { return Err("this model file has no rope.dimension_sections, so an image has no positions in it".into()); }
+            let width = tower.cfg.out_hidden;
+            (Kind::Qwen { tower: Box::new(Tower::Qwen3(tower)), pcfg: PreprocCfg::from_gguf(&g.metadata)? }, width, m.cfg.d, "<|image_pad|>")
+        }
+        (Model::Inkling2(m, _), Some(INKLING_PROJECTOR)) => {
+            let tower = inkling2_vision::VisionTower::load(ctx, &path)?;
+            let width = tower.cfg.proj_dim;
+            (Kind::Inkling(Box::new(tower)), width, m.cfg.d, INKLING_IMAGE)
+        }
+        _ => {
+            eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images");
+            return Ok(None);
+        }
     };
-    let tower = inkling2_vision::VisionTower::load(ctx, &path)?;
-    if tower.cfg.proj_dim != m.cfg.d {
-        return Err(format!("{path}: made for a text model of width {}, this one is {}", tower.cfg.proj_dim, m.cfg.d));
-    }
-    let img_tok = *vocab.get(INKLING_IMAGE).ok_or_else(|| format!("the vocabulary has no {INKLING_IMAGE} to stand for an image"))?;
-    Ok(Some(Vision { kind: Kind::Inkling(Box::new(tower)), img_tok }))
+    if width != d { return Err(format!("{path}: made for a text model of width {width}, this one is {d}")); }
+    let img_tok = *vocab.get(image).ok_or_else(|| format!("the vocabulary has no {image} to stand for an image"))?;
+    Ok(Some(Vision { kind, img_tok }))
 }
 
 /// Base64, standard or URL-safe alphabet, whitespace and padding ignored.
@@ -193,10 +222,10 @@ impl Engine {
         let (msgs, imgs) = split_images(messages)?;
         if imgs.is_empty() { return Ok(None); }
         let Some(v) = &self.vision else {
-            if matches!(self.model, Model::Inkling2(..)) {
-                return Err(format!("{} reads images only with its projector file: start the server with --mmproj <mmproj-Inkling-2-*.gguf>", self.name));
+            if matches!(self.model, Model::Qwen4(_) | Model::Inkling2(..)) {
+                return Err(format!("{} reads images only with its projector file: start the server with --mmproj <mmproj-*.gguf>", self.name));
             }
-            return Err(format!("{} does not read images; serve a vision model ({}) from its checkpoint directory, or Inkling 2 with --mmproj",
+            return Err(format!("{} does not read images; serve a vision model ({}) from its checkpoint directory",
                                self.name, VL_TYPES.join(", ")));
         };
         if imgs.len() > 1 {
@@ -246,6 +275,20 @@ impl Engine {
         let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, mm.start, &mut Vec::new());
         let last = h.narrow(0, ids.len() - 1, 1).contiguous();
         Ok((pollster::block_on(m.logits_from_normed(&last).to_vec()), ri.delta))
+    }
+
+    /// The prefill of an image prompt on Qwen4: the tower's rows in place of the `<|image_pad|>` run. The
+    /// cache keeps where the image lies, so every step after this is an ordinary one. Returns the last
+    /// row's logits.
+    pub(crate) fn vision_prefill_qwen4(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
+        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, .. }), Model::Qwen4(m), Picture::Patches { px, gh, gw }) =
+            (&self.vision, &self.model, &mm.pic) else { return Err("not a vision model".into()) };
+        let Tower::Qwen3(t) = &**tower else { return Err("not a Qwen4 projector".into()) };
+        let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
+        let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]), *gh, *gw)?;
+        let pic = ferric_llama::qwen4exp::Picture { start: mm.start, rows: &rows, lines: gh / pcfg.merge, cols: gw / pcfg.merge };
+        let h = m.forward_pictures(ids, &[pic], cache)?;
+        Ok(pollster::block_on(m.logits(&h.narrow(0, ids.len() - 1, 1).contiguous()).to_vec()))
     }
 
     /// The prefill of an image prompt on Inkling 2: the tower's rows in place of the image tokens, every
@@ -404,6 +447,31 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--mmproj` is checked before anything is loaded: a file of another kind stops the server at once.
+    #[test]
+    fn a_projector_of_another_kind_is_refused_by_name() {
+        let file = |name: &str, kv: &[(&str, &str)]| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend((kv.len() as u64).to_le_bytes());
+            for (k, v) in kv {
+                b.extend((k.len() as u64).to_le_bytes()); b.extend(k.as_bytes()); b.extend(8u32.to_le_bytes());
+                b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes());
+            }
+            b.resize(b.len().next_multiple_of(32), 0);
+            let p = std::env::temp_dir().join(format!("ferric-mmproj-{}-{name}.gguf", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let ok = file("ok", &[("general.architecture", "clip"), ("clip.projector_type", "qwen3vl_merger")]);
+        let other = file("other", &[("general.architecture", "clip"), ("clip.projector_type", "pixtral")]);
+        let text = file("text", &[("general.architecture", "qwen3")]);
+        assert_eq!(check_mmproj(&ok), Ok(()));
+        assert!(check_mmproj(&other).unwrap_err().contains("pixtral"));
+        assert!(check_mmproj(&text).unwrap_err().contains("not a vision projector"));
+        assert!(check_mmproj("/nonexistent/x.gguf").is_err());
+        for p in [ok, other, text] { std::fs::remove_file(p).ok(); }
+    }
 
     #[test]
     fn images_are_found_in_every_dialects_spelling_and_urls_are_refused() {

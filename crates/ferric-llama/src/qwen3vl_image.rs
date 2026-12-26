@@ -68,6 +68,36 @@ impl PreprocCfg {
         })
     }
 
+    /// The constants from a llama.cpp projector file (`mmproj-*.gguf`). It carries the patch, the
+    /// merge, the mean and the deviation; the authors' pixel budget is in their
+    /// `preprocessor_config.json` and only sometimes in the file (`clip.vision.image_min_pixels`,
+    /// `image_max_pixels`). Without it the budget is llama.cpp's for this projector, 8 to 4,096 tokens
+    /// after the merge. ⚠ That lower bound decides how small a picture is shown as it is rather than
+    /// enlarged, and it is llama.cpp's choice, not the authors'.
+    pub fn from_gguf(md: &std::collections::HashMap<String, ferric_gguf::Meta>) -> Result<PreprocCfg, String> {
+        use ferric_gguf::Meta;
+        let int = |k: &str| match md.get(k) { Some(Meta::U(v)) => Some(*v as usize), Some(Meta::I(v)) if *v >= 0 => Some(*v as usize), _ => None };
+        let need = |k: &str| int(k).filter(|&v| v > 0).ok_or_else(|| format!("projector: missing metadata {k}"));
+        let arr3 = |k: &str| -> Result<[f32; 3], String> {
+            match md.get(k) {
+                Some(Meta::Arr(a)) if a.len() == 3 => {
+                    let mut o = [0f32; 3];
+                    for (o, m) in o.iter_mut().zip(a) { *o = match m { Meta::F(v) => *v as f32, _ => return Err(format!("projector: {k} is not numbers")) }; }
+                    Ok(o)
+                }
+                _ => Err(format!("projector: missing metadata {k}")),
+            }
+        };
+        let (patch, merge) = (need("clip.vision.patch_size")?, need("clip.vision.spatial_merge_size")?);
+        let token = (patch * merge) * (patch * merge);
+        Ok(PreprocCfg {
+            patch, temporal_patch: 2, merge,
+            min_pixels: int("clip.vision.image_min_pixels").unwrap_or(8 * token),
+            max_pixels: int("clip.vision.image_max_pixels").unwrap_or(4096 * token),
+            mean: arr3("clip.vision.image_mean")?, std: arr3("clip.vision.image_std")?, rescale: 1.0 / 255.0,
+        })
+    }
+
     /// `patch_size * merge_size` — the multiple both output dimensions must land on.
     pub fn factor(&self) -> usize { self.patch * self.merge }
 }
@@ -302,7 +332,7 @@ pub fn preprocess(img: &Rgb8, cfg: &PreprocCfg, a: f64) -> Result<(Vec<f32>, Pla
 ///
 /// So `resize_cubic` — which is verified against Pillow's FLOAT path to 1.5e-5 — is the wrong
 /// primitive to call once here, and the right one to call twice.
-pub(crate) fn resize_rgb8_u8(img: &Rgb8, out_h: usize, out_w: usize, a: f64) -> Rgb8 {
+pub fn resize_rgb8_u8(img: &Rgb8, out_h: usize, out_w: usize, a: f64) -> Rgb8 {
     let q = |v: &f32| v.round().clamp(0.0, 255.0) as u8;
     let mut px = vec![0u8; out_h * out_w * 3];
     for c in 0..3 {

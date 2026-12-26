@@ -8,7 +8,8 @@
 #   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
 # and both servers must turn that into OpenAI `tool_calls` with finish_reason "tool_calls".
 # Both servers open the GPU: run this under gpu-lock on a shared host. Ports: FERRIC_PORT (18473),
-# REF_PORT (18474). REF_ARGS (default `-ngl 99`). Exits 1 if ferric returns no call, or the reference
+# REF_PORT (18474). REF_ARGS (default `-ngl 99 -c 8192`: without a
+# limit the reference sizes its cache for the model's 1M context and takes all the memory there is). Exits 1 if ferric returns no call, or the reference
 # was asked for and its call differs.
 set -u
 S="$1"; M="$2"; R="${3:-}"
@@ -33,7 +34,7 @@ up "$FP" "$FPID" "$D/ferric.log" || exit 1
 ask "$FP" > "$D/ferric.json"
 kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null; PIDS=""
 if [ -n "$R" ]; then
-  "$R" -m "$M" --alias check --host 127.0.0.1 --port "$RP" --jinja ${REF_ARGS:--ngl 99} >"$D/ref.log" 2>&1 & RPID=$!; PIDS="$RPID"
+  "$R" -m "$M" --alias check --host 127.0.0.1 --port "$RP" --jinja ${REF_ARGS:--ngl 99 -c 8192} >"$D/ref.log" 2>&1 & RPID=$!; PIDS="$RPID"
   up "$RP" "$RPID" "$D/ref.log" || exit 1
   ask "$RP" > "$D/ref.json"
   kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; PIDS=""

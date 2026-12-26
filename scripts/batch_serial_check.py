@@ -18,9 +18,9 @@ path's — tracked as E27 in docs/parity.
 usage: batch_serial_check.py <ferric-serve binary> <model.gguf> [model2.gguf ...]
 """
 import os
-import json, subprocess, sys, threading, time, urllib.request
+import atexit, json, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
-BIN, MODELS, PORT = sys.argv[1], sys.argv[2:], 18491
+BIN, MODELS, PORT = sys.argv[1], sys.argv[2:], int(os.environ.get("CHECK_PORT", "18491"))
 Q = [{"role": "user", "content": "What is 17 * 3? Answer briefly."}]
 REQS = [
     ("chat", {"messages": Q, "max_tokens": 160}),
@@ -41,7 +41,10 @@ def post(path, body):
 
 def ask(name, body):
     path = "/v1/completions" if name == "completion" else "/v1/chat/completions"
-    raw = post(path, body)
+    # A request the server refuses (a model's own template may reject a role or a setting) is a result
+    # like any other: both paths must refuse it with the same words, and the report says so.
+    try: raw = post(path, body)
+    except urllib.error.HTTPError as e: return {"refused": f"{e.code} {e.read().decode(errors='replace')}"}
     if body.get("stream"):
         content, reasoning, finish, usage = "", "", None, None
         for line in raw.splitlines():
@@ -60,12 +63,26 @@ def ask(name, body):
     return {"content": c["message"]["content"], "reasoning": c["message"].get("reasoning_content", ""),
             "finish": c["finish_reason"], "usage": v["usage"], "logprobs": c.get("logprobs")}
 
+LIVE = []   # servers this script started: closed on every way out, so none can answer a later run
+
+def close_all():
+    for p in LIVE:
+        if p.poll() is None:
+            p.kill(); p.wait()
+atexit.register(close_all)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so that atexit runs
+
 def serve(model, nobatch):
+    # Whoever already answers here would answer for the server under test, and everything would "match".
+    with socket.socket() as k:
+        if k.connect_ex(("127.0.0.1", PORT)) == 0: raise SystemExit(f"port {PORT} already answers: not started")
     args = [BIN, model, "--port", str(PORT)] + (["--no-batch"] if nobatch else [])
     p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                          env=dict(os.environ, FERRIC_Q2_0_KERNEL=os.environ.get("FERRIC_Q2_0_KERNEL", "splitk")))
+    LIVE.append(p)
     # a big model takes minutes to load: SERVE_WAIT_S (default 300) is how long to wait for it
     for _ in range(2 * int(os.environ.get("SERVE_WAIT_S", "300"))):
+        if p.poll() is not None: raise SystemExit(f"the server stopped (exit {p.returncode}): {p.stderr.read()[-600:]}")
         try: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1); return p
         except Exception: time.sleep(0.5)
     raise SystemExit("server did not start")
@@ -97,6 +114,7 @@ for model in MODELS:
         same = b0 == s0 and len(bv) == len(sv) and dev <= 1e-4
         if sv: n_ = n; print(f"         logprob values: max |Δ| {dev:.2e}" + (" (bitwise)" if dev == 0 else ""))
         extra = f" (reasoning {len(serial[n].get('reasoning') or '')} chars)" if serial[n].get("reasoning") else ""
+        if serial[n].get("refused"): extra = f" (REFUSED: {serial[n]['refused'][:200]})"
         print(("  ok   " if same else "  FAIL ") + n + extra)
         if not same:
             fail.append(f"{model}: {n}")

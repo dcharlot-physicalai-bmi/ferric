@@ -19,9 +19,17 @@
 //! ⛔ And the two GELUs differ: the block FFN uses `gelu_pytorch_tanh`, the mergers use `nn.GELU()`
 //! (exact erf). Reaching for one at both sites is the obvious mistake and is silent.
 //!
+//! **Two files hold this tower.** `VisionTower::load` reads the authors' checkpoint directory;
+//! [`VisionTower::load_gguf`] reads a llama.cpp projector file (`mmproj-*.gguf`, `clip.projector_type
+//! = qwen3vl_merger`), which is how Qwen4 (`qwen4exp`) ships it: the same tower at hidden 1152, 27
+//! blocks, no deepstack. Its class in the authors' code (`Qwen4ExpVisionModel`, transformers 5.24.0)
+//! is this one line for line, the exact-erf merger included. llama.cpp's graph uses the tanh GELU at
+//! BOTH sites; `merger_tanh` reproduces that, for comparing with it and nothing else.
+//!
 //! ⚠ Scope: ONE still image per call. Video (`temporal_patch_size` pairing two frames) is not
 //! implemented and is refused rather than silently folded into a single frame.
 use ferric_core::Context;
+use ferric_gguf::{GgufSource, Meta};
 use ferric_load::SafeTensors;
 use ferric_tensor::{MropeMode, Tensor};
 use std::sync::Arc;
@@ -71,6 +79,8 @@ pub struct VisionTower {
     blocks: Vec<Block>,
     merger: Merger,
     deep: Vec<Merger>,
+    /// The mergers' GELU by the tanh formula, as llama.cpp computes it. The authors' is the exact one.
+    pub merger_tanh: bool,
 }
 
 fn t2(ctx: &Arc<Context>, st: &SafeTensors, name: &str) -> Result<Tensor, String> {
@@ -173,9 +183,117 @@ impl VisionTower {
         }
         Ok(VisionTower {
             ctx: ctx.clone(), cfg, patch_w, patch_b: t2(ctx, &st, "model.visual.patch_embed.proj.bias")?,
-            pos: t2(ctx, &st, "model.visual.pos_embed.weight")?, blocks, merger, deep,
+            pos: t2(ctx, &st, "model.visual.pos_embed.weight")?, blocks, merger, deep, merger_tanh: false,
         })
     }
+
+    /// The tower from a llama.cpp projector file. Anything the file declares that this tower does not
+    /// compute (another projector, deepstack layers, another activation, a merge other than 2x2) is
+    /// refused by name.
+    pub fn load_gguf(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<VisionTower, String> {
+        let md = g.metadata();
+        let int = |k: &str| -> Result<usize, String> {
+            match md.get(k) { Some(Meta::U(v)) => Ok(*v as usize), Some(Meta::I(v)) if *v >= 0 => Ok(*v as usize), _ => Err(format!("projector: missing metadata {k}")) }
+        };
+        match md.get("clip.projector_type").or_else(|| md.get("clip.vision.projector_type")) {
+            Some(Meta::Str(s)) if s == "qwen3vl_merger" => {}
+            other => return Err(format!("projector type {other:?} is not handled (qwen3vl_merger is)")),
+        }
+        if !matches!(md.get("clip.use_gelu"), Some(Meta::Bool(true))) {
+            return Err("projector: clip.use_gelu is not set, so its blocks use another activation than this tower".into());
+        }
+        if let Some(Meta::Arr(a)) = md.get("clip.vision.is_deepstack_layers")
+            && let Some(i) = a.iter().position(|m| matches!(m, Meta::Bool(true))) {
+            return Err(format!("projector: block {i} feeds a deepstack merger, which is read only from the authors' checkpoint directory"));
+        }
+        let (hidden, merge) = (int("clip.vision.embedding_length")?, int("clip.vision.spatial_merge_size")?);
+        if merge != 2 { return Err(format!("projector: spatial_merge_size {merge}, only 2 is handled")); }
+        let dims = |n: &str| -> Result<Vec<usize>, String> {
+            Ok(g.tensor(n).ok_or_else(|| format!("projector: no tensor '{n}'"))?.dims.iter().map(|&x| x as usize).collect())
+        };
+        let vec1 = |n: &str, len: usize| -> Result<Tensor, String> {
+            let v = g.dequant(n)?;
+            if v.len() != len { return Err(format!("{n}: {} values, expected {len}", v.len())); }
+            Ok(Tensor::from_vec(ctx, &v, &[len]))
+        };
+        // GGUF dims are [in, out] with the rows out-major, which is the checkpoint's own [out, in].
+        let mat = |n: &str, inn: usize, out: usize| -> Result<Tensor, String> {
+            if dims(n)? != [inn, out] { return Err(format!("{n}: shape {:?}, expected [{inn}, {out}]", dims(n)?)); }
+            Ok(Tensor::from_vec(ctx, &g.dequant(n)?, &[out, inn]).transpose(0, 1).contiguous())
+        };
+        let pd = dims("v.position_embd.weight")?;
+        let side = (pd[1] as f64).sqrt() as usize;
+        if pd[0] != hidden || side * side != pd[1] { return Err(format!("v.position_embd.weight: {pd:?} is not a square grid of {hidden}")); }
+        let cfg = VisionCfg {
+            depth: int("clip.vision.block_count")?, hidden, heads: int("clip.vision.attention.head_count")?,
+            ff: int("clip.vision.feed_forward_length")?, patch: int("clip.vision.patch_size")?, temporal_patch: 2, merge,
+            out_hidden: int("clip.vision.projection_dim")?, deepstack: Vec::new(),
+            eps: match md.get("clip.vision.attention.layer_norm_epsilon") { Some(Meta::F(v)) => *v as f32, _ => return Err("projector: no layer_norm_epsilon".into()) },
+            pos_side: side,
+        };
+        if cfg.heads == 0 || !hidden.is_multiple_of(4 * cfg.heads) {
+            return Err(format!("projector: {} heads do not split width {hidden} into a two-axis rotary head", cfg.heads));
+        }
+        // The one 3-D kernel is stored as two 2-D ones, one per frame; put them back side by side:
+        // [hidden][channel][frame][row][column], the order the preprocessed rows have.
+        let (p, wide) = (cfg.patch, 3 * cfg.patch * cfg.patch);
+        let mut pw = vec![0f32; hidden * 2 * wide];
+        for (t, n) in ["v.patch_embd.weight", "v.patch_embd.weight.1"].iter().enumerate() {
+            if dims(n)? != [p, p, 3, hidden] { return Err(format!("{n}: shape {:?}", dims(n)?)); }
+            let w = g.dequant(n)?;
+            for o in 0..hidden {
+                for c in 0..3 {
+                    let (from, to) = (o * wide + c * p * p, (o * 2 * wide) + (c * 2 + t) * p * p);
+                    pw[to..to + p * p].copy_from_slice(&w[from..from + p * p]);
+                }
+            }
+        }
+        let patch_w = Tensor::from_vec(ctx, &pw, &[hidden, 2 * wide]).transpose(0, 1).contiguous();
+        let mut blocks = Vec::with_capacity(cfg.depth);
+        for i in 0..cfg.depth {
+            let b = |s: &str| format!("v.blk.{i}.{s}");
+            blocks.push(Block {
+                ln1_w: vec1(&b("ln1.weight"), hidden)?, ln1_b: vec1(&b("ln1.bias"), hidden)?,
+                qkv_w: mat(&b("attn_qkv.weight"), hidden, 3 * hidden)?, qkv_b: vec1(&b("attn_qkv.bias"), 3 * hidden)?,
+                proj_w: mat(&b("attn_out.weight"), hidden, hidden)?, proj_b: vec1(&b("attn_out.bias"), hidden)?,
+                ln2_w: vec1(&b("ln2.weight"), hidden)?, ln2_b: vec1(&b("ln2.bias"), hidden)?,
+                fc1_w: mat(&b("ffn_up.weight"), hidden, cfg.ff)?, fc1_b: vec1(&b("ffn_up.bias"), cfg.ff)?,
+                fc2_w: mat(&b("ffn_down.weight"), cfg.ff, hidden)?, fc2_b: vec1(&b("ffn_down.bias"), hidden)?,
+            });
+            ctx.flush();
+        }
+        let m4 = hidden * merge * merge;
+        let merger = Merger {
+            norm_w: vec1("v.post_ln.weight", hidden)?, norm_b: vec1("v.post_ln.bias", hidden)?,
+            fc1_w: mat("mm.0.weight", m4, m4)?, fc1_b: vec1("mm.0.bias", m4)?,
+            fc2_w: mat("mm.2.weight", m4, cfg.out_hidden)?, fc2_b: vec1("mm.2.bias", cfg.out_hidden)?,
+            post_shuffle: false,
+        };
+        let pos = Tensor::from_vec(ctx, &g.dequant("v.position_embd.weight")?, &[side * side, hidden]);
+        ctx.flush();
+        Ok(VisionTower { ctx: ctx.clone(), patch_w, patch_b: vec1("v.patch_embd.bias", hidden)?, pos, blocks, merger, deep: Vec::new(), merger_tanh: false, cfg })
+    }
+}
+
+/// Scores per buffer in [`full_attention`]: half a GiB of f32.
+const MAX_SCORES: usize = 1 << 27;
+
+/// Full attention, `[T, heads*dh]`, with the queries taken in groups so that no buffer of scores is
+/// larger than half a GiB: a picture of 2,048 tokens is 8,192 patches, whose scores in one piece
+/// would be 4 GiB, past what a device binds, and one dispatch long enough to trip a display driver's
+/// watchdog. Every query row is computed on its own, so the grouping does not change the result.
+fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize, max_scores: usize) -> Tensor {
+    let t = q.shape[0];
+    let group = (max_scores / (heads * t)).max(1);
+    if t <= group { return ferric_tensor::nn::bidirectional_attention(q, k, v, heads, heads); }
+    let mut parts: Vec<Tensor> = (0..t).step_by(group).map(|i| {
+        let qi = q.narrow(0, i, group.min(t - i)).contiguous();
+        ferric_tensor::nn::full_attention_kv(&qi, k, v, heads, heads)
+    }).collect();
+    while parts.len() > 1 {
+        parts = parts.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
+    }
+    parts.remove(0)
 }
 
 
@@ -298,7 +416,7 @@ impl VisionTower {
             let k = k.rope_mrope(heads, dh, 10_000.0, &pos, sections, MropeMode::Vision);
             // ⚠ FULL attention on every layer. Qwen2.5-VL is the one with a windowed pattern;
             // this tower reads no window config and passes no mask.
-            let att = ferric_tensor::nn::bidirectional_attention(&q, &k, &v, heads, heads);
+            let att = full_attention(&q, &k, &v, heads, MAX_SCORES);
             x = x.add(&att.matmul(&b.proj_w).add(&b.proj_b));
             let h2 = x.layernorm(&b.ln2_w, &b.ln2_b, c.eps);
             // tanh GELU here; the mergers use the exact erf one.
@@ -307,6 +425,9 @@ impl VisionTower {
             if let Some(k) = c.deepstack.iter().position(|&d| d == il) {
                 deep_out.push(self.merge_and_project(&x, &self.deep[k], n, m2));
             }
+            // Wait for the block: the host records all of them far faster than a device runs one, and
+            // a large picture's scores for every block at once would not fit anywhere.
+            self.ctx.flush();
         }
         if deep_out.len() != c.deepstack.len() {
             return Err(format!("expected {} deepstack outputs, produced {}", c.deepstack.len(), deep_out.len()));
@@ -325,7 +446,8 @@ impl VisionTower {
             // which is only correct because block_order already made each 2x2 four consecutive rows.
             x.layernorm(&g.norm_w, &g.norm_b, self.cfg.eps).reshape(&[n / m2, wide])
         };
-        merged.matmul(&g.fc1_w).add(&g.fc1_b).gelu().matmul(&g.fc2_w).add(&g.fc2_b)
+        let h = merged.matmul(&g.fc1_w).add(&g.fc1_b);
+        (if self.merger_tanh { h.gelu_tanh() } else { h.gelu() }).matmul(&g.fc2_w).add(&g.fc2_b)
     }
 }
 
@@ -375,6 +497,20 @@ mod sweep_tests {
         assert_ne!(block_order(2, 4, 4), (0..16u32).collect::<Vec<_>>());
         // merge 1 IS raster order; that is the degenerate case the others must not be confused with.
         assert_eq!(block_order(1, 3, 5), (0..15u32).collect::<Vec<_>>());
+    }
+
+    /// Queries in groups or all at once: the same rows, to the bit.
+    #[test]
+    fn grouping_the_queries_does_not_change_attention() {
+        let Ok(ctx) = pollster::block_on(Context::new()) else { eprintln!("no GPU context — skipping"); return };
+        let ctx = Arc::new(ctx);
+        let (t, heads, dh) = (37usize, 4usize, 8usize);
+        let x = |k: f32| Tensor::from_vec(&ctx, &(0..t * heads * dh).map(|i| ((i as f32) * k).sin()).collect::<Vec<_>>(), &[t, heads * dh]);
+        let (q, k, v) = (x(0.37), x(0.91), x(1.7));
+        let run = |max: usize| pollster::block_on(full_attention(&q, &k, &v, heads, max).to_vec());
+        let whole = run(MAX_SCORES);
+        assert!(whole.iter().any(|x| *x != 0.0));
+        for rows in [1usize, 5, 36] { assert_eq!(run(rows * heads * t), whole, "{rows} rows at a time"); }
     }
 
     #[test]
