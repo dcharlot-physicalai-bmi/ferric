@@ -247,6 +247,9 @@ pub fn is_q8(m: &QMatrix) -> bool { q8_of(m).is_some() }
 pub const WINDOW: usize = 0;
 pub const FULL: usize = 1;
 
+/// The two forms of a Q8_0 multiply: for a few rows, and for many.
+type Q8Kernels = std::sync::Arc<[Kernel; 2]>;
+
 pub struct Kernels {
     pub dims: Dims,
     /// Depth mixing (+ norm).
@@ -278,7 +281,7 @@ pub struct Kernels {
     pub down_grouped: Kernel,
     pub sum: Kernel,
     /// `x * W^T` for Q8_0 matrices, one pipeline per shape.
-    q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<[Kernel; 2]>>>,
+    q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), Q8Kernels>>,
     k_cap: Kernel,
 }
 
@@ -400,7 +403,7 @@ impl Kernels {
     }
 
     /// The pipelines multiplying by a Q8_0 matrix of `w`'s shape: for a few rows, and for many.
-    fn q8_kernels(&self, ctx: &Context, w: &Q8_0Weights) -> std::sync::Arc<[Kernel; 2]> {
+    fn q8_kernels(&self, ctx: &Context, w: &Q8_0Weights) -> Q8Kernels {
         let mut m = self.q8.lock().expect("ink2 pipelines");
         m.entry((w.rows, w.cols)).or_insert_with(|| std::sync::Arc::new([
             Kernel::new(ctx, "ink2.q8", &q8_source(w.rows, w.cols, false)), Kernel::new(ctx, "ink2.q8_flat", &q8_source(w.rows, w.cols, true))])).clone()
@@ -472,7 +475,7 @@ pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_
 pub struct Slab<'a> { pub k: &'a Kernel, pub bg: BindGroup }
 
 /// A bound Q8_0 multiply; see [`Kernels::q8`].
-pub struct Q8Mul { k: std::sync::Arc<[Kernel; 2]>, bg: [BindGroup; 2], groups: [usize; 2] }
+pub struct Q8Mul { k: Q8Kernels, bg: [BindGroup; 2], groups: [usize; 2] }
 impl Q8Mul {
     pub fn go(&self, ctx: &Context, rows: usize) {
         let f = (rows >= Q8_FLAT_FROM) as usize;
