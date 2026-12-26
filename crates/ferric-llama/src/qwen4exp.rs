@@ -1493,6 +1493,9 @@ impl Qwen4Exp {
     /// rows. `examples/batched_decode_qwen4exp.rs` checks every sequence of a batch against the
     /// same sequence decoded alone.
     pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
+        ferric_tensor::batch_through(&self.ctx, || self.forward_batch_host(tokens, caches))
+    }
+    fn forward_batch_host(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
         let (n, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
         assert_eq!(n, caches.len(), "forward_batch needs exactly one token per sequence");
         assert!(n > 0, "forward_batch needs at least one sequence");
@@ -1527,6 +1530,9 @@ impl Qwen4Exp {
 
     /// The blocks over consecutive rows of one sequence; `emb` replaces the tokens' own embeddings.
     fn forward_rows(&self, tokens: &[u32], emb: Option<Tensor>, cache: &mut Cache) -> Tensor {
+        ferric_tensor::batch_through(&self.ctx, || self.forward_rows_host(tokens, emb, cache))
+    }
+    fn forward_rows_host(&self, tokens: &[u32], emb: Option<Tensor>, cache: &mut Cache) -> Tensor {
         let (t, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
         assert!(t > 0, "qwen4exp forward needs at least one token");
         let pos = cache.pos;

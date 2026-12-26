@@ -1968,6 +1968,8 @@ thread_local! {
     // With batching those diverge — one submit can carry hundreds of dispatches.
     static DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SUBMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Times the host stopped to read the device, and how long it stood there.
+    static READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     // ⭐ WHICH kernels, not just how many. A per-token dispatch total says a budget was exceeded; it
     // cannot say WHAT is issuing them, and that is the question when a count regresses. Keyed by the
     // label already passed to `run`, so it costs nothing to maintain and cannot drift from reality.
@@ -2025,8 +2027,63 @@ pub fn submit_log_take() -> Vec<SubmitTime> {
 }
 fn submit_separately() -> bool { SUBMIT_LOG.with(|l| l.borrow().as_ref().is_some_and(|l| l.separate)) }
 
+/// **Device time by kernel**, on the device's own clock: every dispatch is given a pass of its own with a
+/// timestamp at both ends, and the results are read after each submission. For measuring only: the passes and
+/// the reads cost time of their own (which the device's clock does not see), so a run is timed without it.
+/// Needs `FERRIC_GPUPROF=1` when the context is made, and an adapter with timestamp queries.
+struct GpuProf { set: wgpu::QuerySet, open: Vec<String>, last_end: u64, by: std::collections::BTreeMap<String, (u64, f64)> }
+const GPU_PROF_MAX: u32 = 2048;
+thread_local! { static GPU_PROF: std::cell::RefCell<Option<GpuProf>> = const { std::cell::RefCell::new(None) }; }
+
+/// Start measuring (or start again from nothing). `false`: this device cannot.
+pub fn gpu_prof_start(ctx: &Context) -> bool {
+    if !ctx.timestamps { return false; }
+    let set = ctx.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("gpuprof"), ty: wgpu::QueryType::Timestamp, count: 2 * GPU_PROF_MAX });
+    GPU_PROF.with(|g| *g.borrow_mut() = Some(GpuProf { set, open: Vec::new(), last_end: 0, by: Default::default() }));
+    true
+}
+/// Stop, and return (kernel, dispatches, milliseconds) by falling time.
+pub fn gpu_prof_take() -> Vec<(String, u64, f64)> {
+    let Some(p) = GPU_PROF.with(|g| g.borrow_mut().take()) else { return Vec::new() };
+    let mut v: Vec<_> = p.by.into_iter().map(|(k, (n, ms))| (k, n, ms)).collect();
+    v.sort_by(|a, b| b.2.total_cmp(&a.2));
+    v
+}
+/// The pair of queries for the next dispatch, when measuring.
+fn gpu_prof_slot(label: &str) -> Option<(wgpu::QuerySet, u32)> {
+    GPU_PROF.with(|g| g.borrow_mut().as_mut().filter(|g| g.open.len() < GPU_PROF_MAX as usize).map(|g| { g.open.push(label.to_string()); (g.set.clone(), 2 * (g.open.len() as u32 - 1)) }))
+}
+fn gpu_prof_collect(ctx: &Context) {
+    let Some((set, n)) = GPU_PROF.with(|g| g.borrow().as_ref().filter(|g| !g.open.is_empty()).map(|g| (g.set.clone(), 2 * g.open.len() as u32))) else { return };
+    let bytes = n as u64 * 8;
+    let mk = |usage| ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpuprof"), size: bytes, usage, mapped_at_creation: false });
+    let (ticks, host) = (mk(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC), mk(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    enc.resolve_query_set(&set, 0..n, &ticks, 0);
+    enc.copy_buffer_to_buffer(&ticks, 0, &host, 0, bytes);
+    ctx.queue.submit([enc.finish()]);
+    host.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    let v: Vec<u64> = bytemuck::cast_slice(&host.slice(..).get_mapped_range().unwrap()).to_vec();
+    GPU_PROF.with(|g| {
+        let mut g = g.borrow_mut();
+        let g = g.as_mut().expect("checked above");
+        for (label, t) in std::mem::take(&mut g.open).into_iter().zip(v.chunks_exact(2)) {
+            // A pass may be stamped as begun while the one before it still runs.
+            let ms = t[1].saturating_sub(t[0].max(g.last_end)) as f64 * ctx.timestamp_period as f64 / 1e6;
+            g.last_end = g.last_end.max(t[1]);
+            let e = g.by.entry(label).or_default();
+            *e = (e.0 + 1, e.1 + ms);
+        }
+    });
+}
+
 /// Every kernel submission goes through here.
 fn submit(ctx: &Context, enc: wgpu::CommandEncoder) {
+    submit_plain(ctx, enc);
+    if ctx.timestamps { gpu_prof_collect(ctx); }
+}
+fn submit_plain(ctx: &Context, enc: wgpu::CommandEncoder) {
     let buf = enc.finish();
     if !SUBMIT_LOG.with(|l| l.borrow().is_some()) {
         ctx.queue.submit([buf]);
@@ -2052,6 +2109,8 @@ fn submit(ctx: &Context, enc: wgpu::CommandEncoder) {
 
 /// (dispatches, submits) issued so far on this thread.
 pub fn op_counters() -> (u64, u64) { (DISPATCHES.with(|c| c.get()), SUBMITS.with(|c| c.get())) }
+/// (times the host read the device, nanoseconds it waited there) since the last [`reset_op_counters`].
+pub fn read_counters() -> (u64, u64) { READS.with(|c| c.get()) }
 /// Dispatches issued per kernel LABEL since the last reset. Empty unless `FERRIC_CENSUS` is set.
 /// Answers "which kernel is issuing these?", which a total cannot.
 pub fn op_census() -> Vec<(String, u64)> {
@@ -2061,7 +2120,7 @@ pub fn reset_op_census() { CENSUS.with(|c| c.borrow_mut().clear()); }
 /// Count one dispatch of `label` in the census — for kernels that bypass [`run`].
 #[allow(dead_code)]
 pub(crate) fn census_bump(label: &str) { CENSUS.with(|c| *c.borrow_mut().entry(label.to_string()).or_insert(0) += 1); }
-pub fn reset_op_counters() { DISPATCHES.with(|c| c.set(0)); SUBMITS.with(|c| c.set(0)); }
+pub fn reset_op_counters() { DISPATCHES.with(|c| c.set(0)); SUBMITS.with(|c| c.set(0)); READS.with(|c| c.set((0, 0))); }
 
 /// Every backend caps workgroups-per-dimension; WebGPU's floor is 65,535 and wgpu enforces it.
 ///
@@ -2259,6 +2318,11 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
         label: Some(label), layout: bgl, entries: &entries,
     });
     add_ns(1, profclock::elapsed_ns(&_t));
+    record_bound(ctx, label, pipe, bg, g);
+}
+
+/// Dispatch a bound pipeline: into the open batch's compute pass when batching, else as its own submit.
+pub(crate) fn record_bound(ctx: &Context, label: &str, pipe: &wgpu::ComputePipeline, bg: wgpu::BindGroup, g: (u32, u32, u32)) {
     DISPATCHES.with(|c| c.set(c.get() + 1));
     SUBMIT_LOG.with(|l| if let Some(l) = l.borrow_mut().as_mut() { l.open.push(label.to_string()); });
     // Kernel-name tracing, cached: this sits on the hot path (hundreds of dispatches per token), so the
@@ -2268,15 +2332,19 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
     if *TRACE.get_or_init(|| std::env::var_os("FERRIC_TRACE_KERNELS").is_some()) {
         eprintln!("KERNEL\t{label}");
     }
+    let slot = if ctx.timestamps { gpu_prof_slot(label) } else { None };
+    let stamps = slot.as_ref().map(|(set, i)| wgpu::ComputePassTimestampWrites {
+        query_set: set, beginning_of_pass_write_index: Some(*i), end_of_pass_write_index: Some(*i + 1) });
     // Record into an ALREADY-OPEN pass when batching, opening one only if the segment has none.
     // Pipeline and bind group are set per dispatch because consecutive ops differ in both; only the
     // pass boundary is amortised.
     let record_into = |slot: &mut Option<wgpu::ComputePass<'static>>,
                        enc: &mut wgpu::CommandEncoder, bg: &wgpu::BindGroup| {
         let _t = profclock::now();
+        if stamps.is_some() { drop(slot.take()); }
         if slot.is_none() {
             *slot = Some(enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("batch"), timestamp_writes: None }).forget_lifetime());
+                label: Some("batch"), timestamp_writes: stamps.clone() }).forget_lifetime());
         }
         {
             let pass = slot.as_mut().expect("just opened");
@@ -2292,13 +2360,13 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
         // arms are separate launches. That is the weaker comparison, and comparing launches on a
         // contended machine is what produced two wrong conclusions in the work that added this.
         // Re-measure both arms back to back on a quiet machine before quoting a ratio.
-        if !pass_reuse() { drop(slot.take()); }
+        if !pass_reuse() || stamps.is_some() { drop(slot.take()); }
         add_ns(2, profclock::elapsed_ns(&_t));
     };
     // Unbatched: one pass for the single dispatch, as before.
     let record = |enc: &mut wgpu::CommandEncoder, bg: &wgpu::BindGroup| {
         let _t = profclock::now();
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: stamps.clone() });
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, bg, &[]);
         pass.dispatch_workgroups(g.0, g.1, g.2);
@@ -2313,6 +2381,7 @@ pub(crate) fn record_dispatch(ctx: &Context, label: &str, pipe: &wgpu::ComputePi
             if !matches!(segs.last_mut(), Some(Seg::Wgsl(..))) {
                 segs.push(Seg::Wgsl(ctx.device.create_command_encoder(&Default::default()), Vec::new(), None));
             }
+            #[allow(irrefutable_let_patterns)] // `Seg` has a second variant on macOS only
             let Some(Seg::Wgsl(enc, keep, pass)) = segs.last_mut() else { unreachable!() };
             record_into(pass, enc, &bg);
             keep.push(bg);
@@ -2381,10 +2450,24 @@ pub fn batch<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
     }
     r
 }
+/// As [`batch`], and a read inside `f` does not end it: what was recorded is submitted, the value read,
+/// and recording goes on into the next submission. For a whole forward pass that has to look at a few
+/// numbers on the way: as many submissions as reads, plus one. (A plain [`batch`] leaves everything after
+/// its first read one submission a kernel.)
+pub fn batch_through<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
+    let before = REOPEN.replace(true);
+    let r = batch(ctx, f);
+    REOPEN.set(before);
+    r
+}
+thread_local! { static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     // A read must see all prior compute, so flush any open batch first — otherwise the copy below
     // would be submitted ahead of the deferred dispatches and read stale data.
+    let open = REOPEN.get() && BATCH.with(|b| b.borrow().is_some());
     flush_batch(ctx);
+    if open { BATCH.with(|b| *b.borrow_mut() = Some(Vec::new())); }
     let bytes = (n * 4) as u64;
     let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging"), size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -2394,8 +2477,10 @@ async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     ctx.queue.submit([enc.finish()]);
     let (tx, rx) = flume::bounded(1);
     staging.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    let t = profclock::now();
     let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv_async().await.unwrap().unwrap();
+    READS.with(|c| { let (n, ns) = c.get(); c.set((n + 1, ns + profclock::elapsed_ns(&t))); });
     let data = staging.slice(..).get_mapped_range().unwrap();
     let out = bytemuck::cast_slice(&data).to_vec();
     drop(data);
