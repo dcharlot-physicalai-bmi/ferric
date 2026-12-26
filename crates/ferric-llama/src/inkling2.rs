@@ -473,7 +473,7 @@ fn q8_roundtrip(x: &mut [f32]) {
 }
 
 /// f32 -> IEEE half -> f32, round to nearest even (what `GGML_CPU_FP32_TO_FP16` does on ARM).
-fn half_round(x: f32) -> f32 {
+pub(crate) fn half_round(x: f32) -> f32 {
     let b = x.to_bits();
     let sign = b & 0x8000_0000;
     let a = f32::from_bits(b & 0x7fff_ffff);
