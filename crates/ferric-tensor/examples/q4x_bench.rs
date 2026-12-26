@@ -1,27 +1,34 @@
 //! **How fast is each multiply of the Qwen4 device path**, in its form for few rows and for many, against the
 //! generic packed kernel of the same format. Every shape is one the model has.
 //!
-//!   FERRIC_GPUPROF=1 q4x_bench [rows,rows,...] [outputs a thread, 1,2,4]
+//!   FERRIC_GPUPROF=1 q4x_bench [rows,rows,...] [outputs a thread, 1,2,4] [lanes share a row: 0,1] [name]
 //!
 //! Times are the device's own clock, the best of five. The two forms must give the same bits, and both must be
 //! within 1e-4 (relative) of the generic kernel. SAFE on a card with a submission limit: a run that would take
 //! over 100 ms at the rate just seen is left out.
 use ferric_core::Context;
-use ferric_tensor::dtype::q4x::{self, Form, Mat, Mul, Pipes, Shape};
+use ferric_tensor::dtype::q4x::{self, Mat, Mul, Pipes, Shape};
 use ferric_tensor::{batch, gpu_prof_start, gpu_prof_take, QMatrix, Tensor};
 use std::sync::Arc;
+
+/// f32s copied between two measurements.
+const FAR: usize = 32 << 20;
 
 fn main() {
     let ts: Vec<usize> = std::env::args().nth(1).unwrap_or("1,16,512".into()).split(',').map(|x| x.parse().unwrap()).collect();
     let eachs: Vec<usize> = std::env::args().nth(2).unwrap_or("1,2,4".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let shares: Vec<bool> = std::env::args().nth(3).unwrap_or("0,1".into()).split(',').map(|x| x == "1").collect();
+    let only = std::env::args().nth(4);
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("gpu"));
     println!("adapter: {} [{:?}]", ctx.adapter_name, ctx.backend);
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as u32 };
     let pipes = Pipes::default();
+    let far = [q4x::work(&ctx, FAR), q4x::work(&ctx, FAR)];
     for (what, ty, rows, cols) in [("qkvz", 8u32, 12352usize, 2048usize), ("ssm_out", 8, 2048, 4096), ("hc_up", 8, 8192, 256), ("hc_down", 8, 260, 8192), ("shexp_down", 8, 2048, 512),
                                    ("router", 0, 256, 2048), ("ple", 30, 10240, 2048), ("q4k", 12, 1024, 2048), ("q5k", 13, 1024, 2048), ("q5k", 13, 2048, 512), ("q6k", 14, 2048, 512), ("iq4xs", 23, 1024, 2048),
                                    ("head q8", 8, 248320, 2048), ("head q6k", 14, 248320, 2048)] {
+        if only.as_ref().is_some_and(|o| !o.split(',').any(|x| what.contains(x))) { continue; }
         // sane blocks: random codes, scales near 2^-9
         let (bv, bb) = if ty == 0 { (1, 4) } else { QMatrix::block_bytes(ty).unwrap() };
         let mut bytes = vec![0u8; rows * cols / bv * bb];
@@ -38,22 +45,24 @@ fn main() {
         let w = match q4x::Fmt::of_file(ty) { Some(_) => Mat::from_file_bytes(&ctx, &bytes, ty, rows, cols), None => old.as_ref().and_then(Mat::of) }.expect("a format of these kernels");
         for &t in &ts {
             if t * rows > 1 << 26 { continue; }
-            for &each in &eachs {
+            for &share in &shares { for &each in &eachs {
             let x: Vec<f32> = (0..t.next_multiple_of(8) * cols).map(|_| rnd() as f32 / (1u32 << 23) as f32 - 1.0).collect();
             let (xb, out, g) = (q4x::weights(&ctx, &x), q4x::work(&ctx, t * rows), q4x::uniform(&ctx, &[t as u32, 0, 0, 0]));
-            let m = Mul::new(&ctx, &pipes, "mul", &w, [&Shape::plain(cols, rows, each); 2], &xb, &out, &g, &[]);
+            let m = Mul::new(&ctx, &pipes, "mul", &w, [&Shape { share, ..Shape::plain(cols, rows, each) }; 3], 0, &xb, &out, &g, &[]);
             let macs = (t * rows * cols) as f64;
             let xt = Tensor::from_vec(&ctx, &x[..t * cols], &[t, cols]);
-            let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each:", w.fmt.label());
+            let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each{}:", w.fmt.label(), if share { ", shared" } else { "" });
             let mut res: Vec<Vec<f32>> = Vec::new();
             for f in 0..3 {
-                if f == 2 && (old.is_none() || each != eachs[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
+                if f == 2 && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
                 let mut best = f64::MAX;
                 for _ in 0..5 {
                     if best < f64::MAX && best > 100.0 { break; }
+                    // push the weights out of the caches, as the rest of a model does between two uses
+                    q4x::copy_to(&ctx, &far[0], &far[1], 0, FAR);
                     assert!(gpu_prof_start(&ctx), "run with FERRIC_GPUPROF=1 on a device with timestamps");
                     let mut y = None;
-                    batch(&ctx, || match f { 0 => m.go_as(&ctx, t, Form::Few), 1 => m.go_as(&ctx, t, Form::Many), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
+                    batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
                     best = best.min(gpu_prof_take().iter().map(|x| x.2).sum());
                     if res.len() == f { res.push(match y { Some(y) => pollster::block_on(y.to_vec()), None => q4x::read(&ctx, &out, t * rows) }); }
                 }
@@ -67,7 +76,7 @@ fn main() {
                 if d / m > 1e-4 { line += "  WRONG"; }
             }
             println!("{line}");
-            }
+            } }
         }
     }
 }
