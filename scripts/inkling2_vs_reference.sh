@@ -8,10 +8,15 @@
 #            longer than the 1024 sliding window), each with a 32-token greedy continuation, with
 #            REF_ARGS (default `--ngl 99 --ubatch 16`), once as is and once with `--noflash`
 #   ferric   the same ids through `examples/inkling2_logits`: one prefill + 32 greedy steps, the
-#            prompt again one id at a time (decode-by-one), and again in chunks of 37
+#            prompt again one id at a time (decode-by-one), and again in chunks of 37. The weight
+#            multiplies run on the device (under gpu-lock); FERRIC_INKLING2_HOST=1 keeps this phase
+#            on the host
+#   host     (on request) the same ids with every multiply on the host, for `device vs host` in
+#            the report
 #   report   THE GATE, per prompt: ferric vs the reference on every row (max |d| <= 1e-3, the same
-#            argmax on every row, the same 32 greedy ids), and decode-by-one and chunked vs prefill
-#            (<= 1e-6). Exits 1 if any fails. Per-row tables go to $OUT/<prompt>.rows.tsv
+#            argmax on every row, the same 32 greedy ids), device vs host the same way when the
+#            host phase ran, and decode-by-one and chunked vs prefill (<= DEC_TOL, default 1e-6).
+#            Exits 1 if any fails. Per-row tables go to $OUT/<prompt>.rows.tsv
 #   blocks   (on request) the block-by-block check, if INKLING2_TRACE names a built
 #            crates/ferric-llama/examples/refgen/inkling2_trace: every one of the 48 layer visits
 #            measured on the REFERENCE'S input to that visit (FERRIC_INKLING2_RESYNC), with the
@@ -37,6 +42,31 @@
 #     443 ids   9.3e-5 / 1.6e-5 / 474 of 474   / 32 of 32      (`--ubatch 1`: 8.9e-5)
 #     1255 ids  3.8e-4 / 2.3e-5 / 1286 of 1286 / 32 of 32
 #   decode-by-one and chunks of 37 vs one prefill: 0.000e+00 on all four.
+#   (Those are the HOST path, `FERRIC_INKLING2_HOST=1 ... ferric report`, which passes the gate.)
+#
+# Measured 2026-12-26, same file and machine, the DEVICE path (the default):
+#   device vs reference `--ngl 99 --ubatch 16`  max |d| / mean of row max |d| / argmax / greedy
+#     12 ids    7.7e-5 / 2.8e-5 / 43 of 43     / 32 of 32
+#     54 ids    3.2e-5 / 2.4e-5 / 85 of 85     / 32 of 32
+#     443 ids   1.3e-4 / 2.8e-5 / 474 of 474   / 32 of 32
+#     1255 ids  6.6e-1 / 7.4e-4 / 1286 of 1286 / 32 of 32   <- FAILS the 1e-3 bound on 31 rows
+#   device vs host: 6.9e-5 / 3.1e-5 / 1.5e-4 / 6.6e-1 (33 rows over 1e-3), argmax and greedy identical.
+#   decode-by-one and chunks of 37 vs one prefill, on the device: 0.000e+00 on all four.
+#   ⚠ The 1255-id prompt on the device: rows 0..506 agree to 5e-5, row 507 is 0.66 off, rows 508-510
+#   2e-2 .. 5e-3 (the four-tap convolutions), and 29 later rows up to 5e-2; the median row stays at
+#   2.9e-5. At row 507, layer visit 22, the router's 8th and 9th experts are 1.9e-7 apart (host
+#   trace, `FERRIC_INKLING2_TRACE=1`, line `ffn_moe_gap`; the next smallest gap of that row is 3.7e-4,
+#   and a row picked for comparison, 399, has none under 3.3e-4): the device's projections add in
+#   another order than the host's, the tie falls the other way, and that token takes another expert.
+#   The same mechanism as the reference against itself above, once instead of everywhere. Not a
+#   pass: the gate says FAIL on this prompt for the device path, and that is left as it is.
+#   Speed on that run (a shared machine at load 27-40 of 32 cores; prompt figures include logits for
+#   every row), host -> device: prompt 5.9 / 9.0 / 12.5 / 11.6 -> 16.1 / 36.8 / 46.4 / 46.9 ids/s;
+#   greedy decode 2.1-3.1 -> 3.4-5.2 tokens/s (a quieter run the same day: host 2.6-3.2). A decoded
+#   token on the device (FERRIC_INKLING2_PROF=1): projections 31-50 ms and output projection 24-41 ms
+#   (48 round trips each), experts 102-119 ms (48 round trips), head 6 ms, host 16-78 ms. It is bound
+#   by 144 round trips to the device per token, not by arithmetic: the same experts cost 8 ms per id
+#   in a 443-id prefill.
 #   The reference against itself, same file, same ids (max |d| / mean / argmax):
 #     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
 #     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286
@@ -53,7 +83,9 @@
 # OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from
 # INKLING2_TRACE with no device, host kernels only), GPU_LOCK (default ~/.local/bin/gpu-lock when
 # it exists: the ref phase runs under it), GPU_LANE (default kiln-intelligence), INKLING2_TRACE,
-# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3).
+# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3), DEC_TOL (default 1e-6), PROMPTS (default
+# all four), FERRIC_INKLING2_HOST (1 = the ferric phase on the host), FERRIC_INKLING2_PROF (1 = where
+# the time went, in <prompt>.fer.err).
 set -u -o pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 M="${1:-}"
@@ -75,7 +107,7 @@ B='In the winter of 1887 the observatory received a wooden crate from Lisbon con
 C='To bake the bread, first dissolve 7 grams of yeast in 350 millilitres of warm water and leave it until the surface foams. Stir in 500 grams of strong flour and 10 grams of salt, then knead for twelve minutes; the dough should stretch thin enough to see light through it without tearing. Let it rise under a damp cloth for ninety minutes, fold it twice, and let it rise again for forty. Heat the oven to 240 degrees with a cast-iron pot inside. Turn the dough into the pot, cut a shallow cross on top, cover, and bake for 25 minutes, then uncover and bake 20 more until the crust is the colour of dark honey and sounds hollow when tapped.'
 D='def merge_intervals(intervals): intervals.sort(key=lambda p: p[0]); merged = []; for start, end in intervals: if merged and start <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], end); else: merged.append([start, end]); return merged. The function above assumes closed intervals, mutates its argument by sorting it in place, and runs in O(n log n) time because of the sort; the single pass afterwards is linear. A caller who needs the input preserved should pass a copy, and a caller who has half-open intervals should change the comparison from <= to <, otherwise [1, 2) and [2, 3) are fused into one interval even though they share no point.'
 E='The committee met on Thursday to settle the budget for the coming year. Of the 48,500 francs available, 19,200 were assigned to repairing the school roof, 8,750 to the new well, 6,300 to the road past the mill, and 4,000 to the library, which had asked for twice that. Madame Okonkwo objected that the well would serve only eleven households while the library served the whole valley, and proposed moving 2,000 francs from one to the other. The vote was five to four against her. She recorded her dissent in the minutes, in her own hand, and added underneath that she expected the question to return within a year, when the first dry summer arrived.'
-PROMPTS="short mid long window"
+PROMPTS="${PROMPTS:-short mid long window}"
 text_of() {
   case "$1" in
     short)  printf '%s' "$P1" ;;
@@ -116,23 +148,41 @@ EOS
     bash "$OUT/ref.sh"
   fi
   ;;
-ferric)
+ferric|host)
   BIN="${FERRIC_BIN:-}"
   if [ -z "$BIN" ]; then
     (cd "$ROOT" && cargo build -q --release -p ferric-llama --example inkling2_logits) || exit 2
     BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/inkling2_logits"
   fi
-  for p in $PROMPTS; do
-    ids="$(ids_of "$p")"
-    "$BIN" "$M" "$ids" "$OUT/$p.fer.bin" --gen "$GEN" > "$OUT/$p.fer.out" 2> "$OUT/$p.fer.err" || { echo "ferric failed on $p"; tail -3 "$OUT/$p.fer.err"; }
-    "$BIN" "$M" "$ids" "$OUT/$p.dec.bin" --chunk 1 > "$OUT/$p.dec.out" 2> "$OUT/$p.dec.err" || echo "ferric decode-by-one failed on $p"
-    # and in uneven chunks, so a chunk boundary falls inside the conv history and the window
-    "$BIN" "$M" "$ids" "$OUT/$p.chk.bin" --chunk 37 > "$OUT/$p.chk.out" 2> "$OUT/$p.chk.err" || echo "ferric chunked failed on $p"
-    echo "ferric $p: $(grep -E '^(prompt|decode)' "$OUT/$p.fer.err" | tr '\n' ' ') | by one: $(grep '^prompt' "$OUT/$p.dec.err")"
-  done
+  for p in $PROMPTS; do ids_of "$p" > /dev/null; done
+  if [ "$ph" = host ]; then
+    # The same ids with every multiply on the host: what the device path is measured against.
+    for p in $PROMPTS; do
+      FERRIC_INKLING2_HOST=1 "$BIN" "$M" "$(cat "$OUT/$p.ids")" "$OUT/$p.host.bin" --gen "$GEN" > "$OUT/$p.host.out" 2> "$OUT/$p.host.err" || { echo "ferric (host) failed on $p"; tail -3 "$OUT/$p.host.err"; }
+      echo "host   $p: $(grep -E '^(loaded|prompt|decode)' "$OUT/$p.host.err" | tr '\n' ' ')"
+    done
+    continue
+  fi
+  cat > "$OUT/fer.sh" <<EOS
+set -u
+for p in $PROMPTS; do
+  ids="\$(cat "$OUT/\$p.ids")"
+  "$BIN" "$M" "\$ids" "$OUT/\$p.fer.bin" --gen $GEN > "$OUT/\$p.fer.out" 2> "$OUT/\$p.fer.err" || { echo "ferric failed on \$p"; tail -3 "$OUT/\$p.fer.err"; }
+  "$BIN" "$M" "\$ids" "$OUT/\$p.dec.bin" --chunk 1 > "$OUT/\$p.dec.out" 2> "$OUT/\$p.dec.err" || echo "ferric decode-by-one failed on \$p"
+  # and in uneven chunks, so a chunk boundary falls inside the conv history and the window
+  "$BIN" "$M" "\$ids" "$OUT/\$p.chk.bin" --chunk 37 > "$OUT/\$p.chk.out" 2> "$OUT/\$p.chk.err" || echo "ferric chunked failed on \$p"
+  echo "ferric \$p: \$(grep -E '^(loaded|prompt|decode)' "$OUT/\$p.fer.err" | tr '\n' ' ') | by one: \$(grep '^prompt' "$OUT/\$p.dec.err")"
+done
+EOS
+  # The device path opens the GPU; FERRIC_INKLING2_HOST=1 does not.
+  if [ "${FERRIC_INKLING2_HOST:-0}" != 1 ] && [ -n "$GPU_LOCK" ] && [ -x "$GPU_LOCK" ]; then
+    "$GPU_LOCK" run --lane "${GPU_LANE:-kiln-intelligence}" --job inkling2-ferric -- bash "$OUT/fer.sh"
+  else
+    bash "$OUT/fer.sh"
+  fi
   ;;
 report)
-  FAILED=0; TOL="${TOL:-1e-3}"
+  FAILED=0; TOL="${TOL:-1e-3}"; DEC_TOL="${DEC_TOL:-1e-6}"
   for p in $PROMPTS; do
     n="$(tr ',' '\n' < "$OUT/$p.ids" | wc -l | tr -d ' ')"
     nv="$(grep -o 'n_vocab=[0-9]*' "$OUT/$p.fer.out" | cut -d= -f2)"
@@ -145,8 +195,11 @@ report)
     else
       echo "  FAIL: no reference output for $p (run the ref phase)"; FAILED=1
     fi
-    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
-    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+    if [ -s "$OUT/$p.host.bin" ]; then
+      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.host.bin" "$nv" "  device vs host               " --prompt "$n" --gen-a "$gf" --gen-b "$(genline "$OUT/$p.host.out")" --tol "$TOL" || FAILED=1
+    fi
+    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol "$DEC_TOL" | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol "$DEC_TOL" | sed "s/ (row counts differ[^)]*)//" || FAILED=1
   done
   if [ "$FAILED" = 0 ]; then echo "PASS: ferric matches the reference within $TOL on every row, argmax and greedy ids identical; decode-by-one equals prefill"
   else echo "FAIL (see above)"; exit 1; fi

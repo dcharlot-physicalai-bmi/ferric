@@ -9,11 +9,24 @@
 //! agree that closely, the reference with itself included. `scripts/inkling2_vs_reference.sh` has
 //! the numbers and the block-by-block check that separates the two cases.
 //!
-//! **This runtime computes on the host (threads), not on the GPU.** Nothing else in ferric has this
-//! family's operators (attention biased by a learned function of distance, a per-query sink, short
-//! convolutions with input-dependent taps, depth mixing, loop controllers, NVFP4 experts with a
-//! per-expert scale), so the first goal was numbers that match the reference. GPU kernels are the
-//! follow-up; nothing here blocks them.
+//! **Two ways to compute, one forward.** [`Inkling2::load`] keeps everything on the host (threads):
+//! that is the reference path, the one first matched against llama.cpp. [`Inkling2::load_on`] puts the
+//! weight multiplies on the device: the Q/rel/gate, K, V and output projections and the vocabulary
+//! head as packed [`QMatrix`] multiplies, and the routed experts as two dispatches per layer visit
+//! over one slab per projection (NVFP4, or Q5_K gate|up with a Q8_0 down: `matmul_nvfp4_situ_id`,
+//! `matmul_q5_k_situ_id`, `matmul_nvfp4_id_wsum`, `matmul_q8_0_id_wsum`). What this family has that
+//! nothing else in ferric does (attention biased by a learned function of distance, the per-query
+//! sink, the short convolutions with input-dependent taps, depth mixing, the loop controllers, the
+//! router) stays on the host in both, on the same code, so a layer visit is three device round trips.
+//! `FERRIC_INKLING2_HOST=1` makes `load_on` take the host path.
+//!
+//! The device path was checked against the host path and against the reference with the same script
+//! (numbers in its header). It is self-consistent to the bit (decode-by-one, chunked feeding and a
+//! batched step all give the logits one prefill gives), and within 1.5e-4 of the reference on three
+//! of the four prompts; on the fourth, one token's expert selection is a 1.9e-7 tie that the device's
+//! order of additions decides the other way, and 31 of 1286 rows miss the 1e-3 bound. The host path
+//! does not have that miss on these prompts. A decoded token costs 144 round trips to the device,
+//! which is what bounds decode speed (`FERRIC_INKLING2_PROF=1` in `examples/inkling2_logits.rs`).
 //!
 //! ```text
 //! x0 = rms(embed(tok)) * token_embd_norm
@@ -40,10 +53,13 @@
 //! ```
 //!
 //! Left out, and refused or ignored on purpose: the vision projector (a separate file), raw
-//! embedding input, the DSpark draft heads, `loop.varying = true` (refused at load), LoRA adapters,
-//! and batched decode of several sequences in one pass.
+//! embedding input, the DSpark draft heads, `loop.varying = true` (refused at load) and LoRA adapters.
+use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
+use ferric_tensor::dtype::Nvfp4Weights;
+use ferric_tensor::{Q5_KWeights, Q8_0Weights, QMatrix, Tensor};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How ggml's CPU backend sees the activation going into a matmul with this weight: it converts the
 /// input to the weight type's `vec_dot_type` first. Only used by [`Inkling2::ref_emulation`].
@@ -65,7 +81,114 @@ fn act_roundtrip(kind: WKind, x: &mut [f32]) {
 }
 
 /// A dense weight, dequantized to f32, row-major `[rows, cols]` (GGUF dims are `(cols, rows)`).
+/// `w` is empty for a weight that lives on the device instead (see [`Gpu`]).
 struct Mat { w: Vec<f32>, rows: usize, cols: usize, kind: WKind }
+
+/// One layer's weights on the device.
+struct GpuLayer {
+    /// `attn_q | attn_rel | attn_gate`, which all read the Q input: one matrix stacked on the output
+    /// side when the three share a quant type, else the three in that order.
+    qrg: Vec<QMatrix>,
+    wk: QMatrix, wv: QMatrix, wo: QMatrix,
+    /// `None`: this layer's experts run on the host (see [`GpuExperts::build`]).
+    experts: Option<GpuExperts>,
+}
+
+/// All experts of one layer as two slabs, expert-major, in the block formats the file uses for them.
+struct GpuExperts {
+    gate_up: GateUpSlab,
+    down: DownSlab,
+    /// `[n_expert]`, the gate|up scale. The down scale is folded into the routing weights.
+    gate_up_scale: Tensor,
+}
+enum GateUpSlab { Nvfp4(Nvfp4Weights), Q5K(Q5_KWeights) }
+enum DownSlab { Nvfp4(Nvfp4Weights), Q8(Q8_0Weights) }
+
+impl GpuExperts {
+    /// The slabs for raw expert blocks of these ggml types, or `None` when a type has no slab kernel
+    /// or a slab's largest buffer does not fit one binding (the kernels bind one buffer per slab).
+    #[allow(clippy::too_many_arguments)]
+    fn build(ctx: &Arc<Context>, gate_up: &[u8], gate_up_ty: u32, down: &[u8], down_ty: u32, gate_up_scale: &[f32],
+             (n_expert, ff, d): (usize, usize, usize)) -> Option<GpuExperts> {
+        // (bytes per block, bytes of it in the largest device buffer)
+        let codes = |ty: u32| match ty { 40 => Some((36, 32)), 13 => Some((176, 160)), 8 => Some((34, 32)), _ => None };
+        let fits = |raw: &[u8], ty: u32| codes(ty).is_some_and(|(blk, big)| ((raw.len() / blk * big) as u64) < ctx.max_binding);
+        if !fits(gate_up, gate_up_ty) || !fits(down, down_ty) { return None; }
+        let gu = match gate_up_ty {
+            40 => GateUpSlab::Nvfp4(Nvfp4Weights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
+            13 if d.is_multiple_of(256) => GateUpSlab::Q5K(Q5_KWeights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
+            _ => return None,
+        };
+        let dn = match down_ty {
+            40 => DownSlab::Nvfp4(Nvfp4Weights::from_bytes(ctx, down, n_expert * d, ff)),
+            8 => DownSlab::Q8(Q8_0Weights::from_bytes(ctx, down, n_expert * d, ff)),
+            _ => return None,
+        };
+        Some(GpuExperts { gate_up: gu, down: dn, gate_up_scale: Tensor::from_vec(ctx, gate_up_scale, &[n_expert]) })
+    }
+}
+
+/// The device half of the model (see the module docs for what runs where).
+struct Gpu {
+    ctx: Arc<Context>,
+    layers: Vec<GpuLayer>,
+    /// The first `n_vocab` rows of `output.weight`.
+    head: QMatrix,
+}
+
+impl Gpu {
+    /// `x [t, cols] -> W x [t, rows]`, one round trip.
+    fn mm(&self, w: &QMatrix, x: &[f32]) -> Vec<f32> {
+        let t = x.len() / w.cols();
+        let y = Tensor::from_vec(&self.ctx, x, &[t, w.cols()]).matmul_q(w);
+        pollster::block_on(y.to_vec())
+    }
+
+    /// Logits (before the cap) for `h [rows, d]`. The packed multiply picks its kernel from the row
+    /// count, and for a matrix as tall as the vocabulary one or two rows take another kernel than
+    /// three and more, which adds in another order. One and two rows are therefore sent as three (the
+    /// last row repeated), so a decode step's logits are the very numbers a prefill gives that row.
+    fn head_rows(&self, h: &[f32], d: usize) -> Vec<f32> {
+        let rows = h.len() / d;
+        if rows >= 3 { return self.mm(&self.head, h); }
+        let mut p = h.to_vec();
+        while p.len() < 3 * d { p.extend_from_slice(&h[h.len() - d..]); }
+        let mut y = self.mm(&self.head, &p);
+        y.truncate(rows * self.head.rows());
+        y
+    }
+
+    /// The five projections of a layer visit in one round trip: `(q, rel, gate, k, v)`, each `[t, rows]`,
+    /// of widths `widths`. `ins` are the Q, K and V inputs `[t, d]`; `same` says they are one buffer
+    /// (a window layer on the first pass).
+    #[allow(clippy::type_complexity)]
+    fn attn_proj(&self, gl: &GpuLayer, d: usize, ins: [&[f32]; 3], same: bool, widths: [usize; 5])
+                 -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let [in_q, in_k, in_v] = ins;
+        let t = in_q.len() / d;
+        let all = ferric_tensor::batch(&self.ctx, || {
+            let xq = Tensor::from_vec(&self.ctx, in_q, &[t, d]);
+            let (xk, xv) = if same { (xq.clone(), xq.clone()) }
+                           else { (Tensor::from_vec(&self.ctx, in_k, &[t, d]), Tensor::from_vec(&self.ctx, in_v, &[t, d])) };
+            let mut acc: Option<Tensor> = None;
+            for (m, x) in gl.qrg.iter().map(|m| (m, &xq)).chain([(&gl.wk, &xk), (&gl.wv, &xv)]) {
+                let o = x.matmul_q(m);
+                acc = Some(match acc { None => o, Some(p) => p.cat(&o, 1) });
+            }
+            acc.expect("at least one projection")
+        });
+        let flat = pollster::block_on(all.to_vec());
+        let total: usize = widths.iter().sum();
+        debug_assert_eq!(flat.len(), t * total);
+        let mut outs: [Vec<f32>; 5] = std::array::from_fn(|j| Vec::with_capacity(t * widths[j]));
+        for row in flat.chunks_exact(total) {
+            let mut o = 0;
+            for (j, w) in widths.iter().enumerate() { outs[j].extend_from_slice(&row[o..o + w]); o += w; }
+        }
+        let [q, r, g, k, v] = outs;
+        (q, r, g, k, v)
+    }
+}
 
 /// All experts of one layer, kept as the file's quantized blocks and decoded per use. In the file
 /// this was written for, layers 0..20 are NVFP4 with a per-expert scale and the last four are Q5_K
@@ -154,6 +277,11 @@ struct Slot {
     conv: [Vec<f32>; 4],
 }
 
+/// One sequence's share of a pass: its cache slot for this layer visit, the position of its first
+/// row, and how many consecutive rows are its own. A pass over one sequence has one of these; a
+/// batched decode step has one per sequence, each with one row.
+struct Seq<'a> { slot: &'a mut Slot, pos0: usize, n: usize }
+
 /// Per-sequence state.
 pub struct Cache {
     pub pos: usize,
@@ -182,6 +310,8 @@ pub struct Inkling2 {
     head: Mat,
     embd_ty: u32,
     embd_raw: Vec<u8>,
+    /// The device half, or `None` on the host path.
+    gpu: Option<Gpu>,
     /// Imitate what ggml's CPU backend does to activations before a matmul (Q8_0 blocks for Q8_0 and
     /// NVFP4 weights, BF16 for BF16 weights). OFF by default: it only adds rounding. It exists to
     /// show that what separates this runtime from the reference's CPU numbers is that rounding and
@@ -196,6 +326,27 @@ pub struct Inkling2 {
     keep_all: bool,
     /// Optional per-layer-visit trace on stderr (`FERRIC_INKLING2_TRACE=1`): sums of the last row.
     trace: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// where the time goes
+
+/// Seconds spent, since the last [`prof_take`], in: the projection round trip, the output-projection
+/// round trip, the experts on the device, the experts on the host, the head, and the whole forward.
+/// Six adds per layer visit; read by `examples/inkling2_logits.rs` under `FERRIC_INKLING2_PROF=1`.
+static PROF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub const PROF_NAMES: [&str; 6] = ["projections", "output projection", "experts (device)", "experts (host)", "head", "forward"];
+
+fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    PROF[slot].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// The counters of [`PROF_NAMES`] in seconds, reset to zero.
+pub fn prof_take() -> [f64; 6] {
+    std::array::from_fn(|i| PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -405,13 +556,17 @@ fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 
 impl Mat {
     fn load(g: &impl GgufSource, name: &str, rows: usize, cols: usize) -> Result<Mat, String> {
+        Mat::load_as(g, name, rows, cols, true)
+    }
+    /// `keep = false` checks the shape and leaves the values to the device carrier.
+    fn load_as(g: &impl GgufSource, name: &str, rows: usize, cols: usize, keep: bool) -> Result<Mat, String> {
         let t = g.tensor(name).ok_or_else(|| format!("inkling2: missing tensor {name}"))?;
         let dims: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
         let (c, r) = (dims[0], dims.get(1).copied().unwrap_or(1));
         if c != cols || r != rows || dims.len() > 2 {
             return Err(format!("inkling2: {name} is {dims:?}, expected ({cols}, {rows})"));
         }
-        Ok(Mat { w: g.dequant(name)?, rows, cols, kind: kind_of(t.ggml_type) })
+        Ok(Mat { w: if keep { g.dequant(name)? } else { Vec::new() }, rows, cols, kind: kind_of(t.ggml_type) })
     }
 }
 
@@ -423,7 +578,23 @@ fn vec_of(g: &impl GgufSource, name: &str, dims: &[usize]) -> Result<Vec<f32>, S
 }
 
 impl Inkling2 {
-    pub fn load(g: &impl GgufSource) -> Result<Inkling2, String> {
+    /// Load for the host: every multiply on threads. The reference path.
+    pub fn load(g: &impl GgufSource) -> Result<Inkling2, String> { Self::load_impl(g, None) }
+
+    /// Load with the weight multiplies on `ctx`'s device (see the module docs). Takes the host path
+    /// instead when `FERRIC_INKLING2_HOST=1`, or when `FERRIC_INKLING2_REF_EMU` asks for the
+    /// reference's host rounding, which only the host kernels imitate.
+    pub fn load_on(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Inkling2, String> {
+        let host = std::env::var("FERRIC_INKLING2_HOST").is_ok_and(|v| v == "1")
+            || std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2");
+        Self::load_impl(g, if host { None } else { Some(ctx) })
+    }
+
+    /// Whether the weight multiplies run on a device.
+    pub fn on_device(&self) -> bool { self.gpu.is_some() }
+
+    fn load_impl(g: &impl GgufSource, dev: Option<&Arc<Context>>) -> Result<Inkling2, String> {
+        let keep = dev.is_none();
         let md = g.metadata();
         let arch = match md.get("general.architecture") { Some(Meta::Str(s)) => s.clone(), _ => String::new() };
         if arch != "inkling2_loop" {
@@ -513,7 +684,13 @@ impl Inkling2 {
         }
         let n_slot = n_layer + (n_pass - 1) * (loop_end - loop_start);
 
+        if dev.is_some() && n_expert_used > 8 {
+            return Err(format!("inkling2: {n_expert_used} experts per token; the device kernels take at most 8 \
+                                (FERRIC_INKLING2_HOST=1 runs it on the host)"));
+        }
         let mut layers = Vec::with_capacity(n_layer);
+        let mut gpu_layers: Vec<GpuLayer> = Vec::new();
+        let mut host_experts: Vec<(usize, u32, u32)> = Vec::new();
         for il in 0..n_layer {
             let b = |s: &str| format!("blk.{il}.{s}");
             let (nh, nkv) = (n_head[il], n_head_kv[il]);
@@ -560,16 +737,34 @@ impl Inkling2 {
                 };
                 Ok((raw, ty, scale))
             };
-            let (gate_up, gate_up_ty, gate_up_scale) = ex("ffn_gate_up_exps", 2 * expert_ff, d)?;
-            let (down, down_ty, down_scale) = ex("ffn_down_exps", d, expert_ff)?;
+            let (mut gate_up, gate_up_ty, gate_up_scale) = ex("ffn_gate_up_exps", 2 * expert_ff, d)?;
+            let (mut down, down_ty, down_scale) = ex("ffn_down_exps", d, expert_ff)?;
+            if let Some(ctx) = dev {
+                use crate::qwen35::{qm, qm_cat};
+                let (nq, nr, ng) = (b("attn_q.weight"), b("attn_rel.weight"), b("attn_gate.weight"));
+                let qrg = match qm_cat(ctx, g, &[&nq, &nr, &ng]) {
+                    Ok(m) => vec![m],
+                    Err(_) => vec![qm(ctx, g, &nq)?, qm(ctx, g, &nr)?, qm(ctx, g, &ng)?],
+                };
+                let experts = GpuExperts::build(ctx, &gate_up, gate_up_ty, &down, down_ty, &gate_up_scale, (n_expert, expert_ff, d));
+                if experts.is_some() { (gate_up, down) = (Vec::new(), Vec::new()); } else { host_experts.push((il, gate_up_ty, down_ty)); }
+                gpu_layers.push(GpuLayer {
+                    qrg, experts,
+                    wk: qm(ctx, g, &b("attn_k.weight"))?,
+                    wv: qm(ctx, g, &b("attn_v.weight"))?,
+                    wo: qm(ctx, g, &b("attn_output.weight"))?,
+                });
+                // A long burst of buffer creation can lose contents on Metal (`Context::flush`).
+                ctx.flush();
+            }
             layers.push(Layer {
                 swa: swa[il], n_head: nh, n_head_kv: nkv,
-                wq: Mat::load(g, &b("attn_q.weight"), head_dim * nh, d)?,
-                wk: Mat::load(g, &b("attn_k.weight"), kd, d)?,
-                wv: Mat::load(g, &b("attn_v.weight"), kd, d)?,
-                wo: Mat::load(g, &b("attn_output.weight"), d, head_dim * nh)?,
-                gate: Mat::load(g, &b("attn_gate.weight"), head_dim * nh, d)?,
-                rel: Mat::load(g, &b("attn_rel.weight"), n_rel * nh, d)?,
+                wq: Mat::load_as(g, &b("attn_q.weight"), head_dim * nh, d, keep)?,
+                wk: Mat::load_as(g, &b("attn_k.weight"), kd, d, keep)?,
+                wv: Mat::load_as(g, &b("attn_v.weight"), kd, d, keep)?,
+                wo: Mat::load_as(g, &b("attn_output.weight"), d, head_dim * nh, keep)?,
+                gate: Mat::load_as(g, &b("attn_gate.weight"), head_dim * nh, d, keep)?,
+                rel: Mat::load_as(g, &b("attn_rel.weight"), n_rel * nh, d, keep)?,
                 sink: Mat::load(g, &b("attn_sink_proj.weight"), nh, d)?,
                 q_clip: vec_of(g, &b("attn_q_clip.weight"), &[head_dim, nh])?,
                 rel_clip: vec_of(g, &b("attn_rel_clip.weight"), &[n_rel, nh])?,
@@ -602,9 +797,29 @@ impl Inkling2 {
         // The head: only the rows a logits row keeps.
         let ht = g.tensor("output.weight").ok_or("inkling2: missing output.weight")?;
         if ht.dims != [d as u64, n_vocab_padded as u64] { return Err("inkling2: output.weight has the wrong shape".into()); }
-        let mut hw = g.dequant("output.weight")?;
+        let mut hw = if keep { g.dequant("output.weight")? } else { Vec::new() };
         hw.truncate(n_vocab * d);
         hw.shrink_to_fit();
+        let gpu = match dev {
+            Some(ctx) => {
+                if !host_experts.is_empty() {
+                    eprintln!("inkling2: the experts of {} of {n_layer} layers run on the host: no slab kernel for their \
+                               block types, or a slab past the {} MiB one binding holds (layer, gate|up type, down type): \
+                               {host_experts:?}", host_experts.len(), ctx.max_binding >> 20);
+                }
+                let head = if QMatrix::block_bytes(ht.ggml_type).is_some() {
+                    let row = ferric_gguf::type_size(ht.ggml_type, d)?;
+                    QMatrix::from_bytes(ctx, &g.raw("output.weight")?[..n_vocab * row], ht.ggml_type, n_vocab, d)?
+                } else {
+                    let mut w = g.dequant("output.weight")?;
+                    w.truncate(n_vocab * d);
+                    QMatrix::from_dense(ctx, &w, n_vocab, d)
+                };
+                ctx.flush();
+                Some(Gpu { ctx: ctx.clone(), layers: gpu_layers, head })
+            }
+            None => None,
+        };
         let et = g.tensor("token_embd.weight").ok_or("inkling2: missing token_embd.weight")?;
         if et.dims != [d as u64, n_vocab_padded as u64] { return Err("inkling2: token_embd.weight has the wrong shape".into()); }
         Ok(Inkling2 {
@@ -619,8 +834,9 @@ impl Inkling2 {
             head: Mat { w: hw, rows: n_vocab, cols: d, kind: kind_of(ht.ggml_type) },
             embd_ty: et.ggml_type,
             embd_raw: g.raw("token_embd.weight")?,
-            ref_emulation: std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2"),
-            ref_emulation_f16: std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "2"),
+            gpu,
+            ref_emulation: keep && std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2"),
+            ref_emulation_f16: keep && std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "2"),
             keep_all: std::env::var("FERRIC_INKLING2_KEEP_ALL").is_ok_and(|v| v == "1"),
             trace: std::env::var("FERRIC_INKLING2_TRACE").is_ok_and(|v| v == "1"),
         })
@@ -736,7 +952,7 @@ impl Inkling2 {
     }
 
     /// The routed FFN: sigmoid router, top-k by biased score, SiTU experts, weights renormalized.
-    fn moe(&self, l: &Layer, x: &[f32], il: usize) -> Vec<f32> {
+    fn moe(&self, l: &Layer, x: &[f32], il: usize, ip: usize) -> Vec<f32> {
         let c = &self.cfg;
         let (d, ff, ne, nu) = (c.d, c.expert_ff, c.n_expert, c.n_expert_used);
         let t = x.len() / d;
@@ -749,6 +965,11 @@ impl Inkling2 {
             let mut order: Vec<usize> = (0..ne).collect();
             let sel = |e: usize| p[e] + l.sel_bias.as_ref().map_or(0.0, |b| b[e]);
             order.sort_by(|&a, &b| sel(b).partial_cmp(&sel(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            // How close the last expert taken was to the first one left out: a gap of a few 1e-7 is
+            // one that another order of additions upstream can turn around (traced for the last row).
+            if self.trace && i + 1 == t && nu < ne {
+                eprintln!("TRACE ffn_moe_gap slot {il} gap {:.3e}", sel(order[nu - 1]) - sel(order[nu]));
+            }
             let mut sum = 0f32;
             for &e in &order[..nu] { sum += p[e]; }
             let sum = sum + 1e-20;
@@ -766,6 +987,10 @@ impl Inkling2 {
             eprintln!("TRACE ffn_moe_topk slot {il} ids {:?} w {:?}", last.iter().map(|p| p.0).collect::<Vec<_>>(),
                       last.iter().map(|p| p.1).collect::<Vec<_>>());
         }
+        if let Some((gpu, ex)) = self.gpu.as_ref().and_then(|g| g.layers[ip].experts.as_ref().map(|e| (g, e))) {
+            return timed(2, || self.moe_gpu(gpu, ex, &l.experts.down_scale, x, &picks));
+        }
+        let host_t0 = std::time::Instant::now();
         // Group by expert: one decode of an expert serves every token that picked it.
         let mut by_expert: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         for (k, &(e, _)) in picks.iter().enumerate() { by_expert.entry(e).or_default().push((k / nu, k % nu)); }
@@ -817,19 +1042,80 @@ impl Inkling2 {
                 else { for (a, b) in o.iter_mut().zip(e) { *a += b * w; } }
             }
         }
+        PROF[3].fetch_add(host_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         out
     }
 
-    /// One layer visit. `slot` is the cache slot, `ip` the physical layer. `blocks` holds the
-    /// NORMALIZED inputs of the blocks so far. `messages` is `[t, 4, d]` on passes after the first.
-    #[allow(clippy::too_many_arguments)]
-    fn layer(&self, slot: &mut Slot, il: usize, ip: usize, cur: Vec<f32>, blocks: &mut Vec<Vec<f32>>,
-             messages: Option<&[f32]>, pos0: usize) -> Vec<f32> {
+    /// The routed experts on the device: two dispatches for every (token, slot) of a chunk of tokens.
+    fn moe_gpu(&self, gpu: &Gpu, ex: &GpuExperts, down_scale: &[f32], x: &[f32], picks: &[(usize, f32)]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (d, ff, nu) = (c.d, c.expert_ff, c.n_expert_used);
+        let t = x.len() / d;
+        // Tokens per dispatch: bounds the time one dispatch holds the device on a long prompt, and
+        // keeps the Q8_0 down kernel's grid in one row (its stride is only right there; see
+        // `Tensor::matmul_nvfp4_situ_id`).
+        const TC: usize = 256;
+        let mut out = Vec::with_capacity(t * d);
+        for t0 in (0..t).step_by(TC) {
+            let t1 = (t0 + TC).min(t);
+            let n = t1 - t0;
+            // `[w_0.. | id_0..]` per token; the per-expert down scale rides on the weight.
+            let mut selw = Vec::with_capacity(n * 2 * nu);
+            for i in t0..t1 {
+                for &(e, w) in &picks[i * nu..(i + 1) * nu] { selw.push(w * down_scale[e]); }
+                for &(e, _) in &picks[i * nu..(i + 1) * nu] { selw.push(e as f32); }
+            }
+            let y = ferric_tensor::batch(&gpu.ctx, || {
+                let xt = Tensor::from_vec(&gpu.ctx, &x[t0 * d..t1 * d], &[n, d]);
+                let sw = Tensor::from_vec(&gpu.ctx, &selw, &[n, 2 * nu]);
+                let act = match &ex.gate_up {
+                    GateUpSlab::Nvfp4(w) => xt.matmul_nvfp4_situ_id(w, &sw, nu, ff, &ex.gate_up_scale, c.situ_beta, c.situ_linear_beta),
+                    GateUpSlab::Q5K(w) => xt.matmul_q5_k_situ_id(w, &sw, nu, ff, &ex.gate_up_scale, c.situ_beta, c.situ_linear_beta),
+                };
+                match &ex.down {
+                    DownSlab::Nvfp4(w) => act.matmul_nvfp4_id_wsum(w, &sw, d),
+                    DownSlab::Q8(w) => act.matmul_q8_0_id_wsum(w, &sw, d),
+                }
+            });
+            out.extend(pollster::block_on(y.to_vec()));
+        }
+        out
+    }
+
+    /// A short convolution over every sequence's rows, each with its own history (`which` picks it).
+    fn convolve_seqs(&self, cur: &[f32], ch: usize, weight: &[f32], dynamic: Option<&[f32]>, seqs: &mut [Seq],
+                     which: usize) -> Vec<f32> {
+        let t: usize = seqs.iter().map(|s| s.n).sum();
+        let per = dynamic.map_or(0, |dy| dy.len() / t);
+        let mut out = Vec::with_capacity(cur.len());
+        let mut r0 = 0;
+        for s in seqs.iter_mut() {
+            let dy = dynamic.map(|dy| &dy[r0 * per..(r0 + s.n) * per]);
+            out.extend(self.convolve(&cur[r0 * ch..(r0 + s.n) * ch], ch, weight, dy, &mut s.slot.conv[which]));
+            r0 += s.n;
+        }
+        out
+    }
+
+    /// One layer visit. `seqs` are the sequences whose rows `cur` holds, in order, each with its
+    /// cache slot for this visit; `il` is that slot's index, `ip` the physical layer. `blocks` holds
+    /// the NORMALIZED inputs of the blocks so far. `messages` is `[t, 4, d]` on passes after the first.
+    /// Everything but the convolutions, the stored K/V and the positions is per row, so rows of
+    /// different sequences never meet.
+    fn layer(&self, seqs: &mut [Seq], il: usize, ip: usize, cur: Vec<f32>, blocks: &mut Vec<Vec<f32>>,
+             messages: Option<&[f32]>) -> Vec<f32> {
         let c = &self.cfg;
         let l = &self.layers[ip];
         let (d, hd, nh, nkv) = (c.d, c.head_dim, l.n_head, l.n_head_kv);
         let t = cur.len() / d;
         let kd = hd * nkv;
+        debug_assert_eq!(seqs.iter().map(|s| s.n).sum::<usize>(), t);
+        // Row -> (its sequence, its position).
+        let mut row_seq = Vec::with_capacity(t);
+        let mut row_pos = Vec::with_capacity(t);
+        for (si, s) in seqs.iter().enumerate() {
+            for i in 0..s.n { row_seq.push(si); row_pos.push(s.pos0 + i); }
+        }
         let lp = messages.map(|_| &self.loops[ip - c.loop_start]);
         let message = |ctrl: usize| -> Vec<f32> {
             let m = messages.expect("messages");
@@ -863,12 +1149,16 @@ impl Inkling2 {
         };
         let (in_q, in_k, in_v) = (&inputs[0], &inputs[1.min(inputs.len() - 1)], &inputs[2.min(inputs.len() - 1)]);
 
-        let mut q = self.mm(&l.wq, in_q);
+        let (mut q, mut r, g, kp, vp) = match &self.gpu {
+            Some(gpu) => timed(0, || gpu.attn_proj(&gpu.layers[ip], d, [in_q, in_k, in_v], inputs.len() == 1,
+                                                   [hd * nh, c.n_rel * nh, hd * nh, kd, kd])),
+            None => (self.mm(&l.wq, in_q), self.mm(&l.rel, in_q), self.mm(&l.gate, in_q),
+                     self.mm(&l.wk, in_k), self.mm(&l.wv, in_v)),
+        };
         let dyn_k = l.conv_proj.as_ref().map(|(pk, _)| self.mm(pk, in_k));
-        let mut k = self.convolve(&self.mm(&l.wk, in_k), kd, &l.k_conv, dyn_k.as_deref(), &mut slot.conv[0]);
+        let mut k = self.convolve_seqs(&kp, kd, &l.k_conv, dyn_k.as_deref(), seqs, 0);
         let dyn_v = l.conv_proj.as_ref().map(|(_, pv)| self.mm(pv, in_v));
-        let v = self.convolve(&self.mm(&l.wv, in_v), kd, &l.v_conv, dyn_v.as_deref(), &mut slot.conv[1]);
-        let mut r = self.mm(&l.rel, in_q);
+        let v = self.convolve_seqs(&vp, kd, &l.v_conv, dyn_v.as_deref(), seqs, 1);
         clip_rows(&mut q, hd, Some(&l.q_clip), c.qk_clip);
         clip_rows(&mut k, hd, None, c.qk_clip);
         let v = rms_rows(&v, hd, None, c.eps);
@@ -876,7 +1166,7 @@ impl Inkling2 {
         if !l.swa {
             // Log-scaled positions: 1 + alpha * ln(max(1, (pos + 1) / floor)).
             for i in 0..t {
-                let p = ((pos0 + i) as f32 + 1.0) * (1.0 / c.log_scale_floor);
+                let p = (row_pos[i] as f32 + 1.0) * (1.0 / c.log_scale_floor);
                 let tau = p.max(1.0).ln() * c.log_scale_alpha + 1.0;
                 if tau != 1.0 {
                     for x in &mut q[i * hd * nh..(i + 1) * hd * nh] { *x *= tau; }
@@ -892,25 +1182,34 @@ impl Inkling2 {
         self.tr("Rcur", il, &r, c.n_rel * nh);
         self.tr("sinks", il, &sinks, nh);
 
-        // Store K and V, then attend. Row j of the slot is position `slot.base + j`.
-        if slot.k.is_empty() { slot.base = pos0; }
-        debug_assert_eq!(slot.base + slot.k.len() / kd, pos0, "cache slot out of step");
-        slot.k.extend_from_slice(&k);
-        slot.v.extend_from_slice(&v);
+        // Store K and V, then attend. Row j of a slot is position `slot.base + j`.
+        let mut r0 = 0;
+        for s in seqs.iter_mut() {
+            if s.slot.k.is_empty() { s.slot.base = s.pos0; }
+            debug_assert_eq!(s.slot.base + s.slot.k.len() / kd, s.pos0, "cache slot out of step");
+            s.slot.k.extend_from_slice(&k[r0 * kd..(r0 + s.n) * kd]);
+            s.slot.v.extend_from_slice(&v[r0 * kd..(r0 + s.n) * kd]);
+            r0 += s.n;
+        }
         // ggml's CPU flash attention casts an f32 K/V cache to f16 and converts each query to f16.
         let emu16 = |x: &[f32]| -> Vec<f32> { x.iter().map(|&v| half_round(v)).collect() };
-        let emu_kv: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> =
-            (self.ref_emulation && self.ref_emulation_f16).then(|| (emu16(&slot.k), emu16(&slot.v), emu16(&q)));
+        let emu = self.ref_emulation && self.ref_emulation_f16;
+        let emu_kv: Vec<(Vec<f32>, Vec<f32>)> =
+            if emu { seqs.iter().map(|s| (emu16(&s.slot.k), emu16(&s.slot.v))).collect() } else { Vec::new() };
+        let emu_q: Option<Vec<f32>> = emu.then(|| emu16(&q));
         let mut att: Vec<f32> = {
-        let (base, kc, vc) = (slot.base, &slot.k, &slot.v);
-        let (kc, vc, q) = match &emu_kv { Some((k, v, q)) => (k, v, q), None => (kc, vc, &q) };
+        let q = emu_q.as_ref().unwrap_or(&q);
+        let seqs_ro: &[Seq] = seqs;
         let kq_scale = 1.0 / (hd as f32).sqrt();
         let (n_rel, extent, n_swa, swa) = (c.n_rel, l.extent, c.n_swa, l.swa);
         let rk = nh / nkv;
         // One job per (token, head): a decode step still spreads its 24 heads over the threads.
         let attend = |job: usize| -> Vec<f32> {
             let (i, h) = (job / nh, job % nh);
-            let pos = pos0 + i;
+            let pos = row_pos[i];
+            let sq = &seqs_ro[row_seq[i]];
+            let base = sq.slot.base;
+            let (kc, vc): (&[f32], &[f32]) = match emu_kv.get(row_seq[i]) { Some((k, v)) => (k, v), None => (&sq.slot.k, &sq.slot.v) };
             let first = if swa { (pos + 1).saturating_sub(n_swa).max(base) } else { base };
             let n = pos + 1 - first;
             let qh = &q[(i * nh + h) * hd..(i * nh + h + 1) * hd];
@@ -942,20 +1241,22 @@ impl Inkling2 {
             for a in oh.iter_mut() { *a *= inv; }
             oh
         };
-        let rows = pos0 + t - base;
+        let rows = seqs_ro.iter().map(|s| s.slot.k.len() / kd).max().unwrap_or(0);
         if t * nh * rows >= 4096 { par_map(t * nh, attend).concat() } else { (0..t * nh).flat_map(attend).collect() }
         };
-        if l.swa && slot.k.len() / kd > 2 * c.n_swa && !self.keep_all {
-            // Rows a window layer can never attend again.
-            let drop = slot.k.len() / kd - c.n_swa;
-            slot.k.drain(..drop * kd);
-            slot.v.drain(..drop * kd);
-            slot.base += drop;
+        for s in seqs.iter_mut() {
+            if l.swa && s.slot.k.len() / kd > 2 * c.n_swa && !self.keep_all {
+                // Rows a window layer can never attend again.
+                let drop = s.slot.k.len() / kd - c.n_swa;
+                s.slot.k.drain(..drop * kd);
+                s.slot.v.drain(..drop * kd);
+                s.slot.base += drop;
+            }
         }
         self.tr("kqv_out", il, &att, hd * nh);
-        let g = self.mm(&l.gate, in_q);
         for (a, b) in att.iter_mut().zip(&g) { *a *= sigmoid(*b); }
-        let a = self.convolve(&self.mm(&l.wo, &att), d, &l.post_conv, None, &mut slot.conv[2]);
+        let ao = match &self.gpu { Some(gpu) => timed(1, || gpu.mm(&gpu.layers[ip].wo, &att)), None => self.mm(&l.wo, &att) };
+        let a = self.convolve_seqs(&ao, d, &l.post_conv, None, seqs, 2);
 
         // The first layer of each block starts a new residual stream; the earlier one joins the mixed blocks.
         let a_dbg: Vec<f32> = if self.trace { a.clone() } else { Vec::new() };
@@ -973,9 +1274,9 @@ impl Inkling2 {
         if let Some(lp) = lp { x = self.control(&x, &message(3), lp, 3); }
         let x = rms_rows(&x, d, Some(&l.ffn_norm), c.eps);
         self.tr("ffn_norm", il, &x, d);
-        let m = self.moe(l, &x, il);
+        let m = self.moe(l, &x, il, ip);
         self.tr("ffn_moe_out", il, &m, d);
-        let f = self.convolve(&m, d, &l.ffn_conv, None, &mut slot.conv[3]);
+        let f = self.convolve_seqs(&m, d, &l.ffn_conv, None, seqs, 3);
         self.tr("ffn_out", il, &f, d);
         ffn_inp.iter().zip(&f).map(|(x, y)| x + y).collect()
     }
@@ -1024,15 +1325,28 @@ impl Inkling2 {
 
     /// The final hidden state `[t, d]` (after the output mix and norm), advancing `cache`.
     pub fn forward_hidden(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
+        self.forward_hidden_seqs(&[tokens], &mut [cache])
+    }
+
+    /// [`Inkling2::forward_hidden`] for several sequences in one pass: sequence `j` feeds `tokens[j]`
+    /// through `caches[j]`. The rows come back in sequence order. One sequence's rows never read
+    /// another's state: its K/V rows, its convolution histories and its positions are its own, and
+    /// every other step is per row.
+    fn forward_hidden_seqs(&self, tokens: &[&[u32]], caches: &mut [&mut Cache]) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
-        if tokens.is_empty() { return Err("inkling2: no tokens".into()); }
-        if cache.slots.len() != c.n_slot { return Err("inkling2: the cache was built for another model".into()); }
-        let pos0 = cache.pos;
-        let mut cur = self.embed(tokens)?;
+        if tokens.len() != caches.len() { return Err("inkling2: one cache per sequence".into()); }
+        if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) { return Err("inkling2: no tokens".into()); }
+        if caches.iter().any(|ch| ch.slots.len() != c.n_slot) { return Err("inkling2: the cache was built for another model".into()); }
+        let fwd_t0 = std::time::Instant::now();
+        let all: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
+        let mut cur = self.embed(&all)?;
         self.trace_row("embd", 0, &cur);
         let mut blocks: Vec<Vec<f32>> = Vec::new();
-        for (il, slot) in cache.slots.iter_mut().enumerate().take(c.loop_start) {
-            cur = self.layer(slot, il, il, cur, &mut blocks, None, pos0);
+        fn seqs_at<'a>(caches: &'a mut [&mut Cache], tokens: &[&[u32]], il: usize) -> Vec<Seq<'a>> {
+            caches.iter_mut().zip(tokens).map(|(ch, t)| { let pos0 = ch.pos; Seq { slot: &mut ch.slots[il], pos0, n: t.len() } }).collect()
+        }
+        for il in 0..c.loop_start {
+            cur = self.layer(&mut seqs_at(caches, tokens, il), il, il, cur, &mut blocks, None);
             self.trace_row("l_out", il, &cur);
             self.resync(il, &mut cur);
         }
@@ -1052,34 +1366,50 @@ impl Inkling2 {
             for ip in c.loop_start..c.loop_end {
                 let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + (ip - c.loop_start) };
                 if pass == 0 {
-                    cur = self.layer(&mut cache.slots[il], il, ip, cur, &mut blocks, None, pos0);
+                    cur = self.layer(&mut seqs_at(caches, tokens, il), il, ip, cur, &mut blocks, None);
                 } else {
                     let msg = self.mix(&bank, &bank_out, &self.loops[ip - c.loop_start].msg_query);
-                    cur = self.layer(&mut cache.slots[il], il, ip, cur, &mut blocks, Some(&msg), pos0);
+                    cur = self.layer(&mut seqs_at(caches, tokens, il), il, ip, cur, &mut blocks, Some(&msg));
                 }
                 self.trace_row("l_out", il, &cur);
                 self.resync(il, &mut cur);
             }
         }
-        for (il, slot) in cache.slots.iter_mut().enumerate().take(c.n_layer).skip(c.loop_end) {
-            cur = self.layer(slot, il, il, cur, &mut blocks, None, pos0);
+        for il in c.loop_end..c.n_layer {
+            cur = self.layer(&mut seqs_at(caches, tokens, il), il, il, cur, &mut blocks, None);
             self.trace_row("l_out", il, &cur);
             self.resync(il, &mut cur);
         }
-        cache.pos += tokens.len();
+        for (ch, t) in caches.iter_mut().zip(tokens) { ch.pos += t.len(); }
         let x = self.mix(&blocks, &cur, &self.out_res_query);
         let x = rms_rows(&x, c.d, Some(&self.out_norm), c.eps);
         self.trace_row("result_norm", 0, &x);
+        PROF[5].fetch_add(fwd_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(x)
+    }
+
+    /// One decode step for several sequences at once: `tokens[j]` goes through `caches[j]`, and the
+    /// result is `[n, n_vocab]`, row `j` the logits of sequence `j`. The weights are read once for all
+    /// rows. See [`Inkling2::forward_hidden_seqs`] for why the sequences stay apart;
+    /// `examples/inkling2_batched_decode.rs` checks it against each sequence decoded alone.
+    pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Result<Vec<f32>, String> {
+        let rows: Vec<&[u32]> = tokens.chunks(1).collect();
+        Ok(self.head(&self.forward_hidden_seqs(&rows, caches)?))
     }
 
     /// Logits for hidden rows `[n, d]`: `[n, n_vocab]`.
     pub fn head(&self, hidden: &[f32]) -> Vec<f32> {
-        let mut lg = self.mm(&self.head, hidden);
+        let head_t0 = std::time::Instant::now();
+        let mut lg = match &self.gpu {
+            // In chunks of rows: a row of logits is 0.8 MB, and one buffer must stay under a binding.
+            Some(gpu) => hidden.chunks(32 * self.cfg.d).flat_map(|h| gpu.head_rows(h, self.cfg.d)).collect(),
+            None => self.mm(&self.head, hidden),
+        };
         let cap = self.cfg.softcap;
         if cap != 0.0 {
             for v in lg.iter_mut() { *v = (*v * (1.0 / cap)).tanh() * cap; }
         }
+        PROF[4].fetch_add(head_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         lg
     }
 

@@ -224,8 +224,9 @@ impl Model {
             // adapters; three mutations (rope from sequence 0, top-k offset from sequence 0, n_past
             // never advancing) are all caught by it.
             Model::Hyv4(_) => true,
-            // No batched path exists: each sequence carries 48 slots of KV and conv state, and
-            // nothing has been written or checked that advances several at once.
+            // `Inkling2::forward_batch` exists and is checked (examples/inkling2_batched_decode.rs),
+            // but the server's batched path has not been run against its serial path on this
+            // family yet, so it stays off here.
             Model::Inkling2(..) => false,
             // No `forward_batch` exists for it: the delta-net state, the selector's block keys and
             // the per-layer embedding's token history are all per sequence, and nothing has shown
@@ -261,7 +262,13 @@ impl Model {
                     .collect();
                 m.decode_batch(tokens, &mut cs)
             }
-            Model::Inkling2(..) => unreachable!("inkling2 has no batched path; supports_batching is false"),
+            Model::Inkling2(m, ctx) => {
+                let mut cs: Vec<_> = caches.iter_mut()
+                    .map(|c| match &mut **c { ModelCache::Inkling2(x) => x, _ => unreachable!("model/cache kind mismatch") })
+                    .collect();
+                let lg = m.forward_batch(tokens, &mut cs).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &lg, &[tokens.len(), m.cfg.n_vocab])
+            }
             Model::Qwen4(_) => unreachable!("qwen4exp has no batched path; supports_batching is false"),
         }
     }
@@ -668,7 +675,8 @@ impl Engine {
                     .unwrap_or_else(|e| panic!("load hyv4 (streaming, {gib:.1} GiB budget): {e}")))
             }
             ferric_llama::arch::Runtime::Inkling2 =>
-                Model::Inkling2(ferric_llama::inkling2::Inkling2::load(&g)
+                // The weight multiplies on the device; FERRIC_INKLING2_HOST=1 keeps them on the host.
+                Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(&ctx, &g)
                     .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
             ferric_llama::arch::Runtime::Qwen4 =>
                 Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load(&ctx, &g).unwrap_or_else(|e| panic!("load qwen4exp: {e}"))),
