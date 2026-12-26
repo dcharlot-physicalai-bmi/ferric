@@ -7,16 +7,20 @@
 //!
 //! 1. the prepared pixels, which must be EQUAL to the reference's;
 //! 2. every tower stage: the largest difference, the largest reference value, and the RMS of the
-//!    difference over the RMS of the reference. Twice: as ferric runs, and with the pixels first
-//!    rounded to half precision, which is what the reference's patch convolution does to them;
+//!    difference over the RMS of the reference. Twice: as ferric runs, and (the columns with a `*`)
+//!    with the pixels first rounded to half precision. The reference's patch convolution does that to
+//!    them (`ggml_conv_2d` lays the patches out as f16) and ferric does not, so the second is the like
+//!    for like comparison and the one judged tightly; the first shows what that rounding alone does;
 //! 3. what the last stage does when the picture is blank, when its 40 px squares are shuffled, and when
 //!    it is another picture: these must be far from the reference, or the check above proves nothing;
-//! 4. with `--model`: the logits of the whole prompt from ferric's OWN rows, every position, and N
-//!    greedy steps; the same from the reference's rows (the text model alone); the prompt fed in three
-//!    pieces (before, picture, after), which must not change a bit; and the blank and swapped picture.
+//! 4. with `--model`: the logits of the whole prompt, every position, and N greedy steps from ferric's
+//!    own rows, again with the rounded pixels (judged) and as ferric runs (printed); the prompt from the
+//!    reference's rows (the text model alone); the prompt fed in three pieces (before, picture, after),
+//!    which must not change a bit; and the blank and swapped picture.
 //!
-//! Exits 1 if the pixels differ, a stage is off by more than `STAGE_TOL` (relative RMS), a logit by
-//! more than `LOGIT_TOL`, a top token or a greedy id differs, or a control does NOT move the numbers.
+//! Exits 1 if the pixels differ, a stage is off by more than `STAGE_TOL` like for like or `OWN_TOL` as
+//! ferric runs (relative RMS), a logit by more than `LOGIT_TOL`, a top token or a greedy id differs like
+//! for like, or a control does NOT move the numbers.
 use ferric_gguf::GgufFile;
 use ferric_llama::inkling2::{Cache, Inkling2};
 use ferric_llama::inkling2_vision::{preprocess, Pixels, VisionTower};
@@ -25,6 +29,7 @@ use ferric_tensor::Tensor;
 use std::sync::Arc;
 
 const STAGE_TOL: f64 = 1e-4;
+const OWN_TOL: f64 = 3e-2;
 const LOGIT_TOL: f64 = 5e-2;
 
 fn f32s(path: &str) -> Vec<f32> {
@@ -61,7 +66,8 @@ fn shuffled(p: &Pixels, a: usize) -> Pixels {
     Pixels { w: p.w, h: p.h, px }
 }
 
-struct Job { name: String, px: Pixels, rows: Vec<f32> }
+/// `rows` as ferric runs, `like` from the pixels rounded as the reference rounds them.
+struct Job { name: String, px: Pixels, rows: Vec<f32>, like: Vec<f32> }
 
 fn main() {
     let (mut pos, mut model, mut n_gen) = (Vec::new(), None, 0usize);
@@ -105,7 +111,7 @@ fn main() {
             (rows, out, t.elapsed().as_secs_f32())
         };
         let (rows, own, _) = run(&px);
-        let (_, emu, _) = run(&half);
+        let (like, emu, _) = run(&half);
         println!("  {:<14} {:>10} {:>10} {:>10}   {:>10} {:>10}", "stage", "max|d|", "max|ref|", "rel rms", "max|d| *", "rel rms *");
         let last = tower.cfg.n_layer - 1;
         for ((s, a), (_, b)) in own.iter().zip(&emu) {
@@ -113,7 +119,9 @@ fn main() {
             if s.strip_prefix("layer_out-").and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| !i.is_multiple_of(6) && i != last) { continue; }
             println!("  {s:<14} {:>10.2e} {:>10.2e} {:>10.2e}   {:>10.2e} {:>10.2e}", a.0, a.1, a.2, b.0, b.2);
         }
-        for (s, e) in own.iter().chain(&emu) { if e.2.is_nan() || e.2 > STAGE_TOL { bad.borrow_mut().push(format!("{name}: {s} is {:.2e} off", e.2)); } }
+        for (what, stages, tol) in [("as ferric runs", &own, OWN_TOL), ("like for like", &emu, STAGE_TOL)] {
+            if let Some((s, e)) = stages.iter().find(|(_, e)| e.2.is_nan() || e.2 > tol) { bad.borrow_mut().push(format!("{name}: {what}, {s} is the first stage more than {tol:.0e} off: {:.2e}", e.2)); }
+        }
         let t = std::time::Instant::now();
         let again = tower.encode_host(&px).expect("tower");
         println!("  one picture through the tower: {:.2} s; run to run {}", t.elapsed().as_secs_f32(), if again == rows { "identical" } else { "DIFFERENT" });
@@ -127,7 +135,7 @@ fn main() {
             println!("  control, {what:<16} rel rms {:.2}", e.2);
             if e.2 < 0.05 { bad.borrow_mut().push(format!("{name}: control '{what}' did not move the rows")); }
         }
-        jobs.push(Job { name: name.to_string(), px, rows });
+        jobs.push(Job { name: name.to_string(), px, rows, like });
     }
 
     if let Some(path) = model {
@@ -168,23 +176,26 @@ fn main() {
                 if judged && (rows[worst].is_nan() || rows[worst] > LOGIT_TOL || same != n) { bad.borrow_mut().push(format!("{}: {what}: max|d| {:.2e}, top token {same}/{n}", job.name, rows[worst])); }
             };
             let t = std::time::Instant::now();
-            let (mut lg, mut c) = all(&job.rows);
-            let dt = t.elapsed().as_secs_f32();
-            let prompt = lg.clone();
-            let mut steps = Vec::new();
-            let r#gen = greedy(&prompt, &mut c, Some(&mut steps));
-            lg.extend(steps);
-            report("ferric's rows, prompt + greedy", &lg, true);
-            println!("  greedy ids: {}/{} the same as the reference  (prompt {dt:.1} s)", r#gen.iter().zip(&want_gen).take_while(|(a, b)| a == b).count(), want_gen.len());
-            println!("  ferric gen={}", r#gen.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
-            if r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
+            let (prompt, _) = all(&job.rows);
+            println!("  the prompt in one pass: {:.1} s", t.elapsed().as_secs_f32());
+            for (what, rows, judged) in [("like for like", &job.like, true), ("as ferric runs", &job.rows, false)] {
+                let (mut lg, mut c) = all(rows);
+                let mut steps = Vec::new();
+                let r#gen = greedy(&lg, &mut c, Some(&mut steps));
+                let same = r#gen.iter().zip(&want_gen).take_while(|(a, b)| a == b).count();
+                // Past the first other id the two continue different texts: those rows are not compared.
+                lg.extend(&steps[..same.min(steps.len() / nv) * nv]);
+                report(&format!("{what}, prompt + greedy"), &lg, judged);
+                println!("    greedy ids: {same}/{} the same", want_gen.len());
+                if judged && r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
+            }
             report("the reference's rows, prompt", &all(&f32s(&format!("{}/{}.rows.f32", pos[1], job.name))).0, true);
             if j == 0 {
                 let mut c = Cache::new(&m.cfg);
                 let mut lg3 = m.forward(&toks[..at], &mut c).expect("forward");
                 lg3.extend(m.head(&m.forward_hidden_spliced(&toks[at..at + n_img], &[(0, &job.rows)], &mut c).expect("forward")));
                 lg3.extend(m.forward(&toks[at + n_img..], &mut c).expect("forward"));
-                let e = diff(&prompt, &lg3).0;
+                let e = diff(&prompt, &lg3).0; // `prompt` is ferric's own rows
                 println!("  fed in three pieces instead of one  max|d| {e:.1e}");
                 if e > 1e-6 { bad.borrow_mut().push(format!("{}: three pieces differ from one by {e:.1e}", job.name)); }
             }

@@ -5,7 +5,7 @@
 #   scripts/inkling2_picture_answers.sh <ferric-serve> <Inkling-2-*.gguf> <mmproj-Inkling-2-*.gguf> [<llama-server>]
 #
 # Asks at temperature 0 with thinking off, then the first picture once more with the model's default
-# effort. Prints both answers, the prompt lengths (they must agree: same template, same picture rows) and
+# effort (the model thinks briefly either way). Prints both answers, the prompt lengths (they must agree: same template, same picture rows) and
 # whether the texts are the same. Exits 1 if a prompt length or an answer differs, if ferric gives two
 # pictures the same answer, or if a word that must be in an answer is not.
 # Both servers open the GPU: run this under gpu-lock on a shared host. Ports: FERRIC_PORT (18475), REF_PORT
@@ -34,7 +34,7 @@ from PIL import Image
 fx, out = sys.argv[1:]
 jobs = [("circle", fx + "/inkling2_vision/red_circle.png", "What shape is in this picture, and what colour is it?", 80, "none"),
         ("page", fx + "/inkling2_vision/page.png", "What does this page say?", 80, "none"),
-        ("photo", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 100, "none"),
+        ("photo", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 300, "none"),
         ("circle-thinking", fx + "/inkling2_vision/red_circle.png", "What shape is in this picture, and what colour is it?", 300, None)]
 for name, path, q, n, effort in jobs:
     b = io.BytesIO(); Image.open(path).convert("RGB").save(b, "PNG")
@@ -43,6 +43,9 @@ for name, path, q, n, effort in jobs:
         {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": q}]}]}
     if effort: r["chat_template_kwargs"] = {"reasoning_effort": effort}
     json.dump(r, open(f"{out}/{name}.req", "w"))
+    if name == "circle":  # two pictures in one conversation: refused by name, not answered about one
+        r["messages"][0]["content"].insert(0, r["messages"][0]["content"][0])
+        json.dump(r, open(f"{out}/two.req", "w"))
 PY
 ask() { for q in circle page photo circle-thinking; do
   curl -s -m 600 "http://127.0.0.1:$1/v1/chat/completions" -H 'content-type: application/json' -d @"$D/$q.req" > "$O/$q.$2.json"; done; }
@@ -50,6 +53,7 @@ ask() { for q in circle page photo circle-thinking; do
 "$S" "$M" --mmproj "$P" --name check --host 127.0.0.1 --port "$FP" >"$O/ferric.log" 2>&1 & FPID=$!; PIDS="$FPID"
 up "$FP" "$FPID" "$O/ferric.log" || exit 1
 ask "$FP" ferric
+curl -s -m 60 -w ' HTTP %{http_code}' "http://127.0.0.1:$FP/v1/chat/completions" -H 'content-type: application/json' -d @"$D/two.req" > "$O/two.ferric.txt"
 kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null; PIDS=""
 if [ -n "$R" ]; then
   "$R" -m "$M" --mmproj "$P" --alias check --host 127.0.0.1 --port "$RP" --jinja -c 8192 -np 1 ${REF_ARGS:--ngl 99 -ub 16 --mmproj-device BLAS} >"$O/ref.log" 2>&1 & RPID=$!; PIDS="$RPID"
@@ -62,6 +66,9 @@ import json, sys
 out, ref = sys.argv[1:]
 must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "circle-thinking": ["red", "circle"]}
 bad, seen = [], {}
+two = open(f"{out}/two.ferric.txt").read()
+print("two pictures at once:", two[:300])
+if "one image per request" not in two or "HTTP 400" not in two: bad.append("two pictures were not refused")
 def reply(name, who):
     raw = open(f"{out}/{name}.{who}.json").read()
     try:
