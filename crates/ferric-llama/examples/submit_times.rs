@@ -22,7 +22,7 @@ use ferric_llama::{qwen3, qwen35, qwen4exp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-enum M { Dense(qwen3::Qwen3), Hybrid(qwen35::Qwen35), Qwen4(qwen4exp::Qwen4Exp) }
+enum M { Dense(Box<qwen3::Qwen3>), Hybrid(Box<qwen35::Qwen35>), Qwen4(Box<qwen4exp::Qwen4Exp>) }
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -37,9 +37,9 @@ fn main() {
     let arch = match g.metadata.get("general.architecture") { Some(Meta::Str(s)) => s.clone(), _ => String::new() };
     let t = std::time::Instant::now();
     let m = match ferric_llama::arch::resolve(&arch).expect("arch").runtime {
-        ferric_llama::arch::Runtime::Hybrid => M::Hybrid(qwen35::Qwen35::load(&ctx, &g).expect("load")),
-        ferric_llama::arch::Runtime::Qwen4 => M::Qwen4(qwen4exp::Qwen4Exp::load(&ctx, &g).expect("load")),
-        ferric_llama::arch::Runtime::Dense => M::Dense(qwen3::Qwen3::load(&ctx, &g).expect("load")),
+        ferric_llama::arch::Runtime::Hybrid => M::Hybrid(Box::new(qwen35::Qwen35::load(&ctx, &g).expect("load"))),
+        ferric_llama::arch::Runtime::Qwen4 => M::Qwen4(Box::new(qwen4exp::Qwen4Exp::load(&ctx, &g).expect("load"))),
+        ferric_llama::arch::Runtime::Dense => M::Dense(Box::new(qwen3::Qwen3::load(&ctx, &g).expect("load"))),
         r => panic!("{} is not handled here", r.label()),
     };
     println!("{arch} loaded in {:.1}s", t.elapsed().as_secs_f64());

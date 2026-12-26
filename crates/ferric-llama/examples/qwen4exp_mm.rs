@@ -256,16 +256,20 @@ fn main() {
         let t = std::time::Instant::now();
         let (rows, g1) = run(&prompt, &refrows, start, (lines, cols), gen_ref.len());
         eprintln!("  prompt and {} steps in {:.1}s", gen_ref.len(), t.elapsed().as_secs_f64());
+        let last = rows[prompt.len() - 1].clone();
         let (median, apart) = logit_line(&format!("reference's rows, {how}"), &cut(rows, &g1), &want, nv, at);
         if median > 0.02 { bad.push(format!("{pre}: the median row differs by {median:.1e} logits")); }
         if !apart.is_empty() { bad.push(format!("{pre}: top tokens differ beyond the runs' difference at rows {apart:?}")); }
         if g1 != gen_ref { bad.push(format!("{pre}: greedy ids differ")); }
         println!("  answer: {:?}  ({})", say(&g1), same(&g1));
-        let (rows, g2) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
-        let base = rows[prompt.len() - 1].clone();
-        logit_line(&format!("ferric's own rows, {how}"), &cut(rows, &g2), &want, nv, at);
-        println!("  answer: {:?}  ({})", say(&g2), same(&g2));
-        if let Some(o) = &other {
+        let base = if own == refrows { println!("  (both runtimes were given ferric's own rows)"); last } else {
+            let (rows, g2) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
+            let base = rows[prompt.len() - 1].clone();
+            logit_line(&format!("ferric's own rows, {how}"), &cut(rows, &g2), &want, nv, at);
+            println!("  answer: {:?}  ({})", say(&g2), same(&g2));
+            base
+        };
+        if let Some(o) = &other && std::path::Path::new(&format!("{pre}{o}.bin")).exists() {
             let (w, g) = (f32s(&format!("{pre}{o}.bin")), ids(&format!("{pre}{o}.gen")));
             logit_line("(second reference run vs reference)", &cut(w.chunks_exact(nv).map(|r| r.to_vec()).collect(), &g), &want, nv, at);
             println!("  (its answer: {:?}, {})", say(&g), same(&g));

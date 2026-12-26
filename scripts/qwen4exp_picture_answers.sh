@@ -24,7 +24,7 @@ cat > "$T/ask.py" <<'PY'
 import base64, json, sys, time, urllib.request, urllib.error
 port, who, out = sys.argv[1], sys.argv[2], sys.argv[3]
 def post(content, n=60):
-    body = {"model": "check", "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": n, "chat_template_kwargs": {"effort": "off"}}
+    body = {"model": "check", "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": n, "chat_template_kwargs": {"enable_thinking": False}}
     r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try: return json.load(urllib.request.urlopen(r, timeout=900))
     except urllib.error.HTTPError as e: return {"error": e.read().decode()[:300]}
