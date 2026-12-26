@@ -84,13 +84,13 @@ does have to be in memory.
 
 One line on stderr says what was decided:
 
-    ferric-serve: holding at most 3.1 of 21.6 GB of weights; context 48384 of the model's 1048576, one request at a time (--fit-gb 4)
+    ferric-serve: holding at most 3.0 of 21.6 GB of weights; context 45824 of the model's 1048576, one request at a time (--fit-gb 4)
 
-(a dense model that is not held whole adds `, the other 4.6 read again for every token`). **When it cannot be done the
+(a dense model that is not held whole adds `, the other 4.7 read again for every token`). **When it cannot be done the
 server ends with status 3 before anything is loaded**, which nothing else in it ends with, and the last line on
 stderr is one sentence with the reason and the size that would do:
 
-    ferric-serve: X cannot be held within 8 GB: its loader still packs 29.4 GB of its 29.4 GB of weights into memory instead of reading them from the file; it needs about 31.2 GB
+    ferric-serve: X cannot be held within 8 GB: its loader still packs 29.4 GB of its 29.4 GB of weights into memory instead of reading them from the file; it needs about 31.8 GB
 
 A `--fit-gb` that is neither a number nor `auto` ends it with status 2. `/metrics` has `ferric_memory_charged_bytes`,
 `ferric_weights_held_bytes`, `ferric_memory_peak_bytes` (the most the two came to together) and `ferric_memory_bound_bytes`.
@@ -98,28 +98,35 @@ A `--fit-gb` that is neither a number nor `auto` ends it with status 2. `/metric
 ### What was measured
 
 `scripts/fit_check.py`, through the server at temperature 0: a prompt of 5 tokens and one of 504 to 546, 48 tokens after each,
-an M3 Ultra (256 GB), alone on the graphics unit and not on the processor. "Charged" is the most the system ever charged the
+an M3 Ultra (256 GB), alone on the graphics unit and not on the processor (others' builds were running, so compare the
+speeds within one model and no further). "Charged" is the most the system ever charged the
 process, from its start on; "with held" the most that and the weights held came to together, which is what N bounds. **The text
 is the unbounded run's in every row.**
 
 | | N | charged, at most | with held, at most | context | first token of the long prompt | tokens/s after the short and the long prompt |
 |---|---|---|---|---|---|---|
-| **LFM3-1.7B Q4_K_M**, 1.0 GB | none | 2.26 GB | 2.14 GB | 262,144 | 2.08 s | 32.0, 28.7 |
-| | 1.25 | 0.65 | 1.12 | 8,192 | 1.43 s | 29.7, 27.0 |
-| | 1 | 0.63 | 0.91 | 3,840 | 1.43 s | 29.5, 25.4 |
-| **Ternary-Bonsai-2.5-27B Q2_0**, 6.8 GB | none | 2.95 GB | 9.51 GB | 262,144 | 15.1 s | 5.1 |
-| | 5 | 1.32 | 4.78 | 28,160 | 14.7 s | 4.8 |
-| | 4 | 1.28 | 3.80 | 20,480 | 14.9 s | 4.8 |
-| | 3 | 1.14 | 2.85 | 13,056 | 14.8 s | 4.8 |
-| **Qwen4-35B-A3B UD-Q4_K_M**, 21.6 GB used | none | 1.68 GB | 15.14 GB | 1,048,576 | 5.4 s | 5.3, 5.1 |
-| | 8 | 1.39 | 7.43 | 121,600 | 5.1 s | 5.3, 5.2 |
-| | 4 | 1.16 | 3.73 | 48,128 | 4.7 s | 5.2, 5.0 |
-| | 3 | 1.14 | 2.84 | 29,952 | 5.0 s | 4.8, 4.7 |
-| **Inkling-2-Mini UD-Q4_K_M**, 15.3 GB | none, packed | 17.20 GB | the same | 1,048,576 | 1.4 s | 62.8, 58.7 |
-| | 18, packed | 16.81 | the same | 8,192 | 1.4 s | 62.6, 59.5 |
-| | 8 | 2.50 | 7.45 | 65,536 | 8.3 s | 23.6, 22.6 |
-| | 4 | 2.60 | 3.84 | 16,384 | 9.1 s | 19.4, 18.8 |
-| | 3 | 2.53 | 2.95 | 2,048 | 10.0 s | 18.4, 16.7 |
+| **LFM3-1.7B Q4_K_M**, 1.0 GB | none | 2.19 GB | 2.17 GB | 262,144 | 2.09 s | 29.2, 26.6 |
+| | 1.25 | 0.66 | 1.11 | 6,912 | 1.48 s | 23.2, 20.6 |
+| | 1 | 0.70 | 0.92 | 2,560 | 1.48 s | 21.1, 20.3 |
+| **Ternary-Bonsai-2.5-27B Q2_0**, 6.8 GB | none | 2.94 GB | 9.44 GB | 262,144 | 15.8 s | 5.0 |
+| | 5 | 1.46 | 4.77 | 26,880 | 15.4 s | 4.4 |
+| | 4 | 1.19 | 3.74 | 19,456 | 15.6 s | 4.2 |
+| | 3 | 1.23 | 2.84 | 12,032 | 15.6 s | 4.6 |
+| **Qwen4-35B-A3B UD-Q4_K_M**, 21.6 GB used | none | 1.72 GB | 15.18 GB | 1,048,576 | 6.9 s | 3.7, 4.2 (10 GB of its file came from the drive) |
+| | 8 | 1.39 | 7.42 | 118,016 | 5.6 s | 3.9, 3.8 |
+| | 4 | 1.14 | 3.71 | 45,824 | 4.9 s | 4.7, 4.5 |
+| | 3 | 1.10 | 2.80 | 27,904 | 5.1 s | 4.4, 4.1 |
+| **Inkling-2-Mini UD-Q4_K_M**, 15.3 GB | none, packed | 16.53 GB | the same | 1,048,576 | 1.5 s | 57.9, 55.4 |
+| | 18, packed | 17.25 | the same | 8,192 | 1.5 s | 57.1, 55.8 |
+| | 8 | 2.53 | 7.44 | 65,536 | 8.9 s | 20.2, 21.0 |
+| | 4 | 2.50 | 3.81 | 8,192 | 9.7 s | 18.1, 17.8 |
+| | 3 | 2.50 | 2.92 | 2,048 | 11.3 s | 16.1, 15.5 |
+
+On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
+and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling
+62.8 packed, and 23.6, 19.4 and 18.4 within 8, 4 and 3. Tried once more each and within N, same text: Qwen4 with 4,032 tokens in
+4 GB, Bonsai with 2,016 in 3, LFM3 with 5,320 in 1.25, Inkling with 1,638 in 5 and with a picture in 5, Qwen4 with four requests at
+once in 6.
 
 ("None" is `--file-weights` with nothing bounded but working memory, which is what the server now does by itself. Its
 first figure for Bonsai was 33.5 GB before that, LFM3's 5.5.)
@@ -129,10 +136,14 @@ is let go is pushed out before the next pass, so that using it again reads the d
 
 | | N | with held, at most | first token of the short prompt | read from the drive per token | tokens/s |
 |---|---|---|---|---|---|
-| LFM3-1.7B | 1 | @@L1@@ | 0.34 s | 0.7 GB | 4.8, 4.5 |
-| Ternary-Bonsai-2.5-27B | 3 | 2.79 GB | 2.0 s | 5 GB | 0.8, 0.9 |
-| Qwen4-35B-A3B | 4 | 3.74 GB | 1.4 s | 0.2 to 0.3 GB | 3.8, 3.1 |
-| Inkling-2-Mini | 4 | 3.84 GB | 1.0 s | 0.4 GB | 6.8, 6.1 |
+| LFM3-1.7B | 1 | 0.97 GB | 0.36 s | 0.7 to 0.8 GB | 3.3, 2.7 |
+| Ternary-Bonsai-2.5-27B | 3 | 2.82 GB | 2.1 s | 5 GB | 0.6 |
+| Qwen4-35B-A3B | 4 | 3.71 GB | 1.6 s | 0.15 to 0.35 GB | 2.5, 1.8 |
+| Inkling-2-Mini | 4 | 3.81 GB | 1.3 s | 0.4 GB | 4.5, 4.4 |
+| Inkling-2-Mini | 3 | 2.95 GB | 1.3 s | 0.4 GB | 5.0, 4.6 |
+
+(On a busy host: Qwen4 with no bound made 2.3 tokens/s beside these. Quieter, before the last change: 4.8, 0.9, 3.8 and 6.8 at best, in
+the order of the first four rows.)
 
 A mixture reads what its router asks for and no more. A dense model needs every
 weight for every token, so it reads all that is not held, and the drive's rate is its speed: a 6.8 GB model
@@ -142,7 +153,7 @@ held to 3 GB is usable while its file is in the cache and slow when it is not.
 
 Which weights a family keeps in memory is written nowhere but in its loader, so the loader is asked: it is run on a
 source that knows every tensor and hands out zeros for the large ones, while each constructor of a device weight notes
-its size and keeps one row (`ferric_llama::fit::survey`, `ferric_tensor::survey`). That takes 0.2 to 1.3 s and says how
+its size and keeps one row (`ferric_llama::fit::survey`, `ferric_tensor::survey`). That takes 0.2 to 2 s and says how
 much would be copied into memory and how much left in the file. It cannot go stale, and it already disagreed with what
 was believed: `nemotron_h`'s matrices were thought to be packed and are not, since its loader goes through the shared
 function; Inkling 2 turned out to have four layers whose experts are in another format than the rest. What a sequence
@@ -160,8 +171,8 @@ such a driver), and a bound too small for anything.
 its pages, and the host records a whole token in a few milliseconds: with "2 GB held", all 6.8 GB of a 27B model were
 named by commands in flight. Room is now made before a weight is adopted, what was let go counts until the device has
 passed the commands that read it, and the device is waited for when the two together reach the bound
-(`filew`, `ferric_tensor::bound`). It always has the newer half of the work in hand while the older is waited for, and the
-speed is that of the unbounded run. `--file-budget-mb` is kept the same way.
+(`filew`, `ferric_tensor::bound`). It always has the newer half of the work in hand while the older is waited for, so
+little speed is lost (a sixth on that model at worst, a quarter on a 1.7B; the table above). `--file-budget-mb` is kept the same way.
 
 **Working memory was the larger half of the problem.** Every kernel writes a fresh buffer, freed once the device has run
 what uses it, and nothing slowed the host down: 504 tokens through the 27B model peaked at 33.5 GB, and a prompt of
@@ -410,7 +421,7 @@ leaves such a machine on the packed path, since there the packed kernels are the
   than any model on it. `FERRIC_FILE_SHORT=1` makes the state instead: whatever is let go is pushed out and read from the
   drive again.
 - **A dense model larger than its bound reads the rest from the drive for every token** when it is not in the file cache, and
-  the drive decides: 0.9 tokens/s for 4.6 GB a token. Reading the weight after next while this one computes would hide at most
+  the drive decides: 0.6 to 0.9 tokens/s for 4.7 GB a token. Reading the weight after next while this one computes would hide at most
   the computing, about a fifth; `FERRIC_FILE_AHEAD` (a hint to the system) made it slower (0.55 against 0.64 before missing weights
   were read in pieces side by side).
 - The bound is looked at when a weight is adopted, when working memory is due and when a result is read. A margin of a
