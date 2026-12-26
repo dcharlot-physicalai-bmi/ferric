@@ -527,8 +527,10 @@ pub const REGISTRY: &[Arch] = &[
                   tower is checked, the language side is NOT. On three pictures (320x320, 500x220, \
                   640x488: 100, 112, 300 tokens) the tower's rows are within 1.2e-5, 7.1e-6 and 4.7e-4 \
                   (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
-                  float32, on the same projector weights); llama.cpp's are 7e-3 to 1e-2 from it, because \
-                  its merger takes the GELU by the tanh formula. Rotary positions equal the reference's on \
+                  float32, on the same projector weights). llama.cpp's own rows are 7.4e-3, 9.8e-3 and \
+                  9.7e-3 from it: its merger takes the GELU by the tanh formula. Given that formula ferric \
+                  is within 6.8e-4, 9.8e-4 and 8.5e-3 of llama.cpp, so on the third picture most of the \
+                  gap has another cause, not found. Rotary positions equal the reference's on \
                   all three prompts (131, 138 and 332 ids). ⚠ No logits and no answer have been compared: the first prompt with a \
                   picture hung the Radeon 8060S (RADV; ring gfx_0.0.0 timeout, driver reset) and nothing was \
                   retried. No earlier run of this family on an AMD GPU is recorded (the text comparisons above \

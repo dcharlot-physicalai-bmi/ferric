@@ -83,6 +83,11 @@
 //!   block's pooled key is rotated to is the three-part position of its first member. Attention
 //!   stays causal inside a picture.
 //!
+//! ⚠ What has been checked of this: the tower's rows and the positions, on the real file; and, on a
+//! tiny model of noise, that a picture prompt gives the same rows however it is fed and that the
+//! picture, its shape and its hashed id all matter. NOT the logits or an answer of the real model with
+//! a picture: that run hung the one GPU it was tried on (the registry note in `arch.rs` says where).
+//!
 //! **Left out, on purpose:** video; the draft block after a picture; sequence edits other than
 //! appending. Expert
 //! weights are IQ4_XS (gate/up) and Q5_K

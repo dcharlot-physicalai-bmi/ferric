@@ -231,7 +231,7 @@ impl VisionTower {
             eps: match md.get("clip.vision.attention.layer_norm_epsilon") { Some(Meta::F(v)) => *v as f32, _ => return Err("projector: no layer_norm_epsilon".into()) },
             pos_side: side,
         };
-        if cfg.heads == 0 || hidden % cfg.heads != 0 || (hidden / cfg.heads) % 4 != 0 {
+        if cfg.heads == 0 || !hidden.is_multiple_of(4 * cfg.heads) {
             return Err(format!("projector: {} heads do not split width {hidden} into a two-axis rotary head", cfg.heads));
         }
         // The one 3-D kernel is stored as two 2-D ones, one per frame; put them back side by side:

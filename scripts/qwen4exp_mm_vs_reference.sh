@@ -17,7 +17,7 @@
 # Mac) and refgen/qwen4exp_mm.cpp against it; run it in single precision (the run ferric is held to, with
 # its routing recorded) and as it ships (the size of the reference against itself); run the AUTHORS' tower
 # on the CPU when MM_PYTHON names a Python with torch and transformers >= 5.19; run ferric.
-# MM_TOWER_ONLY=1 stops after the tower. GPU steps go through gpu-lock when it is installed.
+# MM_BUILD_ONLY=1 stops after building the reference (no GPU); MM_TOWER_ONLY=1 after the tower. GPU steps go through gpu-lock when it is installed.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -ge 4 ] || { sed -n 2,9p "$0"; exit 2; }
@@ -38,6 +38,7 @@ if [ ! -x "$X" ]; then
   # shellcheck disable=SC2086
   c++ -O2 -std=c++17 -I"$SRC/include" -I"$SRC/ggml/include" -I"$SRC/tools/mtmd" "$ROOT/crates/ferric-llama/examples/refgen/qwen4exp_mm.cpp" $A $A $A $LIBS -lpthread -o "$X"
 fi
+[ -z "${MM_BUILD_ONLY:-}" ] || { ls -l "$X"; exit 0; }
 python3 "$ROOT/crates/ferric-llama/tests/fixtures/qwen4exp_mm/make.py" "$T"
 [ $# -gt 0 ] || set -- "$T/circle.ppm" "What shape is in this picture, and what colour is it? Answer in one short sentence." \
                        "$T/words.ppm" "What words are written in this picture? Answer with the words only."

@@ -41,7 +41,7 @@ use ferric_tensor::Tensor;
 use std::sync::Arc;
 
 fn f32s(path: &str) -> Vec<f32> {
-    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")).chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")).as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 fn ids(path: &str) -> Vec<u32> {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}")).trim().split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect()
@@ -132,7 +132,7 @@ fn main() {
     };
     if positions_only {
         let cfg = Cfg::from_gguf(&GgufFile::open(&pos[0]).expect("open model")).expect("header");
-        let off: usize = pos[2..].chunks_exact(2).map(|c| positions(&cfg, &c[1])).sum();
+        let off: usize = pos[2..].as_chunks::<2>().0.iter().map(|c| positions(&cfg, &c[1])).sum();
         std::process::exit(i32::from(off > 0));
     }
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("gpu"));
@@ -146,7 +146,7 @@ fn main() {
 
     let picture = |p: &str| -> Rgb8 { read_ppm(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"))).expect("P6") };
     let mut own: Vec<Vec<f32>> = Vec::new();
-    for c in pos[2..].chunks_exact(2) {
+    for c in pos[2..].as_chunks::<2>().0 {
         let (img, pre) = (picture(&c[0]), &c[1]);
         let (px, pl) = preprocess(&img, &pcfg, KEYS_DEFAULT).expect("preprocess");
         println!("\n{} ({}x{}) -> {}x{}, {} tokens", c[0], img.w, img.h, pl.out_w, pl.out_h, pl.tokens(pcfg.merge));
@@ -213,7 +213,7 @@ fn main() {
         }
         (out, got)
     };
-    for (k, c) in pos[2..].chunks_exact(2).enumerate() {
+    for (k, c) in pos[2..].as_chunks::<2>().0.iter().enumerate() {
         let pre = &c[1];
         let prompt = ids(&format!("{pre}.ids"));
         let want = f32s(&format!("{pre}.bin"));
