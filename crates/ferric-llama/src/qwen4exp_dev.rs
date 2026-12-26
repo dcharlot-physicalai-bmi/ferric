@@ -37,10 +37,19 @@ struct PleW { kv: Mat, norms: Buffer, taps: Buffer }
 /// One block's weights.
 pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, router: Mat, experts: [Mat; 3], shared: [Mat; 2], ple: Option<PleW> }
 
+/// The matrices of a block, in the merged form or apart.
+const BLOCK_MATS: [&str; 26] = ["hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up",
+    "attn_qkv_gate", "attn_qkv", "attn_gate", "ssm_beta_alpha", "ssm_beta", "ssm_alpha", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output",
+    "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ple_key"];
 /// Where the weights come from: the file, read past the source where it says where a tensor lies.
 pub(super) struct From<'a, G: GgufSource> { ctx: &'a Arc<Context>, g: &'a G, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader<'a> }
 impl<'a, G: GgufSource> From<'a, G> {
-    fn new(ctx: &'a Arc<Context>, g: &'a G) -> Self { From { ctx, g, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader::new(ctx) } }
+    /// `expected`: about how many bytes of weights are to come.
+    fn new(ctx: &'a Arc<Context>, g: &'a G, expected: u64) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = expected;
+        From { ctx, g, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader::new(ctx, expected) }
+    }
     /// Tensors of one format and width stacked on the output side.
     fn mat(&self, names: &[&str]) -> Result<Mat, String> {
         let (ctx, g) = (self.ctx, self.g);
@@ -250,7 +259,10 @@ impl Dev {
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str) -> Result<Dev, String> {
         let dims = dims(c)?;
         let mut layers = Vec::with_capacity(c.n_layer);
-        let src = From::new(ctx, g);
+        // Every matrix of the blocks and the head (their vectors are too small to matter).
+        let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])
+            .filter_map(|n| g.tensor(&n).and_then(|t| ferric_gguf::type_size(t.ggml_type, t.dims.iter().product::<u64>() as usize).ok())).sum::<usize>() as u64;
+        let src = From::new(ctx, g, expected);
         for il in 0..c.n_layer { layers.push(DevLayer::load(&src, c, il)?); ctx.flush(); }
         let k = Kernels::new(ctx, &dims)?;
         let w = Work::new(ctx, &dims, c.n_vocab, c.ple.as_ref().map_or(0, |p| p.n_heads() * p.dim));

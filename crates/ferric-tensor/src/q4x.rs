@@ -53,7 +53,15 @@ impl Fmt {
 
 /// A weight matrix on the device in one of the formats the kernels read.
 #[derive(Clone)]
-pub struct Mat { pub fmt: Fmt, pub rows: usize, pub cols: usize, bufs: Vec<Buffer> }
+pub struct Mat { pub fmt: Fmt, pub rows: usize, pub cols: usize, bufs: Vec<Part> }
+/// A range of a device buffer.
+#[derive(Clone)]
+pub struct Part { buf: Buffer, off: u64, len: u64 }
+impl Part {
+    fn whole(buf: Buffer) -> Part { let len = buf.size(); Part { buf, off: 0, len } }
+    fn bound(&self) -> wgpu::BufferBinding<'_> { wgpu::BufferBinding { buffer: &self.buf, offset: self.off, size: std::num::NonZeroU64::new(self.len) } }
+}
+fn whole(b: &Buffer) -> wgpu::BufferBinding<'_> { b.as_entire_buffer_binding() }
 impl Mat {
     /// Bytes laid out as the file has them ([`Fmt::of_file`]). `None`: another format, or a buffer too large to bind.
     pub fn from_file_bytes(ctx: &Context, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Option<Mat> {
@@ -63,11 +71,11 @@ impl Mat {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
         buf.slice(..).get_mapped_range_mut().expect("mapped at creation").copy_from_slice(bytes);
         buf.unmap();
-        Some(Mat { fmt, rows, cols, bufs: vec![buf] })
+        Some(Mat { fmt, rows, cols, bufs: vec![Part::whole(buf)] })
     }
     pub fn from_f32(ctx: &Context, v: &[f32], rows: usize, cols: usize) -> Mat {
         assert_eq!(v.len(), rows * cols);
-        Mat { fmt: Fmt::F32, rows, cols, bufs: vec![weights(ctx, v)] }
+        Mat { fmt: Fmt::F32, rows, cols, bufs: vec![Part::whole(weights(ctx, v))] }
     }
     /// The buffers of a packed matrix, shared, not copied. `None`: a format or a split these kernels do not read.
     pub fn of(m: &QMatrix) -> Option<Mat> {
@@ -78,9 +86,9 @@ impl Mat {
             QShard::Half(w) => (if w.bf16 { Fmt::Bf16 } else { Fmt::F16 }, vec![(*w.words).clone()]),
             _ => return None,
         };
-        m.cols.is_multiple_of(32).then_some(Mat { fmt, rows: m.rows, cols: m.cols, bufs })
+        m.cols.is_multiple_of(32).then(|| Mat { fmt, rows: m.rows, cols: m.cols, bufs: bufs.into_iter().map(Part::whole).collect() })
     }
-    pub fn nbytes(&self) -> u64 { self.bufs.iter().map(|b| b.size()).sum() }
+    pub fn nbytes(&self) -> u64 { self.bufs.iter().map(|b| b.len).sum() }
 }
 
 // ---- from the file to the device ------------------------------------------------------------
@@ -93,13 +101,23 @@ pub type FilePart = (std::path::PathBuf, u64, u64);
 /// 16 GB model at 0.4 GB/s on an NVIDIA Thor (a third of the time reading, a third in buffers the graphics layer first
 /// fills with zeros, a third splitting blocks); this keeps two upload buffers for the whole load and reuses them.
 #[cfg(not(target_arch = "wasm32"))]
-pub struct Loader<'a> { ctx: &'a Context, stage: [Buffer; 2], sent: std::cell::RefCell<[Option<wgpu::SubmissionIndex>; 2]>, turn: std::cell::Cell<usize>, threads: usize }
+pub struct Loader<'a> { ctx: &'a Context, stage: [Buffer; 2], sent: std::cell::RefCell<[Option<wgpu::SubmissionIndex>; 2]>, turn: std::cell::Cell<usize>, threads: usize,
+                         pool: std::cell::RefCell<Pool> }
 
 /// Upload memory, and the largest piece of a file one thread takes at a time.
 #[cfg(not(target_arch = "wasm32"))]
 const STAGE: usize = 96 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 const PIECE: usize = 2 << 20;
+
+/// Weights lie one after the other in a few large buffers. The graphics layer gives a buffer of up to 256 MB a block of
+/// device memory of that size to itself when it does not fit one it has, so a 150 MB tensor took 256 MB: 1.6 times the
+/// model, and on an NVIDIA Thor 16 of the 20 seconds a load took went into finding that memory.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Pool { buf: Option<Buffer>, used: u64, left: u64 }
+#[cfg(not(target_arch = "wasm32"))]
+const POOL: u64 = 1 << 30;
 
 /// A place in upload memory that several threads write, each its own part.
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,10 +138,28 @@ impl Dst {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> Loader<'a> {
-    pub fn new(ctx: &'a Context) -> Loader<'a> {
+    /// `expected`: about how many bytes will be asked for, so that the last pool is no larger than it needs to be.
+    pub fn new(ctx: &'a Context, expected: u64) -> Loader<'a> {
         let stage = [0, 1].map(|_| ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.stage"), size: STAGE as u64,
             usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
-        Loader { ctx, stage, sent: Default::default(), turn: Default::default(), threads: std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12) }
+        Loader { ctx, stage, sent: Default::default(), turn: Default::default(), threads: std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12),
+                 pool: std::cell::RefCell::new(Pool { buf: None, used: 0, left: expected }) }
+    }
+    /// Room for `len` bytes.
+    fn room(&self, len: u64) -> Part {
+        let mut p = self.pool.borrow_mut();
+        if p.buf.as_ref().is_none_or(|b| b.size() - p.used < len) {
+            // What is still to come, with a little for what the tensors' ends waste; never less than what is asked for.
+            let size = (p.left + p.left / 64 + (1 << 20)).min(POOL).min(self.ctx.device.limits().max_buffer_size).max(len).next_multiple_of(256);
+            p.buf = Some(self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+            p.used = 0;
+        }
+        let part = Part { buf: p.buf.clone().expect("just made"), off: p.used, len };
+        // 256: the largest alignment a device may ask of a bound range.
+        p.used = (p.used + len).next_multiple_of(256);
+        p.left = p.left.saturating_sub(len);
+        part
     }
 
     /// The tensors `parts`, all of one format and width, stacked on the output side. `Ok(None)`: a format or a size these
@@ -143,10 +179,8 @@ impl<'a> Loader<'a> {
         if !cols.is_multiple_of(per) || bytes != (rows * (cols / per) * blk) as u64 || !parts.iter().all(|p| even(p.2)) { return Ok(None); }
         let blocks = rows * (cols / per);
         if (blocks * a) as u64 > self.ctx.max_binding { return Ok(None); }
-        let buf = |n: usize| self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size: (n as u64).next_multiple_of(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut bufs = vec![buf(blocks * a)];
-        if b > 0 { bufs.push(buf(blocks * b)); }
+        let mut bufs = vec![self.room((blocks * a) as u64)];
+        if b > 0 { bufs.push(self.room((blocks * b) as u64)); }
         // blocks that fit the upload memory at once
         let most = STAGE / (a + b) / 64 * 64;
         let mut done = 0;
@@ -162,7 +196,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Fill upload memory with `la` bytes for the first buffer and `lb` for the second, and send them on their way.
-    fn send(&self, la: usize, lb: usize, fill: impl FnOnce(Dst) -> Result<(), String>, bufs: &[Buffer], at_a: u64, at_b: u64) -> Result<(), String> {
+    fn send(&self, la: usize, lb: usize, fill: impl FnOnce(Dst) -> Result<(), String>, bufs: &[Part], at_a: u64, at_b: u64) -> Result<(), String> {
         let i = self.turn.replace(1 - self.turn.get());
         let s = &self.stage[i];
         s.slice(..).map_async(wgpu::MapMode::Write, |_| {});
@@ -176,8 +210,8 @@ impl<'a> Loader<'a> {
         s.unmap();
         r?;
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(s, 0, &bufs[0], at_a, la as u64);
-        if lb > 0 { enc.copy_buffer_to_buffer(s, la as u64, &bufs[1], at_b, lb as u64); }
+        enc.copy_buffer_to_buffer(s, 0, &bufs[0].buf, bufs[0].off + at_a, la as u64);
+        if lb > 0 { enc.copy_buffer_to_buffer(s, la as u64, &bufs[1].buf, bufs[1].off + at_b, lb as u64); }
         self.sent.borrow_mut()[i] = Some(self.ctx.queue.submit([enc.finish()]));
         Ok(())
     }
@@ -410,10 +444,10 @@ impl Mul {
     pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 2], x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
         let k = [(Form::Few, shapes[0]), (Form::Many, shapes[1])].map(|(f, s)| pipes.get(ctx, label, mul_source(w.fmt, w.rows, w.cols, s, f)));
         let bind = |k: &Kernel| {
-            let mut b: Vec<(u32, &Buffer)> = vec![(0, x), (1, out), (2, rows)];
-            b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b)));
-            b.extend(more.iter().enumerate().map(|(i, b)| ((Shape::MORE + i) as u32, *b)));
-            k.bind_at(ctx, &b)
+            let mut b = vec![(0, whole(x)), (1, whole(out)), (2, whole(rows))];
+            b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b.bound())));
+            b.extend(more.iter().enumerate().map(|(i, b)| ((Shape::MORE + i) as u32, whole(b))));
+            k.bind_at(ctx, b)
         };
         let threads = shapes.map(|s| w.rows / s.each);
         Mul { bg: [bind(&k[0]), bind(&k[1])], k, groups: [threads[0].div_ceil(64 / cut(w.rows, w.cols / 32).lanes), threads[1].div_ceil(64)] }
@@ -608,7 +642,7 @@ impl Kernels {
     pub fn comb(&self, ctx: &Context, add: Add, x: &Buffer, xn: &Buffer, wn: &Buffer, low: &Buffer, y: &Buffer, shared: [&Buffer; 2]) -> BindGroup {
         let mut b: Vec<(u32, &Buffer)> = vec![(0, x), (1, xn), (2, wn)];
         match add { Add::Nothing => {} Add::Start => b.push((5, y)), Add::Mixer => b.extend([(4, low), (5, y)]), Add::Experts => b.extend([(4, low), (5, y), (6, shared[0]), (7, shared[1])]) }
-        self.comb[add as usize].bind_at(ctx, &b)
+        self.comb[add as usize].bind_at(ctx, b.into_iter().map(|(i, b)| (i, whole(b))).collect())
     }
     pub fn comb_go(&self, ctx: &Context, add: Add, bg: &BindGroup, t: usize) { self.comb[add as usize].go(ctx, bg, (self.dims.hc, t, 1)); }
 
@@ -682,9 +716,8 @@ impl Kernels {
             decode: (0..e).map(|j| format!("let w{j} = A(e * D + g * {e}u + {j}u, u);\n")).collect(), setup: tile(&format!("{}u", c.d / e)),
             row_at: "order[tile.z + min(#u, n - 1u)] * (FF / 4u)".into(), post: (0..e).map(|j| format!("out[order[tile.z + #u] * D + g * {e}u + {j}u] = s{j}; ")).collect() });
         let bind = |k: std::sync::Arc<Kernel>, first: [&Buffer; 4], w: &[&Mat]| {
-            let mut v: Vec<&Buffer> = first.to_vec();
-            v.extend(w.iter().flat_map(|m| m.bufs.iter()));
-            let bg = k.bind_at(ctx, &v.iter().enumerate().map(|(i, b)| (i as u32, *b)).collect::<Vec<_>>());
+            let v = first.into_iter().map(whole).chain(w.iter().flat_map(|m| m.bufs.iter().map(Part::bound)));
+            let bg = k.bind_at(ctx, v.enumerate().map(|(i, b)| (i as u32, b)).collect());
             (k, bg)
         };
         debug_assert_eq!(nb, up.bufs.len());

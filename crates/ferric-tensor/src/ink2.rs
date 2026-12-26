@@ -153,9 +153,9 @@ impl Kernel {
             .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(self.label), layout: &self.bgl, entries: &entries })
     }
-    /// As [`Self::bind`], with the binding numbers given.
-    pub(crate) fn bind_at(&self, ctx: &Context, bufs: &[(u32, &Buffer)]) -> BindGroup {
-        let entries: Vec<wgpu::BindGroupEntry> = bufs.iter().map(|(i, b)| wgpu::BindGroupEntry { binding: *i, resource: b.as_entire_binding() }).collect();
+    /// As [`Self::bind`], with the binding numbers given, and ranges of buffers.
+    pub(crate) fn bind_at(&self, ctx: &Context, bufs: Vec<(u32, wgpu::BufferBinding)>) -> BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry> = bufs.into_iter().map(|(i, b)| wgpu::BindGroupEntry { binding: i, resource: wgpu::BindingResource::Buffer(b) }).collect();
         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(self.label), layout: &self.bgl, entries: &entries })
     }
     /// Dispatch into the open [`crate::batch`], or as a submission of its own.
