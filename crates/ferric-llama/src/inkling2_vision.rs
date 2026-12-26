@@ -20,10 +20,18 @@
 //! rows = mm.2 * gelu(mm.1 * x)
 //! ```
 //!
+//! **The pixels are rounded to half precision** before the patch projection
+//! ([`VisionTower::round_pixels`]). They need not be: it is what the reference does on every device
+//! (`ggml_conv_2d` lays the patches out as f16), and this text model amplifies so small a difference.
+//! Without it the rows are 1.4e-4 to 4.6e-3 (relative RMS) from the reference's instead of 5e-6 to
+//! 1.4e-5, a third of the top tokens inside one picture were others, and one long answer took another
+//! turn. Neither is more right about the picture; with it, ferric says what the reference says.
+//!
 //! What a wrong port would get away with, since each of these still gives plausible rows: there is NO
 //! final norm after the blocks; the rope pairs neighbouring dimensions (ggml's NORM layout, not
 //! rotate-half); GELU is the exact one; and the text model must take these rows as they are, NOT
 //! through the token-embedding norm ([`crate::inkling2::Inkling2::forward_hidden_spliced`]).
+use crate::inkling2::half_round;
 use crate::qwen3vl_image::{resize_rgb8_u8, KEYS_PILLOW};
 use ferric_core::Context;
 use ferric_gguf::{GgufFile, Meta};
@@ -143,6 +151,9 @@ pub struct VisionTower {
     blocks: Vec<Block>,
     mm1: QMatrix,
     mm2: QMatrix,
+    /// Round the pixels to half precision first, as the reference does (see the module docs). On by
+    /// default; off shows what that rounding alone is worth.
+    pub round_pixels: bool,
 }
 
 /// Whether a GGUF is a projector this module reads (`clip.vision.projector_type = inkling2v`).
@@ -250,6 +261,7 @@ impl VisionTower {
             blocks,
             mm1: qm("mm.1.weight", dims("mm.1.weight")?.get(1).copied().unwrap_or(0), wide)?,
             mm2: qm("mm.2.weight", cfg.proj_dim, dims("mm.1.weight")?.get(1).copied().unwrap_or(0))?,
+            round_pixels: true,
             cfg,
         })
     }
@@ -270,7 +282,9 @@ impl VisionTower {
         let (gh, gw) = (px.h / c.patch, px.w / c.patch);
         let n = gh * gw;
 
-        let x = Tensor::from_vec(&self.ctx, &px.px, &[1, px.h, px.w, 3])
+        let rounded: Vec<f32>;
+        let pixels = if self.round_pixels { rounded = px.px.iter().map(|&v| half_round(v)).collect(); &rounded } else { &px.px };
+        let x = Tensor::from_vec(&self.ctx, pixels, &[1, px.h, px.w, 3])
             .conv2d(&self.patch_w, (c.patch, c.patch), (0, 0)).reshape(&[n, d]);
         tap("patch_embd", &x);
         let pos = if (gh, gw) == (c.side, c.side) { self.pos.clone() } else { self.pos.resize_bilinear(gh, gw) };

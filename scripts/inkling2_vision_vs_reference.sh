@@ -4,24 +4,22 @@
 #
 #   scripts/inkling2_vision_vs_reference.sh <Inkling-2-*.gguf> <mmproj-Inkling-2-*.gguf> [phase ...]
 #
-# Phases (default: pics tool reftower ref ferric):
+# Phases (default: pics tool ref ferric large):
 #   pics     the pictures as raw RGB, so both sides start from the same bytes: a red circle (320x240, a
 #            whole number of 40 px squares), a page of printed words (530x350, padded), a photograph
-#            enlarged to 448x280 (padded), blue and green shapes (640x640, where the position table is used as it
-#            is) and, for the tower only, the photograph at 2240x1400 (over the cap, shrunk)
+#            enlarged to 448x280 (padded), blue and green shapes (640x640, where the position table is
+#            used as it is) and the photograph at 2240x1400 (over the cap, shrunk to 1000 rows)
 #   tool     build refgen/inkling2_vision_ref against the reference build in REF_BUILD / source REF_SRC
-#   reftower every stage of the reference's tower on the large picture (no GPU)
-#   ref      every stage, the logits and 32 greedy steps of the reference on the others
+#   ref      every stage, the logits and 32 greedy steps of the reference on the first four
 #   ferric   the same through examples/inkling2_vision, which compares and judges (see its header)
+#   large    both sides on the large picture, 64 greedy steps: a prompt past the 1024-token window (about
+#            a minute; its logits take 0.9 GB of OUT)
 #
-# ⚠ Two roundings of the reference that ferric does not do, and what they cost:
-#   - its patch convolution lays the pixels out in half precision, always (`ggml_conv_2d`). The example
-#     compares both with that imitated (like for like) and as ferric runs;
-#   - its BLAS device leaves a multiply with fewer than 32 rows to the host kernels, which round
-#     activations to 8 bits. A picture of fewer than 32 rows (the photograph at its own 224x140: 24) is
-#     then 6e-3 off in `projected` alone, 5e-6 in the stage before. Recomputed in float64 from the
-#     reference's own input, its result is 6.2e-3 from exact arithmetic and 3.6e-5 from arithmetic with
-#     that rounding. So every judged picture here has more than 32 rows.
+# ⚠ The reference's BLAS device leaves a multiply with fewer than 32 rows to the host kernels, which
+# round activations to 8 bits. A picture of fewer than 32 rows (the photograph at its own 224x140: 24)
+# is then 6e-3 off in `projected` alone, 5e-6 in the stage before. Recomputed in float64 from the
+# reference's own input, its result is 6.2e-3 from exact arithmetic and 3.6e-5 from arithmetic with that
+# rounding. So every judged picture here has more than 32 rows.
 # Between its own paths the reference's `projected` differs from itself by 2e-2 to 7e-2 (host kernels)
 # and 1.2e-3 (GPU with flash attention), relative RMS against the BLAS path used here.
 #
@@ -31,7 +29,7 @@
 # Needs python3 with Pillow for `pics`.
 set -euo pipefail
 M="$1"; P="$2"; shift 2
-PH="${*:-pics tool reftower ref ferric}"
+PH="${*:-pics tool ref ferric large}"
 cd "$(dirname "$0")/.."
 T="${CARGO_TARGET_DIR:-target}"
 OUT="${OUT:-$T/inkling2-vision}"; mkdir -p "$OUT"
@@ -57,6 +55,7 @@ for name, path in pics.items():
     im.save(f"{out}/{name}.ppm")
 PY
   for n in $ASK large; do prompt "$Q1" > "$OUT/$n.txt"; done
+  prompt 'What is in this photograph? Answer in one or two sentences.' > "$OUT/large.txt"
   prompt 'Read the words on this page aloud, exactly as printed.' > "$OUT/page.txt"
 fi
 if has tool; then
@@ -66,17 +65,15 @@ if has tool; then
     -framework Accelerate -framework Metal -framework MetalKit -framework Foundation -lpthread -o "$OUT/inkling2_vision_ref"
 fi
 R="$OUT/inkling2_vision_ref $M $P $OUT --dev ${REF_DEV:-blas}"
-if has reftower; then
-  $R --tower-only "large=$OUT/large.ppm=$OUT/large.txt" 2>"$OUT/ref-large.log" || { tail -5 "$OUT/ref-large.log"; exit 1; }
+ref() { ${GPU:-} $R --gen "$1" "${@:2}" 2>"$OUT/ref.log" || { tail -5 "$OUT/ref.log"; exit 1; }; }
+X="$T/release/examples/inkling2_vision"
+if { has ferric || has large; } && [ -z "${PREBUILT:-}" ]; then cargo build --release -q -p ferric-llama --example inkling2_vision; fi
+job() { echo "$1=$OUT/$1.ppm=$OUT/$1.txt"; }
+if has ref; then ref "$GEN" $(for n in $ASK; do job $n; done); fi
+rc=0
+if has ferric; then ${GPU:-} "$X" "$P" "$OUT" --model "$M" $(for n in $ASK; do echo "$n=$OUT/$n.ppm"; done) || rc=1; fi
+if has large; then
+  ref 64 "$(job large)"
+  ${GPU:-} "$X" "$P" "$OUT" --model "$M" "large=$OUT/large.ppm" || rc=1
 fi
-if has ref; then
-  J=""; for n in $ASK; do J="$J $n=$OUT/$n.ppm=$OUT/$n.txt"; done
-  ${GPU:-} $R --gen "$GEN" $J 2>"$OUT/ref.log" || { tail -5 "$OUT/ref.log"; exit 1; }
-fi
-if has ferric; then
-  [ -n "${PREBUILT:-}" ] || cargo build --release -q -p ferric-llama --example inkling2_vision
-  X="$T/release/examples/inkling2_vision"
-  J=""; for n in $ASK; do J="$J $n=$OUT/$n.ppm"; done
-  ${GPU:-} "$X" "$P" "$OUT" "large=$OUT/large.ppm"
-  ${GPU:-} "$X" "$P" "$OUT" --model "$M" --gen "$GEN" $J
-fi
+exit $rc
