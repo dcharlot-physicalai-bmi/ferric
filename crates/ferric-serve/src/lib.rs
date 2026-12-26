@@ -227,10 +227,11 @@ impl Model {
             // No batched path exists: each sequence carries 48 slots of KV and conv state, and
             // nothing has been written or checked that advances several at once.
             Model::Inkling2(..) => false,
-            // No `forward_batch` exists for it: the delta-net state, the selector's block keys and
-            // the per-layer embedding's token history are all per sequence, and nothing has shown
-            // a batched path keeps them apart. Serial until that exists and is checked.
-            Model::Qwen4(_) => false,
+            // Ported, and every sequence of a batch checked against the same sequence decoded alone
+            // (`examples/batched_decode_qwen4exp.rs`, token ids identical): the delta-net state,
+            // the attention cells with their selector block keys, and the per-layer embedding's
+            // token history each stay with their own sequence. No checkpoint-dependent branch.
+            Model::Qwen4(_) => true,
         }
     }
 
@@ -262,7 +263,7 @@ impl Model {
                 m.decode_batch(tokens, &mut cs)
             }
             Model::Inkling2(..) => unreachable!("inkling2 has no batched path; supports_batching is false"),
-            Model::Qwen4(_) => unreachable!("qwen4exp has no batched path; supports_batching is false"),
+            Model::Qwen4(m) => b!(m, ModelCache::Qwen4),
         }
     }
 
@@ -2790,6 +2791,7 @@ mod batching_support {
             ("gemma4",    include_str!("../../ferric-llama/src/gemma4.rs"),    "Model::Gemma4",    "pub fn forward_batch(", false),
             ("deepseek2", include_str!("../../ferric-llama/src/deepseek2.rs"), "Model::DeepSeek2", "pub fn forward_batch(", false),
             ("hyv4",      include_str!("../../ferric-llama/src/hyv4.rs"),      "Model::Hyv4",      "pub fn decode_batch(",  false),
+            ("qwen4exp",  include_str!("../../ferric-llama/src/qwen4exp.rs"),  "Model::Qwen4",     "pub fn forward_batch(", false),
         ] {
             // ⚠ HONEST LABEL, verified by running the mutation: this is SUBSUMED BY THE COMPILER
             // for every row whose dispatch arm calls the method — renaming `decode_batch` fails with

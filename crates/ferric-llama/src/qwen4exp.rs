@@ -51,9 +51,16 @@
 //! of the model, 11.5 GB). The rows are read from the file one at a time; the table is never
 //! loaded.
 //!
+//! **Batched decode** (`forward_batch`): several sequences advance one token each in one pass.
+//! The stream mixers, the projections, the experts and the output head run once over all rows;
+//! the delta-net state and conv window, the attention cells with their position and selector
+//! keys, and the per-layer embedding's token history stay with their own sequence.
+//! `examples/batched_decode_qwen4exp.rs` checks every sequence of a batch against the same
+//! sequence decoded alone.
+//!
 //! **Left out, on purpose:** the next-N draft block (`blk.40`, `nextn.*`) is not loaded and
 //! nothing drafts with it; image inputs (the file has no vision tower); sequence edits other than
-//! appending; batched decode of several sequences. Expert weights are IQ4_XS (gate/up) and Q5_K
+//! appending. Expert weights are IQ4_XS (gate/up) and Q5_K
 //! (down), which the slab kernels do not take, so each expert is its own packed weight (both
 //! formats have packed kernels) and the router's choice is read back once per block per call.
 //!
@@ -805,7 +812,11 @@ impl Qwen4Exp {
     /// runs once over the rows that chose it, and the results are put back in row order. (The
     /// shared `MoeFfn::forward` reaches the same numbers one row at a time; a long prompt is
     /// several hundred times more dispatches that way.)
-    fn moe(&self, h: &Tensor, m: &MoeFfn, il: usize, pos: usize) -> Tensor {
+    ///
+    /// `pos` is the position of the first row when the rows are consecutive positions of one
+    /// sequence; `None` when they are different sequences (a decode batch), where the routing
+    /// files, which are keyed by position, do not apply.
+    fn moe(&self, h: &Tensor, m: &MoeFfn, il: usize, pos: Option<usize>) -> Tensor {
         let c = &self.cfg;
         let (t, d, k, ne) = (h.shape[0], c.d, c.n_expert_used, c.n_expert);
         let MoeExperts::PerExpert(experts) = &m.experts else { unreachable!("qwen4exp loads one weight pair per expert") };
@@ -820,17 +831,19 @@ impl Qwen4Exp {
             order.clear();
             order.extend(0..ne);
             order.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
-            let sel: &[usize] = match forced_route(il, pos + row) {
+            let sel: &[usize] = match pos.and_then(|p| forced_route(il, p + row)) {
                 Some(f) => { assert!(f.iter().all(|&e| e < ne), "routing file names an expert past {ne}"); f }
                 None => &order[..k],
             };
-            assert_eq!(sel.len(), k, "block {il} position {}: {} experts given, {k} expected", pos + row, sel.len());
+            assert_eq!(sel.len(), k, "block {il} row {row}: {} experts given, {k} expected", sel.len());
             // softmax, then the chosen probabilities renormalised to sum to one (the reference
             // clamps the sum at 2^-14, the smallest normal half float)
             let sum: f32 = sel.iter().map(|&e| p[e] / total).sum::<f32>().max(1.0 / 16384.0);
             for (slot, &e) in sel.iter().enumerate() { chosen[e].push((row as u32, slot, p[e] / total / sum)); }
-            route_log(il, pos + row, sel, (p[order[k - 1]] - p[order[k.min(ne - 1)]]) / total);
-            router_log(il, pos + row, &order[..k], lg);
+            if let Some(pos) = pos {
+                route_log(il, pos + row, sel, (p[order[k - 1]] - p[order[k.min(ne - 1)]]) / total);
+                router_log(il, pos + row, &order[..k], lg);
+            }
         }
         let mut parts: Vec<Tensor> = Vec::new();
         let mut back = vec![0u32; t * k];
@@ -887,6 +900,52 @@ impl Qwen4Exp {
         // RMS norm per value head, gated by sigmoid(z): the one numerical difference from Qwen3.5.
         let z = proj.narrow(1, qo, zo).contiguous();
         o.rmsnorm(&w.norm, c.eps).reshape(&[t, nv * dv]).mul(&z.sigmoid()).matmul_q(&w.out)
+    }
+
+    /// Rows of different sequences, joined in order.
+    fn stack_rows(mut rows: Vec<Tensor>) -> Tensor {
+        while rows.len() > 1 {
+            rows = rows.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
+        }
+        rows.remove(0)
+    }
+
+    /// The gated delta net for one token of each of several sequences. The projections and the
+    /// per-row arithmetic run once over all rows; the conv window and the recurrent state are one
+    /// per sequence and are read and written only through that sequence's cache. (Handed stacked
+    /// rows, the conv and the recurrence would take them for consecutive steps of ONE sequence.)
+    fn gdn_batch(&self, h: &Tensor, w: &GdnW, caches: &mut [&mut Cache], il: usize) -> Tensor {
+        let c = &self.cfg;
+        let (n, nk, nv) = (h.shape[0], c.n_k_heads, c.n_v_heads);
+        let (dk, dv, kd) = (c.head_k_dim, c.head_v_dim(), c.key_dim());
+        let (qo, zo) = (2 * kd + c.d_inner, c.d_inner);
+        let proj = h.matmul_q(&w.qkvz);
+        let ba = h.matmul_q(&w.beta_alpha);
+        let ab = ba.narrow(1, nv, nv).cat(&ba.narrow(1, 0, nv), 1);
+        let gb = nn::gdn_gate(&ab, &w.dt_bias, &w.a, nv, 0);
+        let pad = c.conv_kernel - 1;
+        let (mut conv_rows, mut v_rows, mut tails, mut prev_states) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, cc) in caches.iter_mut().enumerate() {
+            let (prev_conv, prev_state) = match std::mem::replace(&mut cc.layers[il], LayerState::Empty) {
+                LayerState::Gdn { state, conv } => (conv, Some(state)),
+                _ => (Tensor::zeros(&self.ctx, &[pad, qo]), None),
+            };
+            let (cv, tail, vv) = nn::gdn_conv(&proj.narrow(0, i, 1), &prev_conv, &w.conv1d, qo, c.conv_kernel, c.d_inner, 2 * kd);
+            conv_rows.push(cv);
+            v_rows.push(vv);
+            tails.push(tail);
+            prev_states.push(prev_state);
+        }
+        let (q, k) = nn::gdn_qk(&Self::stack_rows(conv_rows), nk, dk, nv / nk, qo, 1.0 / (dk as f32).sqrt(), c.eps);
+        let v = Self::stack_rows(v_rows).reshape(&[n, nv, dv]);
+        let mut outs = Vec::with_capacity(n);
+        for (i, (cc, tail)) in caches.iter_mut().zip(tails).enumerate() {
+            let (o, state) = q.narrow(0, i, 1).gated_delta_rule_stateful(&k.narrow(0, i, 1), &v.narrow(0, i, 1), &gb.narrow(0, i, 1), nv, dk, dv, prev_states[i].as_ref());
+            outs.push(o.reshape(&[1, nv * dv]));
+            cc.layers[il] = LayerState::Gdn { state, conv: tail };
+        }
+        let z = proj.narrow(1, qo, zo).contiguous();
+        Self::stack_rows(outs).reshape(&[n, nv, dv]).rmsnorm(&w.norm, c.eps).reshape(&[n, nv * dv]).mul(&z.sigmoid()).matmul_q(&w.out)
     }
 
     /// Take the new cells' raw selector keys, and pool every block they complete.
@@ -961,7 +1020,8 @@ impl Qwen4Exp {
         Tensor::from_vec(&self.ctx, &m, &[t, s])
     }
 
-    fn attn(&self, h: &Tensor, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+    /// The projections of attention, before rotary: queries, the output gate, keys and values.
+    fn attn_proj(&self, h: &Tensor, w: &AttnW) -> (Tensor, Tensor, Tensor, Tensor) {
         let c = &self.cfg;
         let (t, hd, nh, nkv) = (h.shape[0], c.head_dim, c.n_head, c.n_head_kv);
         // Each query head packs [q | gate].
@@ -969,21 +1029,27 @@ impl Qwen4Exp {
         let q = qf.narrow(2, 0, hd).rmsnorm(&w.q_norm, c.eps).reshape(&[t, nh * hd]);
         let gate = qf.narrow(2, hd, hd).contiguous().reshape(&[t, nh * hd]);
         let k = h.matmul_q(&w.k).reshape(&[t, nkv, hd]).rmsnorm(&w.k_norm, c.eps).reshape(&[t, nkv * hd]);
-        let v = h.matmul_q(&w.v);
-        let q = self.rope(&q, nh, pos);
-        let k = self.rope(&k, nkv, pos);
+        (q, gate, k, h.matmul_q(&w.v))
+    }
 
+    /// One sequence's part of attention: its rows (`h`, with unrotated `q` and `k`, `v`, and the
+    /// raw selector keys when the block has a selector) at positions `pos..`, against its own
+    /// cells. Returns the heads' outputs before the gate.
+    fn attn_seq(&self, h: &Tensor, (q, k, v): (&Tensor, &Tensor, &Tensor), raw: Option<&[f32]>, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+        let c = &self.cfg;
+        let (t, nh, nkv) = (h.shape[0], c.n_head, c.n_head_kv);
+        let q = self.rope(q, nh, pos);
+        let k = self.rope(k, nkv, pos);
         let (kc, vc, mut idx) = match std::mem::replace(st, LayerState::Empty) {
-            LayerState::Attn { k: pk, v: pv, idx } => (pk.cat(&k, 0), pv.cat(&v, 0), idx),
-            _ => (k, v, IdxState::default()),
+            LayerState::Attn { k: pk, v: pv, idx } => (pk.cat(&k, 0), pv.cat(v, 0), idx),
+            _ => (k, v.clone(), IdxState::default()),
         };
         let s = kc.shape[0];
         assert_eq!(s, pos + t, "qwen4exp: the cache holds {} cells at position {pos}", s - t);
         let mut select = false;
-        if let Some(n_top) = c.idx_top_k.checked_div(w.kpool) {
+        if let (Some(n_top), Some(raw)) = (c.idx_top_k.checked_div(w.kpool), raw) {
             // Raw keys are kept from the first token on: blocks are pooled from them much later.
-            let raw = pollster::block_on(h.matmul_q(&w.idx_k).to_vec());
-            self.idx_append(&mut idx, &raw, w);
+            self.idx_append(&mut idx, raw, w);
             // The last query sees the most complete blocks; nothing is dropped until they exceed
             // the budget of `n_top`.
             select = s >= (n_top + 1) * w.kpool;
@@ -998,7 +1064,31 @@ impl Qwen4Exp {
             nn::causal_attention_kv(&q, &kc, &vc, nh, nkv, 0.0)
         };
         *st = LayerState::Attn { k: kc, v: vc, idx };
+        o
+    }
+
+    fn attn(&self, h: &Tensor, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+        let (q, gate, k, v) = self.attn_proj(h, w);
+        let raw = (w.kpool > 0).then(|| pollster::block_on(h.matmul_q(&w.idx_k).to_vec()));
+        let o = self.attn_seq(h, (&q, &k, &v), raw.as_deref(), w, st, pos);
         o.mul(&gate.sigmoid()).matmul_q(&w.o)
+    }
+
+    /// Attention for one token of each of several sequences: the projections run once over all
+    /// rows; each row is then rotated to its own sequence's position and attends its own
+    /// sequence's cells, chosen by its own sequence's selector blocks.
+    fn attn_batch(&self, h: &Tensor, w: &AttnW, caches: &mut [&mut Cache], il: usize) -> Tensor {
+        let n = h.shape[0];
+        let (q, gate, k, v) = self.attn_proj(h, w);
+        let raw = (w.kpool > 0).then(|| pollster::block_on(h.matmul_q(&w.idx_k).to_vec()));
+        let dim = self.cfg.idx_dim;
+        let mut outs = Vec::with_capacity(n);
+        for (i, cc) in caches.iter_mut().enumerate() {
+            let row = |x: &Tensor| x.narrow(0, i, 1).contiguous();
+            let pos = cc.pos;
+            outs.push(self.attn_seq(&row(h), (&row(&q), &row(&k), &row(&v)), raw.as_ref().map(|r| &r[i * dim..(i + 1) * dim]), w, &mut cc.layers[il], pos));
+        }
+        Self::stack_rows(outs).mul(&gate.sigmoid()).matmul_q(&w.o)
     }
 
     /// The table rows of every token, gathered and laid out one token per row with the heads side
@@ -1017,9 +1107,9 @@ impl Qwen4Exp {
         Ok(Tensor::from_vec(&self.ctx, &v, &[tokens.len(), p.n_heads() * p.dim]))
     }
 
-    /// The per-layer embedding block: a gated value on every stream, plus a dilated depthwise
-    /// causal conv over the gated value's history.
-    fn ple(&self, x: &Tensor, emb: &Tensor, w: &PleW, cache: &mut Cache) -> Tensor {
+    /// The per-layer embedding's value, gated per stream (`[T, hc*d]`), and that value normed for
+    /// the conv. Every row on its own.
+    fn ple_gated(&self, x: &Tensor, emb: &Tensor, w: &PleW) -> (Tensor, Tensor) {
         let (t, hc, d) = (x.shape[0], self.cfg.hc, self.cfg.d);
         let p = self.cfg.ple.as_ref().expect("ple");
         let key = self.grouped_norm(&emb.matmul_q(&w.key), &w.norm_key);
@@ -1039,21 +1129,37 @@ impl Qwen4Exp {
         let gated = value.reshape(&[t, 1, d]).mul(&gate).reshape(&[t, hc * d]);
         trace("ple_gated_value", p.layer, &gated);
         let normalized = self.grouped_norm(&gated, &w.norm_conv);
+        (gated, normalized)
+    }
+
+    /// The dilated depthwise causal conv over one sequence's normed gated values, before its
+    /// activation: `normalized` holds that sequence's new rows, `hist` the rows it carried.
+    fn ple_conv(&self, normalized: &Tensor, w: &PleW, hist: &mut Option<Tensor>) -> Tensor {
+        let (t, hcd) = (normalized.shape[0], self.cfg.hc * self.cfg.d);
+        let p = self.cfg.ple.as_ref().expect("ple");
         // out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation], dilation = the n-gram size. The
         // rows of earlier calls are prepended, so a chunked prefill equals a single one.
         let (kern, dil) = (p.conv_kernel, p.ngram);
-        let hist = (kern - 1) * dil;
-        let full = match cache.ple_hist.take() {
-            Some(h) => h.cat(&normalized, 0),
-            None => Tensor::zeros(&self.ctx, &[hist, hc * d]).cat(&normalized, 0),
+        let n_hist = (kern - 1) * dil;
+        let full = match hist.take() {
+            Some(h) => h.cat(normalized, 0),
+            None => Tensor::zeros(&self.ctx, &[n_hist, hcd]).cat(normalized, 0),
         };
         let mut conv: Option<Tensor> = None;
         for (k, tap) in w.taps.iter().enumerate() {
             let term = full.narrow(0, k * dil, t).mul(tap);
             conv = Some(match conv { Some(a) => a.add(&term), None => term });
         }
-        cache.ple_hist = Some(full.narrow(0, t, hist).contiguous());
-        let conv = conv.expect("kernel").silu();
+        *hist = Some(full.narrow(0, t, n_hist).contiguous());
+        conv.expect("kernel")
+    }
+
+    /// The per-layer embedding block: a gated value on every stream, plus a dilated depthwise
+    /// causal conv over the gated value's history.
+    fn ple(&self, x: &Tensor, emb: &Tensor, w: &PleW, cache: &mut Cache) -> Tensor {
+        let p = self.cfg.ple.as_ref().expect("ple");
+        let (gated, normalized) = self.ple_gated(x, emb, w);
+        let conv = self.ple_conv(&normalized, w, &mut cache.ple_hist).silu();
         trace("ple_conv_out", p.layer, &conv);
         x.add(&gated.add(&conv))
     }
@@ -1096,6 +1202,47 @@ impl Qwen4Exp {
     /// Rows per pass of [`Self::forward_hidden_cached`].
     pub const MAX_ROWS: usize = 1024;
 
+    /// **Batched decode**: advance several independent sequences by one token each in one pass.
+    /// `tokens[i]` is the next token of `caches[i]`; row `i` of the result (`[N, n_vocab]`) is that
+    /// sequence's logits. Each sequence must have been fed its prompt through its own cache.
+    ///
+    /// What is one per sequence stays with its sequence: the delta-net state and conv window
+    /// (`gdn_batch`), the attention cells, position and selector blocks (`attn_batch`), the
+    /// per-layer embedding's token history and conv window. Everything else (the stream mixers,
+    /// the projections, the experts, the output head) is per-row arithmetic and runs once over all
+    /// rows. `examples/batched_decode_qwen4exp.rs` checks every sequence of a batch against the
+    /// same sequence decoded alone.
+    pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
+        let (n, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
+        assert_eq!(n, caches.len(), "forward_batch needs exactly one token per sequence");
+        assert!(n > 0, "forward_batch needs at least one sequence");
+        let ple_emb = self.cfg.ple.as_ref().map(|_| {
+            Self::stack_rows(tokens.iter().zip(caches.iter_mut())
+                .map(|(&t, c)| self.ple_embed(&[t], c).unwrap_or_else(|e| panic!("qwen4exp: {e}"))).collect())
+        });
+        let mut x = self.embed(tokens).reshape(&[n, 1, d]).broadcast_to(&[n, hc, d]).contiguous().reshape(&[n, hc * d]);
+        for (il, l) in self.layers.iter().enumerate() {
+            if let (Some(w), Some(e)) = (&l.ple, &ple_emb) {
+                let (gated, normalized) = self.ple_gated(&x, e, w);
+                let conv = Self::stack_rows(caches.iter_mut().enumerate()
+                    .map(|(i, c)| self.ple_conv(&normalized.narrow(0, i, 1).contiguous(), w, &mut c.ple_hist)).collect());
+                x = x.add(&gated.add(&conv.silu()));
+            }
+            let (h, inj) = self.hc_mix(&x, &l.hc_attn, il);
+            let y = match &l.mixer {
+                Mixer::Gdn(w) => self.gdn_batch(&h, w, caches, il),
+                Mixer::Attn(w) => self.attn_batch(&h, w, caches, il),
+            };
+            x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+            let (h, inj) = self.hc_mix(&x, &l.hc_ffn, il);
+            let y = self.moe(&h, &l.ffn, il, None);
+            x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+        }
+        // After the blocks: attention reads `pos` as the position of the token being fed.
+        for c in caches.iter_mut() { c.pos += 1; }
+        self.logits(&self.hc_mix(&x, &self.head_hc, self.cfg.n_layer).0)
+    }
+
     fn forward_rows(&self, tokens: &[u32], cache: &mut Cache) -> Tensor {
         let (t, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
         assert!(t > 0, "qwen4exp forward needs at least one token");
@@ -1119,7 +1266,7 @@ impl Qwen4Exp {
             x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
             trace("hc_combine", il, &x);
             let (h, inj) = self.hc_mix(&x, &l.hc_ffn, il);
-            let y = self.moe(&h, &l.ffn, il, pos);
+            let y = self.moe(&h, &l.ffn, il, Some(pos));
             trace("ffn_out", il, &y);
             x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
             trace("l_last", il, &x);
