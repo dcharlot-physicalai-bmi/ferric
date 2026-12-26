@@ -2587,7 +2587,7 @@ impl Tensor {
         let src = MATMUL_Q4_K_SWIGLU_ID_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
         run(&self.ctx, &src, "matmul_q4_k_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2607,7 +2607,7 @@ impl Tensor {
         let src = MATMUL_Q6_K_ID_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
         run(&self.ctx, &src, "matmul_q6_k_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![k, out_pe])
     }
 
@@ -2629,7 +2629,7 @@ impl Tensor {
         let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
         run(&self.ctx, &src, "matmul_q6_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
     /// `matmul_q8_0_id_wsum` for a **Q5_0** expert down slab.
@@ -2653,7 +2653,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         run(&self.ctx, MATMUL_Q5_0_ID_WSUM_WGSL, "matmul_q5_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &u32buf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32])], grid);
+              &u32buf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -2680,7 +2680,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         run(&self.ctx, MATMUL_Q5_0_RELU2_ID_WGSL, "matmul_q5_0_relu2_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &u32buf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32])], grid);
+              &u32buf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2697,7 +2697,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         run(&self.ctx, MATMUL_Q8_0_SWIGLU_ID_WGSL, "matmul_q8_0_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2714,7 +2714,7 @@ impl Tensor {
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         run(&self.ctx, MATMUL_Q8_0_ID_WSUM_WGSL, "matmul_q8_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -2732,7 +2732,7 @@ impl Tensor {
         let src = MATMUL_Q4_K_ID_WSUM_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
         run(&self.ctx, &src, "matmul_q4_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -5884,6 +5884,8 @@ mod format_reachability {
         (43, "STQ1_0"),
         (16, "IQ2_XXS"),
         (18, "IQ3_XXS"),
+        (17, "IQ2_XS"), (19, "IQ1_S"), (21, "IQ3_S"), (22, "IQ2_S"), (29, "IQ1_M"),   // raw-block kernels, iq_raw.rs
+        (40, "NVFP4"),
     ];
 
     /// Types the loader decodes to f32 and runs dense, each with the reason. Must NOT be in
@@ -6028,6 +6030,78 @@ mod format_reachability {
         }
         assert_eq!(checked, PACKED.len(), "not every packed format was exercised");
         eprintln!("real-path check: {checked} packed formats built a non-Dense shard on a live GPU");
+    }
+}
+
+/// **An expert kernel must give the same rows whether a prompt goes in whole or in pieces.**
+///
+/// These kernels lay their outputs on a 2-D grid of 64-wide workgroups, 32,768 to a row, and turn
+/// `gid` back into an index with the row's width in INVOCATIONS. They were handed its width in
+/// WORKGROUPS, 64 times too small, so from the 2,097,153rd output on, results landed on top of
+/// earlier ones and the tail kept whatever the buffer held. Nothing failed: a prompt of more than 512
+/// rows at 8 experts of width 512 came out finite and wrong. Every other test of theirs is one grid
+/// row high, where the width is never used. The two pieces here are each under that size.
+#[cfg(test)]
+mod expert_grid_tests {
+    use super::*;
+
+    /// Blocks of `size` bytes with pseudo-random contents and a sane f16 scale at each of `halves`.
+    fn blocks(n: usize, size: usize, halves: &[usize], seed: u32) -> Vec<u8> {
+        let mut s = seed;
+        let mut raw: Vec<u8> = (0..n * size).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 16) as u8 }).collect();
+        for b in raw.chunks_exact_mut(size) { for &h in halves { b[h..h + 2].copy_from_slice(&0x1c00u16.to_le_bytes()); } }
+        raw
+    }
+
+    fn check(name: &str, t: usize, x: &Tensor, selw: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Tensor) {
+        let host = |x: &Tensor| pollster::block_on(x.contiguous().to_vec());
+        let part = |x: &Tensor, a: usize, n: usize| x.narrow(0, a, n).contiguous();
+        let whole = host(&f(x, selw));
+        assert!(whole.len() > 32768 * 64, "{name}: {} outputs fit one grid row and test nothing", whole.len());
+        let cut = t / 2;
+        let mut pieces = host(&f(&part(x, 0, cut), &part(selw, 0, cut)));
+        pieces.extend(host(&f(&part(x, cut, t - cut), &part(selw, cut, t - cut))));
+        assert!(pieces.iter().all(|v| v.is_finite()) && pieces[pieces.len() - 64..].iter().any(|&v| v != 0.0), "{name}: nothing to compare");
+        let bad = whole.iter().zip(&pieces).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(bad, 0, "{name}: {bad} of {} outputs differ between the whole prompt and its two halves", whole.len());
+    }
+
+    #[test]
+    fn a_long_prompt_gives_the_rows_its_halves_give() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else { eprintln!("SKIPPED expert_grid: no GPU"); return };
+        let ctx = Arc::new(ctx);
+        let (n_exp, inn) = (9usize, 256usize);
+        let input = |shape: &[usize]| {
+            let n = shape.iter().product::<usize>();
+            Tensor::from_vec(&ctx, &(0..n).map(|i| ((i * 37 % 1009) as f32 - 504.0) / 700.0).collect::<Vec<f32>>(), shape)
+        };
+        let chosen = |t: usize, k: usize| {
+            let v: Vec<f32> = (0..t).flat_map(|r| (0..k).map(move |s| 0.1 + 0.05 * ((r + s) % 7) as f32)
+                .chain((0..k).map(move |s| ((r * 5 + s) % n_exp) as f32))).collect();
+            Tensor::from_vec(&ctx, &v, &[t, 2 * k])
+        };
+
+        // gate|up: [T, in] -> [T, k, eff]
+        let (t, k, eff) = (520usize, 8usize, 512usize);
+        let (x, sw, rows) = (input(&[t, inn]), chosen(t, k), n_exp * 2 * eff);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[140, 142], 1), rows, inn);
+        check("q4_k_swiglu_id", t, &x, &sw, |x, s| x.matmul_q4_k_swiglu_id(&w, s, k, eff));
+        let w = Q8_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 34, &[0], 2), rows, inn);
+        check("q8_0_swiglu_id", t, &x, &sw, |x, s| x.matmul_q8_0_swiglu_id(&w, s, k, eff));
+        let w = Q5_0Weights::from_bytes(&ctx, &blocks(n_exp * eff * inn / 32, 22, &[0], 3), n_exp * eff, inn);
+        check("q5_0_relu2_id", t, &x, &sw, |x, s| x.matmul_q5_0_relu2_id(&w, s, k, eff));
+
+        // down with the weighted sum: [T, k, in] -> [T, out]
+        let (t, k, out) = (1030usize, 2usize, 2048usize);
+        let (x, sw, rows) = (input(&[t, k, inn]), chosen(t, k), n_exp * out);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[140, 142], 4), rows, inn);
+        check("q4_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q4_k_id_wsum(&w, s, out));
+        let w = Q6_KWeights::from_bytes(&ctx, &blocks(rows, 210, &[208], 5), rows, inn);
+        check("q6_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q6_k_id_wsum(&w, s, out));
+        let w = Q8_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 34, &[0], 6), rows, inn);
+        check("q8_0_id_wsum", t, &x, &sw, |x, s| x.matmul_q8_0_id_wsum(&w, s, out));
+        let w = Q5_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 22, &[0], 7), rows, inn);
+        check("q5_0_id_wsum", t, &x, &sw, |x, s| x.matmul_q5_0_id_wsum(&w, s, out));
     }
 }
 
