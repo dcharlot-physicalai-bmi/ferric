@@ -36,10 +36,12 @@
 //! of `compress_ratio` (4) in sequence order; each complete block has one pooled key (the mean of
 //! its members' raw selector keys, RMS-normed, rotated to the first member's position); a query
 //! scores the blocks that end at or before it with `sum_heads relu(q_h . key) / sqrt(dim)` and
-//! keeps the best `top_k / ratio` (512), plus the cells of its own incomplete block. Scores tie
-//! often (exact zeros), and the reference's two backends break ties differently: its GPU top-k
-//! keeps the lowest-indexed tied blocks, its CPU top-k whatever `std::partial_sort`'s heap leaves.
-//! This runtime follows the GPU rule (`top_k_lowest_ties`). **Until a
+//! keeps the best `top_k / ratio` (512), plus the cells of its own incomplete block. Scores can
+//! tie (a score is a sum of rectified dot products), and the reference's two backends break ties
+//! differently: its GPU top-k keeps the lowest-indexed tied blocks, its CPU top-k whatever
+//! `std::partial_sort`'s heap leaves. This runtime follows the GPU rule (`top_k_lowest_ties`),
+//! taken from reading that kernel: in the one long comparison run (7,450 selections) no tie fell
+//! on the cut, so the rule itself has not been exercised against the reference. **Until a
 //! sequence holds more than 512 complete blocks before a query (2,052 tokens) every visible block
 //! is kept and the result is plain causal attention**; this file takes the dense kernels then.
 //! Past that point the selection runs on the host and attention takes an explicit mask.
@@ -403,9 +405,9 @@ pub fn top_k_lowest_ties(score: &[f32], k: usize) -> Vec<usize> {
 /// C++ library the reference was built with runs it (Apple's libc++, clang 21), returning which
 /// indices end up kept.
 ///
-/// The reference picks its selector blocks with exactly this call, and block scores tie often (a
-/// score is a sum of rectified dot products, so exact zeros are common). Which of several tied
-/// blocks is kept is decided by where the library's heap happens to hold them, so selecting the
+/// The reference's CPU backend picks its selector blocks with exactly this call, and block scores
+/// can tie (a score is a sum of rectified dot products, so exact zeros are possible). Which of
+/// several tied blocks is kept is decided by where the library's heap happens to hold them, so selecting the
 /// same blocks takes the same walk, not just the same ordering: `make_heap` over the first `k`
 /// (for arithmetic elements this library sifts down an odd-length prefix assuming two children,
 /// then sifts the last element up), then every later element that compares greater than the

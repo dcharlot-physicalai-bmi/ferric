@@ -505,7 +505,9 @@ pub const REGISTRY: &[Arch] = &[
                   |logit diff| 2.3e-3, 2.4e-3, 3.5e-2, 2.9e-2 on logits up to 30, median row \
                   1.1e-3..2.6e-3, top token equal on all 36/76/535/796 rows, greedy ids identical; \
                   one-token decode vs prefill within 7.0e-4. The long prompt drops selector blocks \
-                  from position 2,051. Routing for itself, ferric's greedy ids still equal the \
+                  from position 2,051 (7,450 selections, 15% of the scored blocks dropped; none \
+                  had a tie on the cut, so the tie rule is from reading the reference's GPU kernel \
+                  and is NOT covered by the comparison). Routing for itself, ferric's greedy ids still equal the \
                   reference's on all four, with logits drifting by ~1 as the reference's own \
                   batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
                   llama-tokenize; chat ids equal to the reference server's on two conversations. \
