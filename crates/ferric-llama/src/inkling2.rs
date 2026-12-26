@@ -221,7 +221,7 @@ pub struct Inkling2 {
     embd_ty: u32,
     embd_raw: Vec<u8>,
     /// The device path, or `None` on the host path.
-    dev: Option<dev::Dev>,
+    dev: Option<Box<dev::Dev>>,
     /// Routing decisions recorded or imposed (see [`Routes`]).
     routes: Option<Routes>,
     /// Imitate what ggml's CPU backend does to activations before a matmul (Q8_0 blocks for Q8_0 and
@@ -851,7 +851,7 @@ impl Inkling2 {
                     l.router.w = Vec::new();
                     if let Some((k, v)) = &mut l.conv_proj { (k.w, v.w) = (Vec::new(), Vec::new()); }
                 }
-                Some(dv)
+                Some(Box::new(dv))
             }
             None => None,
         };
