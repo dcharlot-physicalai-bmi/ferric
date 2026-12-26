@@ -10,10 +10,12 @@
 //! submission is predicted to pass half of it is not started.
 //!   --separate  every dispatch its own submission: which kernel is it?
 //!   --last      head only the last row, where the runtime can (what a server does)
-//!   --compare N instead: the same prompts timed without waiting for each submission, three ways: bounded (the
-//!               default outside Metal), unbounded (only up to N rows: choose N so that nothing long is run),
-//!               and bounded with every weight matmul on the `splitk` kernels; with the logits of the last two
-//!               compared to the first's
+//!   --compare   instead: the same prompts timed without waiting for each submission, three ways: bounded (the
+//!               default outside Metal), unbounded, and bounded with every weight matmul on the `splitk`
+//!               kernels; with the logits of the last two compared to the first's. The unbounded way is tried
+//!               only where the WHOLE bounded prompt took under half the limit, so that no part of it can
+//!               pass the limit. (It once took a row count from the command line instead, and 3 rows of a
+//!               27B, 2.4 s in one submission, reset a card.)
 use ferric_core::Context;
 use ferric_gguf::{GgufFile, Meta};
 use ferric_llama::{qwen3, qwen35, qwen4exp};
@@ -49,7 +51,7 @@ fn main() {
         };
         pollster::block_on(out.to_vec())
     };
-    if let Some(upto) = opt("--compare").map(|x| x.parse::<usize>().unwrap()) {
+    if has("--compare") {
         let nv = match g.metadata.get("tokenizer.ggml.tokens") { Some(Meta::Arr(a)) => a.len(), _ => panic!("no vocabulary") };
         for &n in &rows {
             let ids: Vec<u32> = (0..n as u32).map(|i| 1000 + i * 37 % 5000).collect();
@@ -65,7 +67,7 @@ fn main() {
             };
             let (v, t) = timed();
             println!("{n} rows: bounded {t:.3}s");
-            if n <= upto {
+            if t * 1000.0 < limit / 2.0 {
                 ferric_tensor::set_submission_budget_ms(Some(0.0));
                 let (u, tu) = timed();
                 ferric_tensor::set_submission_budget_ms(None);

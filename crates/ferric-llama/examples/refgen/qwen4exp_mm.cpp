@@ -18,6 +18,10 @@
 //   <prefix>.routes with QWEN4_ROUTES=1: the experts every block chose for every cell, in the format
 //                   of ferric's FERRIC_Q4_ROUTES
 //
+// With "-" for the projector the triples become prefixes alone: ids, positions and rows are read from
+// <prefix>.ids, .pos and .rows, whoever wrote them, and only the language side runs. So the two halves
+// can be on different machines, and two runtimes can be given the same rows.
+//
 // Text is fed one token per micro-batch and a picture as one, because the n-gram hash of a picture
 // that is split over micro-batches takes the TEXT before the picture as the predecessors of each
 // later micro-batch's first two tokens (llama_kv_cache::get_prev_tokens subtracts from a position
@@ -160,6 +164,22 @@ static Case encode(mtmd_context * vis, llama_token pad, int n_embd, const char *
     return k;
 }
 
+static Case from_files(llama_token pad, int n_embd, const char * prefix) {
+    Case k;
+    k.prefix = prefix;
+    const auto text = [&](const char * ext) { std::vector<unsigned char> b = slurp((k.prefix + ext).c_str()); return std::string(b.begin(), b.end()); };
+    const std::string ids = text(".ids"), pos = text(".pos");
+    for (size_t p = 0; p < ids.size(); ) { k.ids.push_back(atoi(ids.c_str() + p)); p = ids.find(',', p); if (p == std::string::npos) break; p++; }
+    for (const char * p = pos.c_str(); *p; ) { char * e; const long v = strtol(p, &e, 10); if (e == p) break; k.pos.push_back((int) v); p = e; }
+    for (int i = 0; i < (int) k.ids.size(); i++) if (k.ids[i] == pad) { if (k.img_at < 0) k.img_at = i; k.n_img++; }
+    const std::vector<unsigned char> b = slurp((k.prefix + ".rows").c_str());
+    k.rows.resize(b.size() / sizeof(float));
+    memcpy(k.rows.data(), b.data(), k.rows.size() * sizeof(float));
+    if (k.pos.size() != 3 * k.ids.size() || k.img_at < 0 || k.rows.size() != (size_t) k.n_img * n_embd) { fprintf(stderr, "%s: %zu ids, %zu positions, %d picture tokens and %zu values do not fit together\n", prefix, k.ids.size(), k.pos.size() / 3, k.n_img, k.rows.size()); exit(2); }
+    k.n_past = k.pos[k.pos.size() - 3] + 1; // the last id is text
+    return k;
+}
+
 int main(int argc, char ** argv) {
     int gen = 0; bool tower_only = false;
     std::vector<const char *> a;
@@ -168,7 +188,8 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--tower-only")) tower_only = true;
         else a.push_back(argv[i]);
     }
-    if (a.size() < 5 || (a.size() - 2) % 3) { fprintf(stderr, "usage: %s model mmproj [--gen N] [--tower-only] picture.ppm prompt.txt prefix [...]\n", argv[0]); return 1; }
+    const bool files = a.size() > 1 && !strcmp(a[1], "-");
+    if (files ? a.size() < 3 : a.size() < 5 || (a.size() - 2) % 3) { fprintf(stderr, "usage: %s model mmproj [--gen N] [--tower-only] picture.ppm prompt.txt prefix [...]\n", argv[0]); return 1; }
     const auto env = [](const char * k, int d) { const char * v = getenv(k); return v ? atoi(v) : d; };
 
     llama_backend_init();
@@ -178,27 +199,29 @@ int main(int argc, char ** argv) {
     llama_model * model = llama_model_load_from_file(a[0], mp);
     if (!model) { fprintf(stderr, "load failed\n"); return 2; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    auto vp = mtmd_context_params_default();
-    vp.use_gpu = !getenv("QWEN4_MM_CPU");
-    vp.warmup = false;
-    vp.print_timings = false;
-    vp.n_threads = 12;
-    if (getenv("QWEN4_MM_NOFLASH")) vp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    vp.cb_eval = on_tower;
-    mtmd_context * vis = mtmd_init_from_file(a[1], model, vp);
-    if (!vis) { fprintf(stderr, "mmproj load failed\n"); return 2; }
     llama_token pad = LLAMA_TOKEN_NULL;
     { llama_token t[4]; if (llama_tokenize(vocab, "<|image_pad|>", 13, t, 4, false, true) == 1) pad = t[0]; }
 
     const int n_embd = llama_model_n_embd_inp(model);
     std::vector<Case> cases;
     int n_ids = 0, n_img = 0;
-    for (size_t i = 2; i < a.size(); i += 3) {
-        cases.push_back(encode(vis, pad, n_embd, a[i], a[i + 1], a[i + 2]));
-        n_ids = std::max(n_ids, (int) cases.back().ids.size()); n_img = std::max(n_img, cases.back().n_img);
+    if (files) {
+        for (size_t i = 2; i < a.size(); i++) cases.push_back(from_files(pad, n_embd, a[i]));
+    } else {
+        auto vp = mtmd_context_params_default();
+        vp.use_gpu = !getenv("QWEN4_MM_CPU");
+        vp.warmup = false;
+        vp.print_timings = false;
+        vp.n_threads = 12;
+        if (getenv("QWEN4_MM_NOFLASH")) vp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        vp.cb_eval = on_tower;
+        mtmd_context * vis = mtmd_init_from_file(a[1], model, vp);
+        if (!vis) { fprintf(stderr, "mmproj load failed\n"); return 2; }
+        for (size_t i = 2; i < a.size(); i += 3) cases.push_back(encode(vis, pad, n_embd, a[i], a[i + 1], a[i + 2]));
+        mtmd_free(vis);
+        if (tower_only) return 0;
     }
-    mtmd_free(vis);
-    if (tower_only) return 0;
+    for (const Case & k : cases) { n_ids = std::max(n_ids, (int) k.ids.size()); n_img = std::max(n_img, k.n_img); }
 
     auto cp = llama_context_default_params();
     cp.n_ctx = std::max(4096, n_ids + gen + 8);

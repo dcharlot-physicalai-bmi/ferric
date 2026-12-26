@@ -5,7 +5,10 @@
 //!
 //! `<prefix>.*` are the files examples/refgen/qwen4exp_mm.cpp wrote for the same picture (its header
 //! lists them). Options:
-//!   --tower-only        stop after the tower's rows
+//!   --tower-only        stop after the tower's rows; writes ferric's to <prefix>.own, and each control's
+//!                       to <prefix>.control-<name>. With `-` for the projector a later run reads those files
+//!                       instead of running the tower, so the two halves can be on different machines and
+//!                       only a few megabytes of rows travel
 //!   --positions-only    compare the rotary positions and nothing else: reads the model's header, opens no device
 //!   --control <a.ppm>   after each case, the SAME prompt with this picture in place of its own (it is
 //!                       preprocessed to the case's grid): how far the last row moves, and the answer.
@@ -33,7 +36,7 @@
 //! than one logit. The logit limits are the text comparison's (scripts/qwen4exp_compare.py).
 use ferric_core::Context;
 use ferric_gguf::GgufFile;
-use ferric_llama::qwen3vl_image::{patchify, plan, preprocess, PreprocCfg, KEYS_DEFAULT};
+use ferric_llama::qwen3vl_image::{patchify, preprocess, PreprocCfg, KEYS_DEFAULT};
 use ferric_llama::qwen3vl_vision::VisionTower;
 use ferric_llama::qwen4exp::{impose_routes, Cache, Cfg, Picture, Qwen4Exp};
 use ferric_tensor::image::{read_ppm, Rgb8};
@@ -93,6 +96,63 @@ fn logit_line(label: &str, got: &[Vec<f32>], want: &[f32], nv: usize, (start, n,
     (all[all.len() / 2], apart)
 }
 
+/// The tower's half: ferric's preprocessing and tower on every picture, against the reference's files, and the
+/// rows of every case and control written beside them.
+fn towers(ctx: &Arc<Context>, pos: &[String], controls: &[String], other: Option<&str>, bad: &mut Vec<String>, put: &dyn Fn(&str, &[f32]), control: &dyn Fn(&str, &str) -> String) {
+    let proj = GgufFile::open(&pos[1]).expect("open projector");
+    let pcfg = PreprocCfg::from_gguf(&proj.metadata).expect("projector constants");
+    let mut tower = VisionTower::load_gguf(ctx, &proj).expect("load tower");
+    println!("tower: {} blocks, hidden {}, {} heads, out {}, patch {}, budget {}..{} pixels", tower.cfg.depth, tower.cfg.hidden, tower.cfg.heads, tower.cfg.out_hidden, pcfg.patch, pcfg.min_pixels, pcfg.max_pixels);
+    let d = tower.cfg.out_hidden;
+    let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
+    let picture = |p: &str| -> Rgb8 { read_ppm(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"))).expect("P6") };
+    for c in pos[2..].as_chunks::<2>().0 {
+        let (img, pre) = (picture(&c[0]), &c[1]);
+        let (px, pl) = preprocess(&img, &pcfg, KEYS_DEFAULT).expect("preprocess");
+        println!("\n{} ({}x{}) -> {}x{}, {} tokens", c[0], img.w, img.h, pl.out_w, pl.out_h, pl.tokens(pcfg.merge));
+        let grid: Vec<usize> = std::fs::read_to_string(format!("{pre}.grid")).expect("grid").split_whitespace().map(|x| x.parse().unwrap()).collect();
+        assert_eq!([pl.grid_w / pcfg.merge, pl.grid_h / pcfg.merge], grid[..], "the two sides planned different grids");
+        // The reference's picture is planar; look every value of ferric's rows up in it.
+        let want = f32s(&format!("{pre}.px"));
+        assert_eq!(want.len(), 3 * pl.out_w * pl.out_h);
+        let planar = Rgb8 { w: pl.out_w, h: pl.out_h, px: (0..want.len()).map(|i| {
+            let (y, x, c) = (i / (pl.out_w * 3), (i / 3) % pl.out_w, i % 3);
+            ((want[(c * pl.out_h + y) * pl.out_w + x] * pcfg.std[c] + pcfg.mean[c]) * 255.0).round() as u8
+        }).collect() };
+        let refpx = patchify(&planar, &pl, &pcfg).expect("patchify");
+        let levels: Vec<f32> = px.iter().zip(&refpx).map(|(a, b)| ((a - b) * pcfg.std[0] * 255.0).abs()).collect();
+        let off = levels.iter().fold(0f32, |m, x| m.max(*x));
+        println!("  pixels: {} of {} values differ from the reference's, by at most {off:.2} levels of 255", levels.iter().filter(|x| **x > 0.01).count(), levels.len());
+        if off > 1.01 { bad.push(format!("{pre}: a pixel is off by {off:.1} levels")); }
+        let t = std::time::Instant::now();
+        let pxt = Tensor::from_vec(ctx, &px, &[pl.patches(), row_w]);
+        let exact = host(&tower.encode_patches(&pxt, pl.grid_h, pl.grid_w).expect("encode").0);
+        println!("  tower: {} patches in {:.2}s", pl.patches(), t.elapsed().as_secs_f64());
+        tower.merger_tanh = true;
+        let tanh = host(&tower.encode_patches(&pxt, pl.grid_h, pl.grid_w).expect("encode").0);
+        tower.merger_tanh = false;
+        let want = f32s(&format!("{pre}.rows"));
+        let rel = rows_line("ferric, tanh merger, vs reference", &tanh, &want, d);
+        if rel > 2e-2 { bad.push(format!("{pre}: tower rows {rel:.1e} from the reference's")); }
+        rows_line("ferric, exact merger, vs reference", &exact, &want, d);
+        if let Some(o) = other { rows_line("(second reference run vs reference)", &f32s(&format!("{pre}{o}.rows")), &want, d); }
+        let authors = format!("{pre}.authors");
+        if std::path::Path::new(&authors).exists() {
+            let a = f32s(&authors);
+            let rel = rows_line("ferric, exact merger, vs the authors' tower", &exact, &a, d);
+            if rel > 1e-3 { bad.push(format!("{pre}: tower rows {rel:.1e} from the authors'")); }
+            rows_line("(reference vs the authors' tower)", &want, &a, d);
+        }
+        put(&format!("{pre}.own"), &exact);
+        for q in controls {
+            // The other picture at this case's grid: same ids, same positions, only the rows differ.
+            let img = picture(q);
+            let px = patchify(&ferric_llama::qwen3vl_image::resize_rgb8_u8(&img, pl.out_h, pl.out_w, KEYS_DEFAULT), &pl, &pcfg).expect("patchify");
+            put(&control(pre, q), &host(&tower.encode_patches(&Tensor::from_vec(ctx, &px, &[pl.patches(), row_w]), pl.grid_h, pl.grid_w).expect("encode").0));
+        }
+    }
+}
+
 /// The verdict.
 fn finish(bad: &[String]) -> ! {
     for b in bad { println!("FAIL {b}"); }
@@ -137,54 +197,9 @@ fn main() {
     }
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("gpu"));
     println!("adapter: {} [{:?}]", ctx.adapter_name, ctx.backend);
-    let proj = GgufFile::open(&pos[1]).expect("open projector");
-    let pcfg = PreprocCfg::from_gguf(&proj.metadata).expect("projector constants");
-    let mut tower = VisionTower::load_gguf(&ctx, &proj).expect("load tower");
-    println!("tower: {} blocks, hidden {}, {} heads, out {}, patch {}, budget {}..{} pixels", tower.cfg.depth, tower.cfg.hidden, tower.cfg.heads, tower.cfg.out_hidden, pcfg.patch, pcfg.min_pixels, pcfg.max_pixels);
-    let d = tower.cfg.out_hidden;
-    let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
-
-    let picture = |p: &str| -> Rgb8 { read_ppm(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"))).expect("P6") };
-    let mut own: Vec<Vec<f32>> = Vec::new();
-    for c in pos[2..].as_chunks::<2>().0 {
-        let (img, pre) = (picture(&c[0]), &c[1]);
-        let (px, pl) = preprocess(&img, &pcfg, KEYS_DEFAULT).expect("preprocess");
-        println!("\n{} ({}x{}) -> {}x{}, {} tokens", c[0], img.w, img.h, pl.out_w, pl.out_h, pl.tokens(pcfg.merge));
-        let grid: Vec<usize> = std::fs::read_to_string(format!("{pre}.grid")).expect("grid").split_whitespace().map(|x| x.parse().unwrap()).collect();
-        assert_eq!([pl.grid_w / pcfg.merge, pl.grid_h / pcfg.merge], grid[..], "the two sides planned different grids");
-        // The reference's picture is planar; look every value of ferric's rows up in it.
-        let want = f32s(&format!("{pre}.px"));
-        assert_eq!(want.len(), 3 * pl.out_w * pl.out_h);
-        let planar = Rgb8 { w: pl.out_w, h: pl.out_h, px: (0..want.len()).map(|i| {
-            let (y, x, c) = (i / (pl.out_w * 3), (i / 3) % pl.out_w, i % 3);
-            ((want[(c * pl.out_h + y) * pl.out_w + x] * pcfg.std[c] + pcfg.mean[c]) * 255.0).round() as u8
-        }).collect() };
-        let refpx = patchify(&planar, &pl, &pcfg).expect("patchify");
-        let levels: Vec<f32> = px.iter().zip(&refpx).map(|(a, b)| ((a - b) * pcfg.std[0] * 255.0).abs()).collect();
-        let off = levels.iter().fold(0f32, |m, x| m.max(*x));
-        println!("  pixels: {} of {} values differ from the reference's, by at most {off:.2} levels of 255", levels.iter().filter(|x| **x > 0.01).count(), levels.len());
-        if off > 1.01 { bad.push(format!("{pre}: a pixel is off by {off:.1} levels")); }
-        let t = std::time::Instant::now();
-        let pxt = Tensor::from_vec(&ctx, &px, &[pl.patches(), row_w]);
-        let exact = host(&tower.encode_patches(&pxt, pl.grid_h, pl.grid_w).expect("encode").0);
-        println!("  tower: {} patches in {:.2}s", pl.patches(), t.elapsed().as_secs_f64());
-        tower.merger_tanh = true;
-        let tanh = host(&tower.encode_patches(&pxt, pl.grid_h, pl.grid_w).expect("encode").0);
-        tower.merger_tanh = false;
-        let want = f32s(&format!("{pre}.rows"));
-        let rel = rows_line("ferric, tanh merger, vs reference", &tanh, &want, d);
-        if rel > 2e-2 { bad.push(format!("{pre}: tower rows {rel:.1e} from the reference's")); }
-        rows_line("ferric, exact merger, vs reference", &exact, &want, d);
-        if let Some(o) = &other { rows_line("(second reference run vs reference)", &f32s(&format!("{pre}{o}.rows")), &want, d); }
-        let authors = format!("{pre}.authors");
-        if std::path::Path::new(&authors).exists() {
-            let a = f32s(&authors);
-            let rel = rows_line("ferric, exact merger, vs the authors' tower", &exact, &a, d);
-            if rel > 1e-3 { bad.push(format!("{pre}: tower rows {rel:.1e} from the authors'")); }
-            rows_line("(reference vs the authors' tower)", &want, &a, d);
-        }
-        own.push(exact);
-    }
+    let put = |path: &str, v: &[f32]| std::fs::write(path, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let control = |pre: &str, q: &str| format!("{pre}.control-{}", std::path::Path::new(q).file_stem().expect("a file name").to_string_lossy());
+    if pos[1] != "-" { towers(&ctx, &pos, &controls, other.as_deref(), &mut bad, &put, &control); }
     if tower_only { finish(&bad); }
 
     let g = GgufFile::open(&pos[0]).expect("open model");
@@ -193,7 +208,7 @@ fn main() {
     eprintln!("model loaded in {:.1}s", t.elapsed().as_secs_f64());
     let toks: Vec<String> = match g.metadata.get("tokenizer.ggml.tokens") { Some(ferric_gguf::Meta::Arr(a)) => a.iter().map(|m| if let ferric_gguf::Meta::Str(s) = m { s.clone() } else { String::new() }).collect(), _ => Vec::new() };
     let say = |ids: &[u32]| ids.iter().map(|&t| toks[t as usize].replace('Ġ', " ").replace('Ċ', "\\n")).collect::<String>();
-    let nv = m.cfg.n_vocab;
+    let (nv, d) = (m.cfg.n_vocab, m.cfg.d);
     // The prompt in one call, then greedy steps; every row.
     let run = |prompt: &[u32], rows: &[f32], start: usize, (lines, cols): (usize, usize), n_gen: usize| -> (Vec<Vec<f32>>, Vec<u32>) {
         let mut cache = Cache::new(&m.cfg);
@@ -213,7 +228,7 @@ fn main() {
         }
         (out, got)
     };
-    for (k, c) in pos[2..].as_chunks::<2>().0.iter().enumerate() {
+    for c in pos[2..].as_chunks::<2>().0 {
         let pre = &c[1];
         let prompt = ids(&format!("{pre}.ids"));
         let want = f32s(&format!("{pre}.bin"));
@@ -230,7 +245,7 @@ fn main() {
         let have = std::path::Path::new(&routes).exists();
         impose_routes(have.then_some(routes.as_str()));
         let how = if have { "its routing imposed" } else { "own routing" };
-        let refrows = f32s(&format!("{pre}.rows"));
+        let (refrows, own) = (f32s(&format!("{pre}.rows")), f32s(&format!("{pre}.own")));
         let same = |g: &[u32]| match g.iter().zip(&gen_ref).position(|(a, b)| a != b) { None => "identical ids".to_string(), Some(i) => format!("same for {i} ids, then {:?} for {:?}", say(&g[i..=i]), say(&gen_ref[i..=i])) };
         let cut = |rows: Vec<Vec<f32>>, g: &[u32]| -> Vec<Vec<f32>> {
             // a greedy row is comparable only while both runs were fed the same ids
@@ -246,7 +261,7 @@ fn main() {
         if !apart.is_empty() { bad.push(format!("{pre}: top tokens differ beyond the runs' difference at rows {apart:?}")); }
         if g1 != gen_ref { bad.push(format!("{pre}: greedy ids differ")); }
         println!("  answer: {:?}  ({})", say(&g1), same(&g1));
-        let (rows, g2) = run(&prompt, &own[k], start, (lines, cols), gen_ref.len());
+        let (rows, g2) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
         let base = rows[prompt.len() - 1].clone();
         logit_line(&format!("ferric's own rows, {how}"), &cut(rows, &g2), &want, nv, at);
         println!("  answer: {:?}  ({})", say(&g2), same(&g2));
@@ -257,21 +272,12 @@ fn main() {
         }
         impose_routes(None);
         if free && have {
-            let (rows, g) = run(&prompt, &own[k], start, (lines, cols), gen_ref.len());
+            let (rows, g) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
             logit_line("ferric's own rows and routing", &cut(rows, &g), &want, nv, at);
             println!("  answer: {:?}  ({})", say(&g), same(&g));
         }
         for q in &controls {
-            // The other picture at this case's grid: same ids, same positions, only the rows differ.
-            let img = picture(q);
-            let mut fixed = pcfg.clone();
-            let own_px = lines * cols * pcfg.factor() * pcfg.factor();
-            (fixed.min_pixels, fixed.max_pixels) = (own_px, own_px);
-            let mut pl = plan(img.h, img.w, &fixed).expect("plan");
-            (pl.grid_w, pl.grid_h) = (cols * pcfg.merge, lines * pcfg.merge);
-            (pl.out_w, pl.out_h) = (pl.grid_w * pcfg.patch, pl.grid_h * pcfg.patch);
-            let px = patchify(&ferric_llama::qwen3vl_image::resize_rgb8_u8(&img, pl.out_h, pl.out_w, KEYS_DEFAULT), &pl, &pcfg).expect("patchify");
-            let r = host(&tower.encode_patches(&Tensor::from_vec(&ctx, &px, &[pl.patches(), row_w]), pl.grid_h, pl.grid_w).expect("encode").0);
+            let r = f32s(&control(pre, q));
             let (rows, g) = run(&prompt, &r, start, (lines, cols), gen_ref.len());
             let by = max_diff(&rows[prompt.len() - 1], &base);
             println!("  CONTROL {q}: last prompt row moves by {by:.2}; answer: {:?}", say(&g));
