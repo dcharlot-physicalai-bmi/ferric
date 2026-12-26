@@ -63,6 +63,9 @@ pub(crate) fn working(n: usize) -> usize {
     n.min(4096)
 }
 
+/// `bytes` of weights that a loader reads from the file straight into device memory (`dtype::q4x::Loader`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_straight(bytes: u64) { with(|m| m.copied += bytes); }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn left_in_file(bytes: u64) { with(|m| { m.filed += bytes; m.largest = m.largest.max(bytes); }); }
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,8 +84,9 @@ mod tests {
             assert_eq!(first_page(&[0f32; 5000]).len(), 4096);
             assert_eq!((working(10), working(10_000)), (10, 4096));
             left_in_file(30); left_in_file(20); is_an_expert(20);
+            read_straight(7);
         });
-        assert_eq!(made, Made { copied: 40 + 20_000 + 40_040, filed: 50, filed_chosen: 20, largest: 30 });
+        assert_eq!(made, Made { copied: 40 + 20_000 + 40_040 + 7, filed: 50, filed_chosen: 20, largest: 30 });
         assert!(!on());
         assert!(std::panic::catch_unwind(|| survey(|| panic!("a loader that refuses its file"))).is_err());
         assert!(!on(), "a loader's panic ends the survey too");

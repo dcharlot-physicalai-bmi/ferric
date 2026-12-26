@@ -2,13 +2,15 @@
 //! (`dumplogits`, built from llama.cpp): float32, `n_vocab` per row, one row per prompt position,
 //! then one row per greedy step.
 //!
-//!   qwen4exp_logits <model-00001-of-0000N.gguf> <id,id,...|@file> <out.bin> [--gen N] [--step] [--chunk N] [--tail K] [--from K]
+//!   qwen4exp_logits <model-00001-of-0000N.gguf> <id,id,...|@file> <out.bin> [--gen N] [--step] [--chunk N] [--tail K] [--from K] [--against dump.bin]
 //!
 //! `--step` feeds the prompt one token at a time (the cached decode path) instead of one prefill;
 //! `--chunk N` feeds it N tokens at a time (a prefill against a filled cache), and `--tail K`
 //! then feeds the last K ids singly. `--from K` writes
 //! only the prompt rows from position K on (a long prompt's dump is otherwise gigabytes); the
-//! greedy rows are always written.
+//! greedy rows are always written. `--against` compares every row written with the same row of an earlier dump
+//! (two ways through the model on one file) and prints the largest and the median difference; when the greedy ids
+//! part, the rows after that are left out.
 use ferric_core::Context;
 use ferric_gguf::GgufFile;
 use ferric_llama::qwen4exp::{Cache, Qwen4Exp};
@@ -19,7 +21,7 @@ fn main() {
     if a.len() < 4 { eprintln!("usage: {} model ids|@file out.bin [--gen N] [--step] [--chunk N] [--tail K] [--from K]", a[0]); std::process::exit(2); }
     let id_text = match a[2].strip_prefix('@') { Some(p) => std::fs::read_to_string(p).expect("ids file"), None => a[2].clone() };
     let ids: Vec<u32> = id_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.parse().expect("id")).collect();
-    let (mut n_gen, mut chunk, mut from, mut tail) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_gen, mut chunk, mut from, mut tail, mut against) = (0usize, 0usize, 0usize, 0usize, None);
     let mut i = 4;
     while i < a.len() {
         match a[i].as_str() {
@@ -27,6 +29,7 @@ fn main() {
             "--step" => chunk = 1,
             "--chunk" => { i += 1; chunk = a[i].parse().unwrap(); }
             "--from" => { i += 1; from = a[i].parse().unwrap(); }
+            "--against" => { i += 1; against = Some(a[i].clone()); }
             "--tail" => { i += 1; tail = a[i].parse().unwrap(); }
             o => panic!("unknown {o}"),
         }
@@ -40,7 +43,23 @@ fn main() {
     let nv = m.cfg.n_vocab;
     let mut cache = Cache::new(&m.cfg);
     let mut f = std::io::BufWriter::new(std::fs::File::create(&a[3]).expect("out"));
-    let mut put = |v: &[f32]| { for x in v { f.write_all(&x.to_le_bytes()).unwrap(); } };
+    let mut old = against.map(|p| std::io::BufReader::new(std::fs::File::open(p).expect("the dump to compare with")));
+    // per row: largest difference, whether every bit is equal, whether the top token is
+    let mut diffs: Vec<(f32, bool, bool)> = Vec::new();
+    let mut put = |v: &[f32]| {
+        for x in v { f.write_all(&x.to_le_bytes()).unwrap(); }
+        for row in v.chunks_exact(nv) {
+            let Some(r) = &mut old else { return };
+            let mut b = vec![0u8; 4 * nv];
+            if std::io::Read::read_exact(r, &mut b).is_err() { old = None; return; }
+            let o: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let top = |v: &[f32]| (0..nv).fold(0, |b, j| if v[j] > v[b] { j } else { b });
+            let same = top(row) == top(&o);
+            diffs.push((row.iter().zip(&o).fold(0f32, |m, (a, b)| m.max((a - b).abs())), row.iter().zip(&o).all(|(a, b)| a.to_bits() == b.to_bits()), same));
+            // from the prompt's last row on, another top token means other tokens are fed
+            if !same && diffs.len() >= ids.len() - from.min(ids.len() - 1) { old = None; }
+        }
+    };
     let mut last: Vec<f32> = Vec::new();
     let step = if chunk == 0 { ids.len() } else { chunk };
     let t1 = std::time::Instant::now();
@@ -72,6 +91,12 @@ fn main() {
         put(&last);
     }
     if n_gen > 1 { eprintln!("{} decode steps in {:.1}s", n_gen - 1, t2.elapsed().as_secs_f64()); }
+    if !diffs.is_empty() {
+        let mut d: Vec<f32> = diffs.iter().map(|x| x.0).collect();
+        d.sort_by(f32::total_cmp);
+        println!("against the dump: {} rows, |logit difference| median {:.1e}, max {:.1e}; {} rows bit for bit, same top token {}",
+                 d.len(), d[d.len() / 2], d[d.len() - 1], diffs.iter().filter(|x| x.1).count(), diffs.iter().filter(|x| x.2).count());
+    }
     let st = m.selector_stats();
     if st.queries > 0 {
         eprintln!("selector: {} queries past the budget, {} of {} scored blocks dropped, {} queries with a tie at the cut",

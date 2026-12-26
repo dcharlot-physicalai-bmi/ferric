@@ -619,6 +619,17 @@ pub fn set_file_weights(mode: &str) {
     FILE_MODE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a model loaded now would be read from its file as it runs: the mode is on, and either this fabric reads the
+/// file's pages where they lie or what is held of them is bounded (`FERRIC_FILE_BUDGET_MB`). Otherwise the mode only
+/// changes how the one copy is made.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stays_in_file(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
+    file_weights() && (ferric_tensor::filew::bounded()
+        || g.tensor_file_range("token_embd.weight").and_then(|(p, _, _)| file_map(p)).is_some_and(|m| ferric_tensor::filew::adopts(ctx, &m)))
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn stays_in_file(_ctx: &Arc<Context>, _g: &impl GgufSource) -> bool { false }
+
 /// Whether `name` can be served from the file itself: the mode is on, the source knows where the
 /// tensor lies on disk, and its format has a file-backed kernel.
 #[cfg(not(target_arch = "wasm32"))]

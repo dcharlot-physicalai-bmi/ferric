@@ -446,6 +446,9 @@ fn room() -> Option<u64> {
     fixed.into_iter().chain(left).min()
 }
 
+/// Whether what may be held of the model files is bounded, by itself or with the whole process.
+pub fn bounded() -> bool { room().is_some() }
+
 /// Bytes of weights the machine cannot take back at this moment: held, or named by commands in flight.
 pub(crate) fn in_memory_now() -> u64 { holding(|h| h.bytes) + crate::bound::let_go_in_flight() }
 

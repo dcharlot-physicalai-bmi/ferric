@@ -11,6 +11,9 @@ use wgpu::util::DeviceExt;
 /// Inkling 2's own operators (a child module: it reads the packed weights' private buffers).
 #[path = "ink2.rs"]
 pub mod ink2;
+/// Qwen4's own operators, the same way.
+#[path = "q4x.rs"]
+pub mod q4x;
 
 /// The Metal-4 tensor-unit prefill route (opt-in `FERRIC_QGEMM`, see `native_qgemm`): a multi-row
 /// `x·Wᵀ` on the matrix units straight from the packed blocks. Returns from the enclosing matmul
@@ -1491,7 +1494,7 @@ impl Tensor {
                 }
             }
         }
-        let split = q2_0_split_k(self.shape[0], w.rows, w.cols);
+        let split = split_k(&self.ctx, 13, self.shape[0], w.rows, w.cols);
         self.matmul_q5_k_cfg(w, split, splitk_lanes_sub(w.cols / 256))
     }
 
@@ -1710,7 +1713,7 @@ impl Tensor {
         // Q2_K/Q3_K share the Q6_K split-K template, so they need the same lane split — without
         // this the `__L__`/`__OPW__` placeholders would reach the shader compiler verbatim.
         let (lanes, opw) = splitk_lanes_wide(inn / 256);
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, o_dim, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, if tag == "q2_k" { 10 } else { 11 }, rows, o_dim, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_K_SPLITK_WGSL, format!("matmul_{tag}_splitk"))
@@ -1819,7 +1822,7 @@ impl Q6_KWeights {
 impl Tensor {
     /// y = x·Wᵀ where W is a packed **Q6_K** [out, in] weight, dequantized per-super-block in-kernel.
     pub fn matmul_q6_k(&self, w: &Q6_KWeights) -> Tensor {
-        let split = q2_0_split_k(self.shape[0], w.rows, w.cols);
+        let split = split_k(&self.ctx, 14, self.shape[0], w.rows, w.cols);
         self.matmul_q6_k_cfg(w, split)
     }
     /// `matmul_q6_k` with the kernel choice supplied — the hermetic seam the native-tier test uses to
@@ -1992,7 +1995,7 @@ impl Tensor {
                 (gw as u32, wg.div_ceil(gw) as u32, 1));
             return Tensor::from_parts(&self.ctx, out, vec![rows, w.rows]);
         }
-        let (grid, rs, base, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, base, label) = if split_k(&self.ctx, if w.bf16 { 30 } else { 1 }, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_HALF_SPLITK_WGSL, "matmul_half_splitk")
         } else {
@@ -2189,7 +2192,7 @@ impl Tensor {
         native_qgemm_route!(x, w.codes, w.scales, w, Q8_0);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 8, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q8_0_SPLITK_WGSL, "matmul_q8_0_splitk")
         } else {
@@ -2386,7 +2389,7 @@ impl Tensor {
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
         let (lanes, opw) = splitk_lanes_wide(inn / 256);
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 12, rows, w.rows, inn) {
             // Outputs are packed `opw` to a workgroup now (see `splitk_lanes`), so the grid
             // covers ceil(n / opw) workgroups rather than one per output.
             let nwg = n.div_ceil(opw as usize);
@@ -2842,7 +2845,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 2, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q4_0_SPLITK_WGSL, "matmul_q4_0_splitk")
         } else {
@@ -2864,7 +2867,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 3, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q4_1_SPLITK_WGSL, "matmul_q4_1_splitk")
         } else {
@@ -2887,7 +2890,7 @@ impl Tensor {
         native_qgemm_route!(x, w.codes, w.scales, w, Q5_0);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 6, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q5_0_SPLITK_WGSL, "matmul_q5_0_splitk")
         } else {
@@ -2909,7 +2912,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 7, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q5_1_SPLITK_WGSL, "matmul_q5_1_splitk")
         } else {
@@ -3028,7 +3031,7 @@ impl Tensor {
         // — the kernel + microbenchmark (matmul_q2_0_coop16, up to 6.2×) are proven; wiring waits on that.
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        if q2_0_split_k(rows, w.rows, inn) {
+        if split_k(&self.ctx, 42, rows, w.rows, inn) {
             // One workgroup per output element, laid out 2D because rows·out overruns the 65535
             // per-dimension cap (e.g. 5 tokens × 17408 outputs).
             let grid_w = n.min(32768);
@@ -3343,6 +3346,8 @@ fn splitk_lanes_sub(nblk: usize) -> (u32, u32, u32) {
     }
 }
 
+///
+/// The rule for Metal, and for a device nobody has measured. [`split_k`] is what the multiplies ask.
 fn q2_0_split_k(rows: usize, n_out: usize, in_dim: usize) -> bool {
     match std::env::var("FERRIC_Q2_0_KERNEL").as_deref() {
         Ok("flat") | Ok("trans") => false,
@@ -3387,6 +3392,44 @@ fn q2_0_split_k(rows: usize, n_out: usize, in_dim: usize) -> bool {
             }
         }
     }
+}
+
+/// Whether a multiply by a packed weight of `ggml_type` takes the split-K kernel on this device.
+///
+/// **By measured rate past two rows** (`examples/submit_rates.rs`, each kernel forced in turn, on a hidden layer's
+/// 8,192 x 2,048 and a head's 32,768 x 2,048; 26 December 2026; G multiply-adds a second at 16 rows, split-K then flat):
+///
+/// ```text
+///              Radeon 8060S (Vulkan)           NVIDIA Thor (Vulkan)
+///              hidden        head              hidden        head
+///   Q4_0       514 /  21     352 /  18         175 /  88     171 /  90
+///   Q8_0       589 /   6     171 /   2         134 /  45     133 /  50
+///   Q4_K        34 /  20      30 /  10          52 /  73      53 /  74
+///   Q5_K        18 /  33      19 /  18          54 /  44      55 /  44
+///   Q6_K        19 /  14      23 /   9          27 /  20      29 /  21
+///   IQ4_NL     276 /  25     278 /  22          24 /  44      24 /  46
+///   IQ4_XS      61 /  29      60 /  28          68 /  66      69 /  72
+///   Q2_0       500 / 124     927 /  85         140 / 192     160 / 232
+/// ```
+///
+/// A Radeon must never be given the flat kernel for a weight that comes from memory: 64 lanes with a weight row each
+/// read 64 places a power of two apart, and the rate falls with the matrix's size (a real 248,320 x 2,048 Q8_0 head ran
+/// at 1). On NVIDIA it depends on the format. `FERRIC_Q2_0_KERNEL` still forces one or the other everywhere.
+fn split_k(ctx: &Context, ggml_type: u32, rows: usize, n_out: usize, in_dim: usize) -> bool {
+    if rows <= 2 || ctx.backend != wgpu::Backend::Vulkan || std::env::var_os("FERRIC_Q2_0_KERNEL").is_some() || std::env::var_os("FERRIC_Q2_0_SPLITK_MAX").is_some() {
+        return q2_0_split_k(rows, n_out, in_dim);
+    }
+    let name = ctx.adapter_name.as_str();
+    if name.contains("AMD") || name.contains("Radeon") { return true; }
+    if name.contains("NVIDIA") {
+        match ggml_type {
+            2 | 8 | 13 | 14 | 1 | 30 => return true,
+            // Flat is ahead from a few rows on.
+            12 | 20 | 42 if rows >= 8 => return false,
+            _ => {}
+        }
+    }
+    q2_0_split_k(rows, n_out, in_dim)
 }
 
 /// Whether weights are uploaded output-major. This is a *layout* choice made at upload, so the
@@ -4566,7 +4609,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 256);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 23, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4646,7 +4689,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 32);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 20, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4884,7 +4927,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 32);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 39, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4922,7 +4965,7 @@ impl Tensor {
         let n = rows * w.rows;
         // `wide` applies here as it does to every k-quant: it needs no knowledge of the body.
         let (lanes, opw) = splitk_lanes_wide(inn / 64);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 40, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -7635,7 +7678,7 @@ type FilePlan = ((u32, u32, u32), u32, String, &'static str);
 /// `split`: the shell to run, `None` for the one the packed multiply would pick at this shape.
 pub(crate) fn q_file_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
     -> FilePlan {
-    let split = split.unwrap_or_else(|| q2_0_split_k(rows, w_rows, inn));
+    let split = split.unwrap_or_else(|| split_k(ctx, ggml_type, rows, w_rows, inn));
     let (grid, rs, src, label) = q_file_plan_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn);
     // Measurement arms for the cost of the file layout (`FERRIC_FILE_VARIANT`, read per call so one
     // process can time them in turn). Same arithmetic in every arm.
@@ -7827,7 +7870,7 @@ fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_
 /// `None` for the 16-bit formats, whose kernels have one weight slot.
 pub(crate) fn q_file_pair_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
     -> Option<FilePlan> {
-    let split = split.unwrap_or_else(|| q2_0_split_k(rows, w_rows, inn));
+    let split = split.unwrap_or_else(|| split_k(ctx, ggml_type, rows, w_rows, inn));
     q_file_pair_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn)
 }
 
