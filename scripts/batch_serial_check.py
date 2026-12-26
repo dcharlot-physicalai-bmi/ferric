@@ -18,7 +18,7 @@ path's — tracked as E27 in docs/parity.
 usage: batch_serial_check.py <ferric-serve binary> <model.gguf> [model2.gguf ...]
 """
 import os
-import json, subprocess, sys, threading, time, urllib.request
+import json, subprocess, sys, threading, time, urllib.error, urllib.request
 
 BIN, MODELS, PORT = sys.argv[1], sys.argv[2:], 18491
 Q = [{"role": "user", "content": "What is 17 * 3? Answer briefly."}]
@@ -41,7 +41,10 @@ def post(path, body):
 
 def ask(name, body):
     path = "/v1/completions" if name == "completion" else "/v1/chat/completions"
-    raw = post(path, body)
+    # A request the server refuses (a model's own template may reject a role or a setting) is a result
+    # like any other: both paths must refuse it with the same words, and the report says so.
+    try: raw = post(path, body)
+    except urllib.error.HTTPError as e: return {"refused": f"{e.code} {e.read().decode(errors='replace')}"}
     if body.get("stream"):
         content, reasoning, finish, usage = "", "", None, None
         for line in raw.splitlines():
@@ -97,6 +100,7 @@ for model in MODELS:
         same = b0 == s0 and len(bv) == len(sv) and dev <= 1e-4
         if sv: n_ = n; print(f"         logprob values: max |Δ| {dev:.2e}" + (" (bitwise)" if dev == 0 else ""))
         extra = f" (reasoning {len(serial[n].get('reasoning') or '')} chars)" if serial[n].get("reasoning") else ""
+        if serial[n].get("refused"): extra = f" (REFUSED: {serial[n]['refused'][:200]})"
         print(("  ok   " if same else "  FAIL ") + n + extra)
         if not same:
             fail.append(f"{model}: {n}")
