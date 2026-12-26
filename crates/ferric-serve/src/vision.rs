@@ -59,7 +59,7 @@ pub(crate) struct Vision {
 enum Kind {
     Qwen { tower: Box<Tower>, pcfg: PreprocCfg },
     /// Its projector file; the text model is the engine's `Model::Inkling2`.
-    Inkling(inkling2_vision::VisionTower),
+    Inkling(Box<inkling2_vision::VisionTower>),
 }
 
 /// One request's image, decoded and planned: what the prefill splices in.
@@ -104,7 +104,7 @@ pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &
         return Err(format!("{path}: made for a text model of width {}, this one is {}", tower.cfg.proj_dim, m.cfg.d));
     }
     let img_tok = *vocab.get(INKLING_IMAGE).ok_or_else(|| format!("the vocabulary has no {INKLING_IMAGE} to stand for an image"))?;
-    Ok(Some(Vision { kind: Kind::Inkling(tower), img_tok }))
+    Ok(Some(Vision { kind: Kind::Inkling(Box::new(tower)), img_tok }))
 }
 
 /// Base64, standard or URL-safe alphabet, whitespace and padding ignored.
