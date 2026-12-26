@@ -294,7 +294,7 @@ fn f(v: f32) -> String {
 fn split(n: usize, want: usize) -> usize {
     (1..=n.min(64)).filter(|p| n.is_multiple_of(*p)).min_by_key(|p| (p.abs_diff(want), n - p)).unwrap_or(1)
 }
-/// Tuning: `FERRIC_INK2_LANES=situ,down,proj,wo`.
+/// Tuning: `FERRIC_INK2_LANES=situ,down,proj,wo,flat_from,group_from`.
 fn lanes(i: usize, default: usize) -> usize {
     std::env::var("FERRIC_INK2_LANES").ok().and_then(|v| v.split(',').nth(i).and_then(|x| x.parse().ok())).unwrap_or(default)
 }
@@ -308,7 +308,7 @@ impl Kernels {
                  const NC = {}u; const NC1 = {}u; const RANK = {}u; const RANK4 = {}u; const NE = {}u; const K = {}u; const FF = {}u; const NS = {}u;\n\
                  const NSWA = {}u; const KD4 = {}u; const W4 = {}u; const PR4 = {}u; const PG4 = {}u; const PK4 = {}u; const PV4 = {}u; const SM = {}u; const CH4 = {}u;\n\
                  const O_PC = {}u; const O_FC = {}u; const O_KC = {}u; const O_VC = {}u; const O_QC = {}u; const O_RC = {}u; const O_EB = {}u; const O_DS = {}u; const O_SK = {}u; const O_RB = {}u;\n\
-                 const NONE = 0xffffffffu;\n\
+                 const NONE = 0xffffffffu;\n{ACCURATE_WGSL}\
                  fn c_eps() -> f32 {{ return {}; }} fn c_qk() -> f32 {{ return {}; }} fn c_rc() -> f32 {{ return {}; }}\n\
                  fn c_floor() -> f32 {{ return {}; }} fn c_alpha() -> f32 {{ return {}; }} fn c_qs() -> f32 {{ return {}; }} fn c_as() -> f32 {{ return {}; }}\n\
                  fn c_k1() -> f32 {{ return {}; }} fn c_k2() -> f32 {{ return {}; }}\n",
@@ -379,7 +379,7 @@ impl Kernels {
             ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, lanes(0, 9))), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, lanes(1, 6))),
             ("ink2.sum", format!("{h}{SUM_WGSL}")),
             ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
-            ("ink2.cap", CAP_WGSL.replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
+            ("ink2.cap", format!("{ACCURATE_WGSL}{CAP_WGSL}").replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
     }
 
@@ -443,6 +443,8 @@ impl Kernels {
         Some((self.situ_grouped.bind(ctx, &[x, &u.codes, &u.aux, act, order, tiles, scale]),
               self.down_grouped.bind(ctx, &[act, &d.codes, &d.aux, each, order, tiles])))
     }
+    /// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
+    pub fn group_from(&self) -> usize { lanes(5, 16) }
     /// The most groups of 8 rows of one expert that `t` rows can make.
     pub fn tiles(&self, t: usize) -> usize { let n = t * self.dims.n_used; n.min(n / 8 + self.dims.n_expert) }
     pub fn situ_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.ff.div_ceil(64), self.tiles(t), 1) }
@@ -468,6 +470,31 @@ impl Kernels {
     }
 }
 
+// exp, tanh and the sigmoid to about one unit in the last place. The built-in ones of a GPU may be off by four or
+// five, and this model feeds each visit's output to the next 47: with them a visit was three times as far from the
+// exact result as the host path is.
+const ACCURATE_WGSL: &str = r#"
+fn xexp(x: f32) -> f32 {
+    let v = clamp(x, -87.0, 88.0);
+    let k = round(v * 1.4426950408889634);
+    let r = fma(k, -1.4286068203094172e-6, fma(k, -0.693145751953125, v));
+    let q = fma(fma(fma(fma(fma(1.98412698e-4, r, 1.38888889e-3), r, 8.33333333e-3), r, 4.16666667e-2), r, 0.166666667), r, 0.5);
+    return (1.0 + fma(r * r, q, r)) * bitcast<f32>(u32(i32(k) + 127) << 23u);
+}
+fn xtanh(x: f32) -> f32 {
+    let a = min(abs(x), 15.0);
+    if (a < 0.625) {
+        let z = x * x;
+        let p = fma(fma(fma(fma(-5.70498872745e-3, z, 2.06390887954e-2), z, -5.37397155531e-2), z, 1.33314422036e-1), z, -3.33332819422e-1);
+        return fma(p * z, x, x);
+    }
+    let y = 1.0 - 2.0 / (xexp(2.0 * a) + 1.0);
+    return select(y, -y, x < 0.0);
+}
+fn xsig(x: f32) -> f32 { return 1.0 / (1.0 + xexp(-x)); }
+fn xsig4(v: vec4<f32>) -> vec4<f32> { return vec4<f32>(xsig(v.x), xsig(v.y), xsig(v.z), xsig(v.w)); }
+"#;
+
 /// An expert slab in one of the block formats the slab kernels read.
 #[derive(Clone, Copy)]
 pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights) }
@@ -478,7 +505,7 @@ pub struct Slab<'a> { pub k: &'a Kernel, pub bg: BindGroup }
 pub struct Q8Mul { k: Q8Kernels, bg: [BindGroup; 2], groups: [usize; 2] }
 impl Q8Mul {
     pub fn go(&self, ctx: &Context, rows: usize) {
-        let f = (rows >= Q8_FLAT_FROM) as usize;
+        let f = (rows >= q8_flat_from()) as usize;
         self.k[f].go(ctx, &self.bg[f], (self.groups[f], rows.div_ceil(Q8_RB), 1));
     }
 }
@@ -639,7 +666,7 @@ __CONV__
             tot[b + s] = v; m = max(m, v);
         }
         var sum = 0.0;
-        for (var s = 0u; s < ns; s = s + 1u) { let e = exp(tot[b + s] - m); tot[b + s] = e; sum = sum + e; }
+        for (var s = 0u; s < ns; s = s + 1u) { let e = xexp(tot[b + s] - m); tot[b + s] = e; sum = sum + e; }
         let k = 1.0 / sum;
         for (var s = 0u; s < ns; s = s + 1u) { tot[b + s] = tot[b + s] * k; }
     }
@@ -743,7 +770,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var g = 0.0; var f = 0.0;
     for (var k = 0u; k < RANK4; k = k + 1u) { let l = low[lb + k]; g = g + dot(W[gb + k], l); f = f + dot(W[fb + k], l); }
     let u = x[(row * P.stride_in + min(wg.y, P.n_in - 1u)) * D + ch];
-    out[(row * P.stride_out + wg.y) * D + ch] = (u - tanh(clamp(f, -15.0, 15.0)) * u) + tanh(clamp(g, -15.0, 15.0)) * msg[((P.msg0 + row) * 4u + c) * D + ch];
+    out[(row * P.stride_out + wg.y) * D + ch] = (u - xtanh(f) * u) + xtanh(g) * msg[((P.msg0 + row) * 4u + c) * D + ch];
 }
 "#;
 // 3. The norm that follows, in place: one workgroup per (controller, row).
@@ -931,9 +958,9 @@ __COUNT__
         workgroupBarrier();
         var m_new = m_run;
         for (var j = 0u; j < 16u; j = j + 1u) { m_new = max(m_new, r16[j]); }
-        let corr = exp(m_run - m_new);
+        let corr = xexp(m_run - m_new);
         var cs = 0.0;
-        for (var i = t; i < clen; i = i + L) { let e = exp(sc[i] - m_new); sc[i] = e; cs = cs + e; }
+        for (var i = t; i < clen; i = i + L) { let e = xexp(sc[i] - m_new); sc[i] = e; cs = cs + e; }
         workgroupBarrier();
         red[t] = cs;
         workgroupBarrier();
@@ -954,9 +981,9 @@ __COUNT__
         var o = vec4<f32>(0.0);
         for (var j = t; j < L; j = j + HD4) { o = o + av[j]; }
         if (shares == 1u) {
-            let m = max(0.0, m_run); let k = exp(m_run - m);
+            let m = max(0.0, m_run); let k = xexp(m_run - m);
             let g = pj[row * W4 + PG4 + h * HD4 + t];
-            out[row * NH * HD4 + h * HD4 + t] = o * k * (1.0 / (exp(-m) + l_run * k)) * (1.0 / (1.0 + exp(-g)));
+            out[row * NH * HD4 + h * HD4 + t] = o * k * (1.0 / (xexp(-m) + l_run * k)) * xsig4(g);
         } else {
             let at = ((row * NH + h) * 16u + wg.z) * (1u + HD4);
             part[at + 1u + t] = o;
@@ -982,15 +1009,15 @@ __COUNT__
     let at = (row * NH + h) * 16u * (1u + HD4);
     var m = 0.0;
     for (var s = 0u; s < shares; s = s + 1u) { m = max(m, part[at + s * (1u + HD4)].x); }
-    var l = exp(-m); var o = vec4<f32>(0.0);
+    var l = xexp(-m); var o = vec4<f32>(0.0);
     for (var s = 0u; s < shares; s = s + 1u) {
         let ml = part[at + s * (1u + HD4)];
-        let k = exp(ml.x - m);
+        let k = xexp(ml.x - m);
         l = l + ml.y * k;
         o = o + part[at + s * (1u + HD4) + 1u + t] * k;
     }
     let g = pj[row * W4 + PG4 + h * HD4 + t];
-    out[row * NH * HD4 + h * HD4 + t] = o * (1.0 / l) * (1.0 / (1.0 + exp(-g)));
+    out[row * NH * HD4 + h * HD4 + t] = o * (1.0 / l) * xsig4(g);
 }
 "#;
 
@@ -1013,7 +1040,7 @@ var<workgroup> pick: array<u32, __KN__>;
 @compute @workgroup_size(__NEN__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x; let row = wg.x;
-    let p = 1.0 / (1.0 + exp(-logits[row * NE + t]));
+    let p = xsig(logits[row * NE + t]);
     pr[t] = p; sel[t] = p + S[O_EB + (t >> 2u)][t & 3u];
     workgroupBarrier();
     let s = sel[t]; var rank = 0u;
@@ -1068,8 +1095,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         s = s * escale[e];
         let g = s.x; var u = s.y;
         let beta = __BETA__; let lb = __LB__;
-        let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
-        if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+        let a = xtanh(g * (1.0 / beta)) * beta * xsig(g);
+        if (lb > 0.0) { u = xtanh(u * (1.0 / lb)) * lb; }
         out[(wg.z * K + wg.y) * FF + o] = a * u;
     }
 }
@@ -1179,8 +1206,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         let s = tot[i] * escale[e];
         let g = s.x; var u = s.y;
         let beta = __BETA__; let lb = __LB__;
-        let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
-        if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+        let a = xtanh(g * (1.0 / beta)) * beta * xsig(g);
+        if (lb > 0.0) { u = xtanh(u * (1.0 / lb)) * lb; }
         out[order[tile.z + i] * FF + o] = a * u;
     }
 }
@@ -1326,7 +1353,7 @@ fn q8_parts(rows: usize) -> usize {
     (32768 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
 }
 /// Rows of x from which the flat form is used.
-const Q8_FLAT_FROM: usize = 8;
+fn q8_flat_from() -> usize { lanes(4, 8) }
 fn q8_source(rows: usize, cols: usize, flat: bool) -> String {
     let parts = q8_parts(rows);
     Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32)).replace("__PARTS__", &format!("{parts}u"))
@@ -1401,7 +1428,7 @@ const CAP_WGSL: &str = r#"
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 2097152u;
     if (i >= arrayLength(&v)) { return; }
-    v[i] = tanh(clamp(v[i] * __INV__, -15.0, 15.0)) * __CAP__;
+    v[i] = xtanh(v[i] * __INV__) * __CAP__;
 }
 "#;
 
@@ -1415,6 +1442,43 @@ mod tests {
         Dims { rows: 256, d: 2304, head_dim: 128, n_head: 24, n_head_kv: 8, n_rel: 16, conv: 4, gate_rank: 64, n_expert: 128, n_used: 8,
                ff: 1152, n_state: 6, n_score: 15, n_swa: 1024, extent: [1024, 1024], eps: 1e-6, qk_clip: 22.627_417, rel_clip: 8.0, log_scale_floor: 8192.0,
                log_scale_alpha: 0.1, situ_beta: 4.0, situ_linear_beta: 25.0, expert_weights_scale: 8.0, softcap: 30.0 }
+    }
+
+    /// The functions every kernel uses instead of the built-in ones, against f64, with the built-in ones beside
+    /// them for comparison.
+    #[test]
+    fn the_accurate_functions_are_accurate() {
+        let Ok(ctx) = pollster::block_on(Context::new()) else {
+            eprintln!("SKIPPED the_accurate_functions_are_accurate: no GPU. NOTHING was checked.");
+            return;
+        };
+        let n = 1 << 18;
+        let src = format!("{ACCURATE_WGSL}
+            @group(0) @binding(0) var<storage,read> x: array<f32>;
+            @group(0) @binding(1) var<storage,read_write> out: array<f32>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
+                let i = g.x; let v = x[i]; let b = i * 6u;
+                out[b] = xexp(v); out[b + 1u] = xtanh(v * 0.2); out[b + 2u] = xsig(v);
+                out[b + 3u] = exp(v); out[b + 4u] = tanh(v * 0.2); out[b + 5u] = 1.0 / (1.0 + exp(-v));
+            }}");
+        let k = Kernel::new(&ctx, "ink2.test", &src);
+        // Most values near zero, where softmax and the gates live, and out to where a weight still counts.
+        let x: Vec<f32> = (0..n).map(|i| { let u = i as f64 / n as f64 * 2.0 - 1.0; (u * u * u * 60.0) as f32 }).collect();
+        let (xb, out) = (weights(&ctx, &x), work(&ctx, 6 * n));
+        k.go(&ctx, &k.bind(&ctx, &[&xb, &out]), (n / 64, 1, 1));
+        let y = read(&ctx, &out, 6 * n);
+        let mut worst = [0f64; 6]; let mut mean = [0f64; 6];
+        for (i, v) in x.iter().enumerate() {
+            let (v, t) = (*v as f64, (*v * 0.2f32) as f64);
+            for (j, want) in [v.exp(), t.tanh(), 1.0 / (1.0 + (-v).exp())].into_iter().cycle().take(6).enumerate() {
+                if want.abs() < 1e-30 { continue; }
+                let ulp = f32::from_bits((want.abs() as f32).to_bits() + 1) as f64 - want.abs() as f32 as f64;
+                let e = (y[6 * i + j] as f64 - want).abs() / ulp;
+                worst[j] = worst[j].max(e); mean[j] += e / n as f64;
+            }
+        }
+        println!("units in the last place, exp / tanh / sigmoid: worst {:.2?}, mean {:.2?}; built in: worst {:.2?}, mean {:.2?}", &worst[..3], &mean[..3], &worst[3..], &mean[3..]);
+        assert!(worst[0] <= 1.5 && worst[1] <= 2.5 && worst[2] <= 2.5, "{worst:?}");
     }
 
     #[test]

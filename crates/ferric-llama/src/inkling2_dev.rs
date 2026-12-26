@@ -23,8 +23,6 @@ use std::sync::{Arc, Mutex};
 const ROWS: usize = 256;
 /// Rows apart the messages of a pass's visits are kept when all are mixed at once: the most rows for which they are.
 const MSG_ROWS: usize = 16;
-/// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
-const GROUP_FROM: usize = 16;
 /// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`), for a step of a few rows and for a long one.
 const PROF_REPEAT: [usize; 2] = [64, 4];
 /// Rows of logits computed and read at a time (a row is 0.8 MB).
@@ -561,7 +559,7 @@ impl Dev {
             self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
             self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
             match (&v.experts, &v.grouped) {
-                (_, Some((a, b))) if t >= GROUP_FROM => {
+                (_, Some((a, b))) if t >= k.group_from() => {
                     self.stage("group", || k.group.go(ctx, &self.group, (1, 1, 1)));
                     self.stage("situ/8", || k.situ_grouped.go(ctx, a, k.situ_grouped_groups(t)));
                     self.stage("down/8", || k.down_grouped.go(ctx, b, k.down_grouped_groups(t)));
