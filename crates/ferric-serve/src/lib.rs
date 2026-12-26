@@ -77,12 +77,14 @@ use ferric_tensor::Tensor;
 /// The loaded model — a dense Qwen3/Llama/Gemma/Phi, or the Qwen3.5/3.6 **GDN-hybrid** (gated delta net
 /// + periodic full attention). Both expose a `forward_cached` returning logits, so the generate loop and
 /// guided decoding are architecture-agnostic; only the KV/recurrent cache type differs.
-pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4) }
-pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache) }
+pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4),
+    /// Computes on the host; the context is only for handing rows back as a `Tensor` where a caller wants one.
+    Inkling2(ferric_llama::inkling2::Inkling2, Arc<Context>) }
+pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache), Inkling2(ferric_llama::inkling2::Cache) }
 impl Model {
-    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab } }
-    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer } }
-    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d } }
+    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab, Model::Inkling2(m, _) => m.cfg.n_vocab } }
+    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer, Model::Inkling2(m, _) => m.cfg.n_layer } }
+    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d, Model::Inkling2(m, _) => m.cfg.d } }
     /// **Which runtimes `Engine::load` can build a generative `Model` from.**
     ///
     /// The dispatch consults this before matching, so "the registry says supported" and "the server
@@ -97,7 +99,7 @@ impl Model {
     pub(crate) fn dispatchable(r: ferric_llama::arch::Runtime) -> Result<(), &'static str> {
         use ferric_llama::arch::Runtime as R;
         match r {
-            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 => Ok(()),
+            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 | R::Inkling2 => Ok(()),
             R::Bert => Err("a BERT encoder: no KV cache and no LM head, so it cannot serve chat or \
                             completions. Point FERRIC_RERANK_MODEL at it instead"),
             R::ModernBert => Err("a ModernBERT encoder: RoPE, symmetric-band local attention and \
@@ -124,6 +126,7 @@ impl Model {
             // is what `Hyv4Cache::new` asks for, so this cannot fail in practice and says so if it does.
             Model::Hyv4(m) => ModelCache::Hyv4(ferric_llama::hyv4::Hyv4Cache::new(m)
                 .unwrap_or_else(|e| panic!("hyv4 cache: {e}"))),
+            Model::Inkling2(m, _) => ModelCache::Inkling2(ferric_llama::inkling2::Cache::new(&m.cfg)),
         }
     }
     /// Logits for the LAST position only — all a generation step needs. The dense runtime heads just that
@@ -131,6 +134,11 @@ impl Model {
     /// other runtimes compute the full rows and keep the last, as before.
     fn forward_cached_last(&self, tokens: &[u32], cache: &mut ModelCache) -> Tensor {
         if let (Model::Dense(m), ModelCache::Dense(c)) = (self, &mut *cache) { return m.forward_cached_last(tokens, c); }
+        if let (Model::Inkling2(m, ctx), ModelCache::Inkling2(c)) = (self, &mut *cache) {
+            // Heads only the last row, like the dense runtime: the head is a 200k-row matmul per row.
+            let row = m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+            return Tensor::from_vec(ctx, &row, &[1, m.cfg.n_vocab]);
+        }
         let n = self.n_vocab();
         let full = self.forward_cached(tokens, cache);
         let rows = full.numel() / n;
@@ -142,6 +150,10 @@ impl Model {
     /// `Qwen3::forward_cached_last_host`); the others read their tensor back as before.
     fn forward_cached_last_host(&self, tokens: &[u32], cache: &mut ModelCache) -> Vec<f32> {
         if let (Model::Dense(m), ModelCache::Dense(c)) = (self, &mut *cache) { return m.forward_cached_last_host(tokens, c); }
+        // Already on the host: no upload and readback of the row.
+        if let (Model::Inkling2(m, _), ModelCache::Inkling2(c)) = (self, &mut *cache) {
+            return m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+        }
         let v = pollster::block_on(self.forward_cached_last(tokens, cache).to_vec());
         v[v.len() - self.n_vocab()..].to_vec()
     }
@@ -158,6 +170,10 @@ impl Model {
             (Model::NemotronH(m), ModelCache::NemotronH(c)) =>
                 m.forward_cached(tokens, c).unwrap_or_else(|e| panic!("nemotron_h forward: {e}")),
             (Model::Hyv4(m), ModelCache::Hyv4(c)) => m.decode(tokens, c),
+            (Model::Inkling2(m, ctx), ModelCache::Inkling2(c)) => {
+                let lg = m.forward(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &lg, &[tokens.len(), m.cfg.n_vocab])
+            }
             _ => unreachable!("model/cache kind mismatch"),
         }
     }
@@ -205,6 +221,9 @@ impl Model {
             // adapters; three mutations (rope from sequence 0, top-k offset from sequence 0, n_past
             // never advancing) are all caught by it.
             Model::Hyv4(_) => true,
+            // No batched path exists: each sequence carries 48 slots of KV and conv state, and
+            // nothing has been written or checked that advances several at once.
+            Model::Inkling2(..) => false,
         }
     }
 
@@ -235,6 +254,7 @@ impl Model {
                     .collect();
                 m.decode_batch(tokens, &mut cs)
             }
+            Model::Inkling2(..) => unreachable!("inkling2 has no batched path; supports_batching is false"),
         }
     }
 
@@ -272,6 +292,12 @@ impl Model {
             Model::Hyv4(_) => panic!(
                 "hyv4 cannot produce embeddings: no pre-head hidden-state path is exposed. It \
                  serves chat and completions; point the embedding endpoint at another model"),
+            // All blocks, the output mix, then the final norm: the same meaning as the dense path.
+            Model::Inkling2(m, ctx) => {
+                let mut c = ferric_llama::inkling2::Cache::new(&m.cfg);
+                let h = m.forward_hidden(ids, &mut c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &h, &[ids.len(), m.cfg.d])
+            }
         }
     }
 }
@@ -627,6 +653,9 @@ impl Engine {
                         &ctx, path, (gib * 1073741824.0) as u64)
                     .unwrap_or_else(|e| panic!("load hyv4 (streaming, {gib:.1} GiB budget): {e}")))
             }
+            ferric_llama::arch::Runtime::Inkling2 =>
+                Model::Inkling2(ferric_llama::inkling2::Inkling2::load(&g)
+                    .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
             ferric_llama::arch::Runtime::Bert =>
                 unreachable!("Bert is refused by Model::dispatchable before this match"),
             ferric_llama::arch::Runtime::ModernBert =>
@@ -684,6 +713,8 @@ impl Engine {
         // apply_chat_template). llama.cpp restores the same flag by model name.
         let reasoning_markers = if template.contains("<think>") { Some(("<think>".to_string(), "</think>".to_string())) }
             else if template.contains("<|channel>thought") { Some(("<|channel>thought".to_string(), "<channel|>".to_string())) }
+            // Inkling: the reply is a list of blocks, each closed by <|end_message|> (see `reasoning_split`).
+            else if genopts::is_inkling_template(&template) { Some(("<|content_thinking|>".to_string(), "<|end_message|>".to_string())) }
             else { None };
         let rstrip_after: std::collections::HashSet<u32> = if arch == "phi3" {
             specials.iter().filter(|(t, _)| t.starts_with("<|") && t.ends_with("|>") && t != "<|endoftext|>").map(|(_, i)| *i).collect()
@@ -930,7 +961,11 @@ impl Engine {
         self.reasoning_markers.as_ref().map(|(o, c)| {
             let tail = self.detok_all(&prompt[prompt.len().saturating_sub(24)..]);
             let started = tail.rfind(o.as_str()).is_some_and(|a| tail.rfind(c.as_str()).is_none_or(|b| a > b));
-            genopts::ReasoningSplit::new(o, c, started)
+            let sp = genopts::ReasoningSplit::new(o, c, started);
+            // Inkling frames every block of a reply with these; they are not part of the answer.
+            if genopts::is_inkling_template(&self.template) {
+                sp.with_framing(&["<|message_model|>", "<|content_text|>", "<|end_message|>"])
+            } else { sp }
         })
     }
 

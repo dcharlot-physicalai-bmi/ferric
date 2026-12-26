@@ -1,0 +1,22 @@
+What is the capital of France? Answer in one word.
+HELLOworld helloWorld HELLO WORLD ABcDe XMLHttpRequest iPhone
+don't I'LL we've they're it's O'Brien 'tis rock'n'roll DON'T
+x=1234567. 3.14159 1,000,000 2026-12-25 v1.2.3 0x1F 12ab34 a1b2
+a/b/c http://example.com/path?q=1&r=2 // comment /* block */
+Halvorsen-Reyes re-entry self_test snake_case kebab-case CamelCase
+line one
+tabs	and  double  spaces   triple    end   
+café ÉCOLE Été naïve Ångström straße ĲSSEL ǅemal
+Привет МИР приветМир Ελληνικά ΑΒΓδε
+你好世界 こんにちは 안녕하세요 日本語のテキスト
+नमस्ते दुनिया สวัสดีชาวโลก مرحبا بالعالم שלום עולם
+½ and ⅓ and Ⅻ ٣٤٥ १२३४ ①②③
+emoji 😀 test 👍🏽 flags 🇫🇷 math ∑∫√ arrows → ←
+fn main() { println!("{}", x[0]); } // rust
+SELECT * FROM t WHERE a >= 10 AND b != 'x';
+<tag> </tag> <!-- c --> {{x}} [[y]] a|>b <| c |
+e\u0301 combining a\u0300\u0301 marks x\u0308Y
+Tiếng Việt TIẾNG việtNam
+Mr. Smith's 3rd U.S.A. e.g. i.e. A.I.
+  leading spaces and trailing  
+UPPERlower123MIXED456case
