@@ -607,6 +607,7 @@ impl Q2_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q2_0Weights {
         assert_eq!(cols % 128, 0, "Q2_0 rows must be a multiple of 128");
         assert_eq!(bytes.len(), rows * (cols / 128) * 34, "unexpected Q2_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let bpr = cols / 128; // blocks per output row
         let nblk = rows * bpr;
         let mut codes: Vec<u32> = vec![0; nblk * 8];
@@ -637,7 +638,7 @@ impl Q2_0Weights {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             }))
         };
-        Q2_0Weights { ctx: ctx.clone(), codes: mk("q2_0.codes", &codes), scales: mk("q2_0.scales", &scales), rows, cols }
+        Q2_0Weights { ctx: ctx.clone(), codes: mk("q2_0.codes", &codes), scales: mk("q2_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 128) * 34 }
 }
@@ -942,6 +943,7 @@ impl Q5_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q5_0Weights {
         assert_eq!(cols % 32, 0, "Q5_0 cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 22, "unexpected Q5_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 4];
         let mut scales: Vec<u32> = vec![0; nblk * 2];
@@ -965,7 +967,7 @@ impl Q5_0Weights {
         Q5_0Weights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q5_0, &codes, &scales),
-            ctx: ctx.clone(), codes: mk("q5_0.codes", &codes), scales: mk("q5_0.scales", &scales), rows, cols }
+            ctx: ctx.clone(), codes: mk("q5_0.codes", &codes), scales: mk("q5_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 22 }
     /// Overwrite `n` consecutive rows in place. See [`Q4_KWeights::write_rows`].
@@ -1254,6 +1256,7 @@ impl QMatrix {
     /// shard's buffers exceed the device's binding limit. The derived (codes/scales/aux) buffers are
     /// each ≤ the raw block bytes, so bounding raw shard bytes bounds every buffer.
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<QMatrix, String> {
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let row_bytes = if rows == 0 { 0 } else { bytes.len() / rows };
         // Effective per-shard byte budget: the device limit, or a smaller test override, with headroom.
         let limit = std::env::var("FERRIC_MAX_BINDING").ok().and_then(|s| s.parse().ok())
@@ -1267,12 +1270,13 @@ impl QMatrix {
             r0 += n;
         }
         if shards.is_empty() { shards.push(QShard::build(ctx, bytes, ggml_type, rows, cols)?); }
-        Ok(QMatrix { shards, rows, cols })
+        Ok(QMatrix { shards, rows: all, cols })
     }
     /// Build from an already-dequantized, row-major `[rows, cols]` weight — the fallback for GGUF
     /// quants with no native packed kernel (IQ4_XS/IQ4_NL/…): the loader dequantizes to f32 and hands
     /// it here. Sharded along rows to respect the device binding limit, exactly like `from_bytes`.
     pub fn from_dense(ctx: &Arc<Context>, w: &[f32], rows: usize, cols: usize) -> QMatrix {
+        let ((w, rows), all) = (crate::survey::first_row(w, rows), rows);
         let row_bytes = cols * 4;
         let limit = std::env::var("FERRIC_MAX_BINDING").ok().and_then(|s| s.parse().ok())
             .unwrap_or_else(|| (ctx.max_binding as usize).saturating_sub(1 << 20).max(1 << 20));
@@ -1285,7 +1289,7 @@ impl QMatrix {
             r0 += n;
         }
         if shards.is_empty() { shards.push(QShard::Dense(DenseWeight::from_f32(ctx, w, rows, cols))); }
-        QMatrix { shards, rows, cols }
+        QMatrix { shards, rows: all, cols }
     }
     pub fn rows(&self) -> usize { self.rows }
     pub fn cols(&self) -> usize { self.cols }
@@ -1450,6 +1454,7 @@ impl Q5_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q5_KWeights {
         assert_eq!(cols % 256, 0, "Q5_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 176, "unexpected Q5_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 40];
         let mut aux: Vec<u32> = vec![0; nblk * 4];
@@ -1468,7 +1473,7 @@ impl Q5_KWeights {
         Q5_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q5K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q5k.codes", &codes), aux: mk("q5k.aux", &aux), rows, cols }
+            ctx: ctx.clone(), codes: mk("q5k.codes", &codes), aux: mk("q5k.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 176 }
 }
@@ -1745,6 +1750,7 @@ impl Q6_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q6_KWeights {
         assert_eq!(cols % 256, 0, "Q6_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 210, "unexpected Q6_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 48];
         let mut aux: Vec<u32> = vec![0; nblk * 5];
@@ -1763,7 +1769,7 @@ impl Q6_KWeights {
         Q6_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q6K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q6k.codes", &codes), aux: mk("q6k.aux", &aux), rows, cols }
+            ctx: ctx.clone(), codes: mk("q6k.codes", &codes), aux: mk("q6k.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 210 }
 
@@ -2110,6 +2116,7 @@ impl Q8_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q8_0Weights {
         assert_eq!(cols % 32, 0, "Q8_0 cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 34, "unexpected Q8_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 8];
         let mut scales: Vec<u32> = vec![0; nblk.div_ceil(2)];
@@ -2125,7 +2132,7 @@ impl Q8_0Weights {
         Q8_0Weights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q8_0, &codes, &scales),
-            ctx: ctx.clone(), codes: mk("q8_0.codes", &codes), scales: mk("q8_0.scales", &scales), rows, cols }
+            ctx: ctx.clone(), codes: mk("q8_0.codes", &codes), scales: mk("q8_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 34 }
     /// Overwrite `n` consecutive rows in place. See [`Q4_KWeights::write_rows`].
@@ -2278,6 +2285,7 @@ impl Q4_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q4_KWeights {
         assert_eq!(cols % 256, 0, "Q4_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 144, "unexpected Q4_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 32];
         let mut aux: Vec<u32> = vec![0; nblk * 4];
@@ -2309,7 +2317,7 @@ impl Q4_KWeights {
         Q4_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q4K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q4k.codes", &codes), aux: mk("q4k.aux", &aux), codes_t, aux_t, rows, cols }
+            ctx: ctx.clone(), codes: mk("q4k.codes", &codes), aux: mk("q4k.aux", &aux), codes_t, aux_t, rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 144 }
 
@@ -4797,6 +4805,7 @@ impl Nvfp4Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Nvfp4Weights {
         assert_eq!(cols % 64, 0, "NVFP4 cols must be a multiple of 64");
         assert_eq!(bytes.len(), rows * (cols / 64) * 36, "unexpected NVFP4 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 64);
         let mut codes: Vec<u32> = vec![0; nblk * 8];
         let mut aux: Vec<u32> = vec![0; nblk];
@@ -4812,7 +4821,7 @@ impl Nvfp4Weights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Nvfp4Weights { ctx: ctx.clone(), codes: mk("nvfp4.codes", &codes), aux: mk("nvfp4.aux", &aux), rows, cols }
+        Nvfp4Weights { ctx: ctx.clone(), codes: mk("nvfp4.codes", &codes), aux: mk("nvfp4.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 64) * 36 }
     pub fn gpu_bytes(&self) -> usize { (self.codes.size() + self.aux.size()) as usize }

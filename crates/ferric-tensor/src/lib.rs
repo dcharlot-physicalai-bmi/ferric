@@ -27,7 +27,10 @@ pub mod iq_raw; // IQ1_S / IQ1_M / IQ2_XS / IQ2_S / IQ3_S packed matmul
 pub mod gq; // grouped-int / FP8 / FP4 packed matmul for GPTQ, AWQ, compressed-tensors, FP8, ModelOpt
 pub mod dtype; // f16/bf16 half-precision storage + on-device dequant
 #[cfg(not(target_arch = "wasm32"))]
+pub mod bound; // keeping weights held, sequence state and working memory within N bytes
+#[cfg(not(target_arch = "wasm32"))]
 pub mod filew; // file-backed weights: the model file's pages are the device buffer, no copies
+pub mod survey; // what a loader will hold, found by running it on nothing
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
@@ -129,6 +132,8 @@ impl Tensor {
     // ---- construction / io ----
     pub fn from_vec(ctx: &Arc<Context>, data: &[f32], shape: &[usize]) -> Tensor {
         assert_eq!(data.len(), numel(shape), "data len != shape product");
+        fresh_bytes(ctx, data.len() * 4);
+        let data = survey::first_page(data);
         let buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tensor"),
             contents: bytemuck::cast_slice(data),
@@ -1539,7 +1544,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = need.max(self.cap * 2).max(64);
+            let new_cap = grown_rows(self.cap, need);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 // carry the existing rows into the bigger buffer (amortized — happens log(T) times)
@@ -1564,7 +1569,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = need.max(self.cap * 2).max(64);
+            let new_cap = grown_rows(self.cap, need);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 let old = Tensor::from_arc(ctx, self.buf.clone().unwrap(), &[self.len, width]);
@@ -1601,6 +1606,10 @@ impl KvBuf {
         write_rows(ctx, &nb, 0, &src);
         KvBuf { buf: Some(nb), len: rows, cap, width: self.width }
     }
+
+    /// The most rows a buffer may take up once it has held `n`, grown row by row under a memory bound
+    /// (`bound`): what to reckon with for a sequence that may reach `n`.
+    pub fn rows_for(n: usize) -> usize { (n + n / 4).max(64) }
 
     /// Row width in elements, or 0 before the first append.
     pub fn width(&self) -> usize { self.width }
@@ -1718,7 +1727,24 @@ fn metal4_gemm_route(
     Some(out)
 }
 
+/// `bytes` of fresh device memory are about to be made: the one place a bound on this process's memory
+/// ([`bound`]) counts working memory.
+fn fresh_bytes(ctx: &Context, bytes: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    bound::before_alloc(ctx, bytes as u64);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (ctx, bytes);
+}
+#[cfg(not(target_arch = "wasm32"))]
+use bound::{grown_rows, small_buffers};
+#[cfg(target_arch = "wasm32")]
+fn small_buffers() -> usize { 4096 }
+#[cfg(target_arch = "wasm32")]
+fn grown_rows(cap: usize, need: usize) -> usize { need.max(cap * 2).max(64) }
+
 fn empty(ctx: &Context, n: usize) -> wgpu::Buffer {
+    fresh_bytes(ctx, n.max(1) * 4);
+    let n = survey::working(n);
     ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("t"), size: (n.max(1) * 4) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
@@ -1785,7 +1811,7 @@ fn u32buf(ctx: &Context, data: &[u32]) -> wgpu::Buffer {
         let mut m = c.borrow_mut();
         // Bounded, so a workload with genuinely unique info per dispatch degrades to the old
         // behaviour instead of growing without limit.
-        if m.len() > 4096 { m.clear(); }
+        if m.len() > small_buffers() { m.clear(); }
         m.entry(key).or_insert_with(|| fresh(ctx)).clone()
     })
 }
@@ -1835,7 +1861,7 @@ pub(crate) fn unibuf(ctx: &Context, data: &[u32]) -> wgpu::Buffer {
         let mut m = c.borrow_mut();
         // Bounded so a workload with genuinely unique info per dispatch degrades to the old behaviour
         // rather than growing without limit.
-        if m.len() > 4096 { m.clear(); }
+        if m.len() > small_buffers() { m.clear(); }
         m.entry(key).or_insert_with(|| {
             ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("uinfo"), contents: bytemuck::cast_slice(data),
@@ -2342,6 +2368,14 @@ pub(crate) fn flush_batch(ctx: &Context) {
     submit_segments(ctx, segs);
 }
 
+/// Submit what an open [`batch`] holds so far and leave it open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn submit_open(ctx: &Context) {
+    let Some(segs) = BATCH.with(|b| b.borrow_mut().as_mut().map(std::mem::take)) else { return };
+    BATCH_MS.set(0.0);
+    submit_segments(ctx, segs);
+}
+
 fn submit_segments(ctx: &Context, segs: Vec<Seg>) {
     for seg in segs {
         match seg {
@@ -2386,6 +2420,8 @@ async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     // would be submitted ahead of the deferred dispatches and read stale data.
     flush_batch(ctx);
     let bytes = (n * 4) as u64;
+    // The staging buffer and the host's copy of it.
+    fresh_bytes(ctx, n * 8);
     let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging"), size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
     });
@@ -2400,6 +2436,9 @@ async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     let out = bytemuck::cast_slice(&data).to_vec();
     drop(data);
     staging.unmap();
+    drop(staging);
+    #[cfg(not(target_arch = "wasm32"))]
+    bound::idle();
     out
 }
 

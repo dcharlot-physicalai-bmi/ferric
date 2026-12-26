@@ -970,7 +970,7 @@ pub fn kvq_from_env() -> Option<KvqFmt> {
 /// vocabulary the table is pure resident weight for no benefit. On Qwen2.5-0.5B `token_embd` is 144.6 MB
 /// against 380 MB of layers, and a prompt touches a few kilobytes of it.
 enum EmbdTable {
-    Resident(Vec<u8>),
+    Resident(crate::toktable::TokTable),
     /// Rows fetched per lookup. The caller must have them available — in a browser that means staged, and
     /// the tokens are known before the forward, so it is exact rather than speculative.
     Streamed { backing: Arc<dyn ferric_tier::Backing + Send + Sync>, base: u64 },
@@ -1133,6 +1133,13 @@ impl Step {
 }
 
 impl Qwen3 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        (c.n_layer * c.n_head_kv * c.head_dim * 2 * KvBuf::rows_for(n) * 4) as u64
+    }
+
     /// **Upload a LoRA adapter for UNMERGED application** — the adapter stays separate from the base
     /// weights (which may be quantized), and any number of adapters can be resident at once. Select it
     /// per sequence with [`Cache::set_adapters`]; a batched decode honours each row's selection.
@@ -1270,7 +1277,7 @@ impl Qwen3 {
             native: std::cell::RefCell::new(NativeSlot::Untried),
             tok_embd: match &embd {
                 Some((b, base)) => EmbdTable::Streamed { backing: Arc::clone(b), base: *base },
-                None => EmbdTable::Resident(g.raw("token_embd.weight")?),
+                None => EmbdTable::Resident(crate::toktable::TokTable::load(g, "token_embd.weight")?),
             },
             out_norm: nrm("output_norm.weight", cfg.n_embd)?,
             lm_head: qm(ctx, g, head)?,

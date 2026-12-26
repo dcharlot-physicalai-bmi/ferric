@@ -88,6 +88,9 @@ pub mod prefix;
 pub mod stream;
 pub mod cosmos;
 pub mod qwen35;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fit; // what a loader will hold, found by running it on nothing
+mod toktable; // the token embedding's rows, in memory or in the file
 pub mod prism_rot; // PrismML Bonsai 2: Hadamard-folded weights that carry their activation transform
 pub mod qwen3;
 pub mod lora; // unmerged LoRA for the Dense runtime: per-sequence adapter selection

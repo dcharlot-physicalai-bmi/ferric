@@ -1,8 +1,10 @@
 # File-backed weights
 
-**Status: built and measured, off by default.** `ferric-serve --file-weights` (or
-`FERRIC_FILE_WEIGHTS=auto`) turns it on where the machine adopts the file's pages in place, which
-today is Metal. Code: `crates/ferric-tensor/src/filew.rs`, the kernel plans at the end of
+**Status: built and measured, off by default.** `ferric-serve --fit-gb N` keeps the whole server within N GB,
+whatever the size of the model, and says so when it cannot: [Fitting a model into N GB](#fitting-a-model-into-n-gb).
+`ferric-serve --file-weights` (or
+`FERRIC_FILE_WEIGHTS=auto`) only leaves the weights in the file, where the machine adopts the file's pages in
+place, which today is Metal. Code: `crates/ferric-tensor/src/filew.rs`, the kernel plans at the end of
 `crates/ferric-tensor/src/dtype.rs`, the loader hooks in `crates/ferric-llama/src/qwen35.rs`
 (`file_qm` for a matrix, `file_experts` for a mixture's experts).
 
@@ -61,6 +63,123 @@ Formats with a file-backed kernel: F16, BF16, Q2_0 (one scale per 128), mainline
 per 128, the layout the Bonsai files use; this is the per-64-scale kernel the packed path does not
 have), Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0. Every one of them has been checked on a real file. Anything
 else takes the packed path, tensor by tensor, in the same model.
+
+## Fitting a model into N GB
+
+    ferric-serve model.gguf --fit-gb 4        (or FERRIC_FIT_GB=4; --fit-gb auto)
+
+What the system charges the server for, plus the weights it holds, stays within N GB (1 GB = 2^30 bytes): weights,
+what a conversation carries, working memory, the picture tower of `--mmproj`, the tokenizer, the driver's own
+memory. The two are added because the system does not charge a process for file pages, while a held weight
+does have to be in memory.
+
+- It implies `--file-weights` and chooses the bound on held weights itself, continuously: a conversation that grows
+  takes its room from them.
+- The context is as long as one conversation can fill within N, at most the model's own or `--ctx-size`. More requests
+  than one run at once only if that many whole contexts fit, or if `--max-batch K` asks for K, which shortens the
+  context instead. Prompts of finished requests are kept for reuse only where there is room for that too.
+- One model at a time (`--max-models 1`) unless told otherwise. Drafting is off.
+- `--fit-gb auto` takes the memory that is available (installed, less what programs and the system use; file cache
+  counts as available) less 2 GB or a sixteenth of what is installed, whichever is more.
+
+One line on stderr says what was decided:
+
+    ferric-serve: holding at most 3.1 of 21.6 GB of weights; context 48384 of the model's 1048576, one request at a time (--fit-gb 4)
+
+(a dense model that is not held whole adds `, the other 4.6 read again for every token`). **When it cannot be done the
+server ends with status 3 before anything is loaded**, which nothing else in it ends with, and the last line on
+stderr is one sentence with the reason and the size that would do:
+
+    ferric-serve: X cannot be held within 8 GB: its loader still packs 29.4 GB of its 29.4 GB of weights into memory instead of reading them from the file; it needs about 31.2 GB
+
+A `--fit-gb` that is neither a number nor `auto` ends it with status 2. `/metrics` has `ferric_memory_charged_bytes`,
+`ferric_weights_held_bytes`, `ferric_memory_peak_bytes` (the most the two came to together) and `ferric_memory_bound_bytes`.
+
+### What was measured
+
+`scripts/fit_check.py`, through the server at temperature 0: a prompt of 5 tokens and one of 504 to 546, 48 tokens after each,
+an M3 Ultra (256 GB), alone on the graphics unit and not on the processor. "Charged" is the most the system ever charged the
+process, from its start on; "with held" the most that and the weights held came to together, which is what N bounds. **The text
+is the unbounded run's in every row.**
+
+| | N | charged, at most | with held, at most | context | first token of the long prompt | tokens/s after the short and the long prompt |
+|---|---|---|---|---|---|---|
+| **LFM3-1.7B Q4_K_M**, 1.0 GB | none | 2.26 GB | 2.14 GB | 262,144 | 2.08 s | 32.0, 28.7 |
+| | 1.25 | 0.65 | 1.12 | 8,192 | 1.43 s | 29.7, 27.0 |
+| | 1 | 0.63 | 0.91 | 3,840 | 1.43 s | 29.5, 25.4 |
+| **Ternary-Bonsai-2.5-27B Q2_0**, 6.8 GB | none | 2.95 GB | 9.51 GB | 262,144 | 15.1 s | 5.1 |
+| | 5 | 1.32 | 4.78 | 28,160 | 14.7 s | 4.8 |
+| | 4 | 1.28 | 3.80 | 20,480 | 14.9 s | 4.8 |
+| | 3 | 1.14 | 2.85 | 13,056 | 14.8 s | 4.8 |
+| **Qwen4-35B-A3B UD-Q4_K_M**, 21.6 GB used | none | 1.68 GB | 15.14 GB | 1,048,576 | 5.4 s | 5.3, 5.1 |
+| | 8 | 1.39 | 7.43 | 121,600 | 5.1 s | 5.3, 5.2 |
+| | 4 | 1.16 | 3.73 | 48,128 | 4.7 s | 5.2, 5.0 |
+| | 3 | 1.14 | 2.84 | 29,952 | 5.0 s | 4.8, 4.7 |
+| **Inkling-2-Mini UD-Q4_K_M**, 15.3 GB | none, packed | 17.20 GB | the same | 1,048,576 | 1.4 s | 62.8, 58.7 |
+| | 18, packed | 16.81 | the same | 8,192 | 1.4 s | 62.6, 59.5 |
+| | 8 | 2.50 | 7.45 | 65,536 | 8.3 s | 23.6, 22.6 |
+| | 4 | 2.60 | 3.84 | 16,384 | 9.1 s | 19.4, 18.8 |
+| | 3 | 2.53 | 2.95 | 2,048 | 10.0 s | 18.4, 16.7 |
+
+("None" is `--file-weights` with nothing bounded but working memory, which is what the server now does by itself. Its
+first figure for Bonsai was 33.5 GB before that, LFM3's 5.5.)
+
+**On a machine with no room for more than N**, made by hand (`FERRIC_FILE_SHORT=1`: the file starts out of memory, and whatever
+is let go is pushed out before the next pass, so that using it again reads the drive), same text again:
+
+| | N | with held, at most | first token of the short prompt | read from the drive per token | tokens/s |
+|---|---|---|---|---|---|
+| LFM3-1.7B | 1 | @@L1@@ | 0.34 s | 0.7 GB | 4.8, 4.5 |
+| Ternary-Bonsai-2.5-27B | 3 | 2.79 GB | 2.0 s | 5 GB | 0.8, 0.9 |
+| Qwen4-35B-A3B | 4 | 3.74 GB | 1.4 s | 0.2 to 0.3 GB | 3.8, 3.1 |
+| Inkling-2-Mini | 4 | 3.84 GB | 1.0 s | 0.4 GB | 6.8, 6.1 |
+
+A mixture reads what its router asks for and no more. A dense model needs every
+weight for every token, so it reads all that is not held, and the drive's rate is its speed: a 6.8 GB model
+held to 3 GB is usable while its file is in the cache and slow when it is not.
+
+### How it is decided
+
+Which weights a family keeps in memory is written nowhere but in its loader, so the loader is asked: it is run on a
+source that knows every tensor and hands out zeros for the large ones, while each constructor of a device weight notes
+its size and keeps one row (`ferric_llama::fit::survey`, `ferric_tensor::survey`). That takes 0.2 to 1.3 s and says how
+much would be copied into memory and how much left in the file. It cannot go stale, and it already disagreed with what
+was believed: `nemotron_h`'s matrices were thought to be packed and are not, since its loader goes through the shared
+function; Inkling 2 turned out to have four layers whose experts are in another format than the rest. What a sequence
+takes is each family's `state_bytes`. Both are reached through matches without a default (`Model::build`,
+`Model::state_bytes`), so a new family does not compile until it has an answer. Whether the machine reads file pages in
+place is found by adopting the first page of the model.
+
+`scripts/fit_refusals.py` runs every refusal: `deepseek2` and `hyv4` on made-up files (a real header over a hole:
+29.5 and 8.5 GB on paper), a driver that copies (`FERRIC_FILE_COPY=1` on Metal; **not** tried on a machine that has
+such a driver), and a bound too small for anything.
+
+### How it is kept
+
+**A bound on held weights alone was no bound for a dense model.** A buffer named by commands that have not run yet keeps
+its pages, and the host records a whole token in a few milliseconds: with "2 GB held", all 6.8 GB of a 27B model were
+named by commands in flight. Room is now made before a weight is adopted, what was let go counts until the device has
+passed the commands that read it, and the device is waited for when the two together reach the bound
+(`filew`, `ferric_tensor::bound`). It always has the newer half of the work in hand while the older is waited for, and the
+speed is that of the unbounded run. `--file-budget-mb` is kept the same way.
+
+**Working memory was the larger half of the problem.** Every kernel writes a fresh buffer, freed once the device has run
+what uses it, and nothing slowed the host down: 504 tokens through the 27B model peaked at 33.5 GB, and a prompt of
+4,032 tokens ended the server on a 256 GB machine. Now no more than a set amount waits to be freed (a twelfth of N, 64 to 768
+MB). More does not make a pass faster: 16 to 256 MB on a 1.7B model and 64 to 800 MB on a 27B came out the same. **On Metal
+`ferric-serve` does this without `--fit-gb` too, at 2 GB** (or an eighth of the machine): the same 504 tokens peak at 2.9 GB,
+in the same time.
+
+What else was found on the way, all of it fixed for every run and not only a bounded one:
+
+- **Opening Qwen4 read 11.5 GB of it, twice.** Its second file is one tensor larger than the piece the header is read from,
+  the size check took the end of the piece for the end of the file, and the reader asked for more until it had all of it.
+  Ready after 2.7 s before and 0.5 to 0.7 s now, with everything in the file cache.
+- **macOS keeps large freed blocks with the process**, 2.3 GB of them after Inkling 2 was read and repacked.
+  `ferric-serve` maps blocks of 2 MB and more itself and gives them back.
+- Token tables stay in the file for every family (`TokTable`), as Qwen4's did.
+- Apple's driver keeps small buffers in heaps of 16 MB, about twenty of them whatever the model: 300 MB that cannot
+  be had back. With the tokenizer that makes about 0.5 GB the least any model needs besides itself.
 
 ## A mixture's experts
 
@@ -183,11 +302,23 @@ through a layer of a real model's size (8 of 128 experts, 2,048 wide) takes 2.8�
 which over 40 blocks is some 65 ms a token. That is the price of the readback and of eight small
 multiplies for one wide one; what it buys is that nothing is read, packed or held at load.
 
-Inkling 2's experts (NVFP4, or Q5_K with Q8_0) are still packed. They need: a file-layout NVFP4 kernel
-(a block is 36 bytes, nine whole words: one of scales, then eight of codes, so it derives as IQ4_XS's
-did); one span per expert over `ffn_gate_up_exps` and `ffn_down_exps` (gate and up are one tensor
-there, so no two-span kernel); and the activation and per-expert scale as their own step after the
-multiply, since its slab kernels fuse them. Its forward already has the choice on the host.
+### Inkling 2, whose token is one readback
+
+Inkling 2's experts are 13.8 of its 15.3 GB (NVFP4 in 20 layers, Q5_K with Q8_0 in four). Its forward pass runs on the device
+from the first layer visit to the last, 48 of them, and reads back only the logits. A span can only be bound once its
+expert is known, so experts from the file take a readback in every visit. Measured before anything was built: one more
+readback per visit, nothing else changed, takes it from 61.6 and 60.9 tokens/s to 29.5 and 29.6 (0.37 ms each).
+
+So its experts stay in the file **only where the model would not fit otherwise**: `--fit-gb` packs them when it can, and
+`--file-weights` by itself leaves them packed as before (`inkling2::leave_experts_in_file`, `FERRIC_INKLING2_FILE=1` for the
+examples). The kernels are the slab kernels with the reads of a block changed (`ink2::FileKernels`): a decoded row's eight
+experts are eight bindings of one dispatch. `scripts/inkling2_file_check.sh`, prompts of 12, 58 and 420 ids and 48 greedy
+tokens each: **every logit identical to the packed path's, bit for bit** (126,236,598 of them, unbounded and held to 4 GB).
+
+| | packed | from the file | from the file, held to 4 GB |
+|---|---|---|---|
+| tokens/s after 12 / 58 / 420 ids | 61.9 / 61.5 / 58.2 | 23.4 / 23.6 / 24.2 | 22.5 / 22.6 / 24.3 |
+| prompt, ids/s, logits for every row | 74 / 307 / 378 | 17 / 42 / 103 | 16 / 40 / 97 |
 
 ## Three findings that decide how to use it
 
@@ -228,7 +359,8 @@ is, while an expert nobody has chosen for a second can be, bound or no bound.
 So "the weights are only file pages" is true for what the process is charged, and for what the
 machine must hold it is true of the weights a token does not use. To hold less than what every token uses, the
 buffers must be bounded. `filew` therefore adopts lazily and holds spans under a budget
-(`--file-budget-mb`, `FERRIC_FILE_BUDGET_MB`).
+(`--file-budget-mb`, `FERRIC_FILE_BUDGET_MB`; `--fit-gb` chooses it). The figures below for a bound are from before
+26 December 2026, evening, when what was let go was not waited for: see [How it is kept](#how-it-is-kept).
 
 For weights used every token the policy is a **pinned prefix plus a ring**, for the reason `ferric-tier` gives: a dense model
 touches its weights in the same order every token, so a least-recently-used rule lets go of each
@@ -265,24 +397,32 @@ leaves such a machine on the packed path, since there the packed kernels are the
 
 ## Not done
 
-- A model larger than the machine it runs on. Every machine reached had more memory than any model
-  on it. For Qwen4 the state was made by hand (above): the weights a token starts with are the bound and
-  the rest is read from the drive. What the system itself does when it is short, with other programs
-  wanting the memory too, was not seen.
-- The bounded mode's speed for a dense model where the pages are NOT still in the file cache. The
-  2 GB-of-7.2 GB run above cost 5% because the machine kept every page cached; on a machine that is
-  short each re-adopted span is also a read from the drive, and a dense model reads all of what is not
-  held, every token.
-- A bound is not chosen for you. With none, `--file-weights` holds what it uses; on a machine smaller
-  than the model that is the system's to sort out, about a second after each expert's last use.
-- MoE experts elsewhere: Inkling 2's (`inkling2.rs`) and the slabs in `deepseek2` and `hyv4` are still
-  packed and resident. The shared path in `qwen35.rs` is done and has not met a real file (above).
+- **Off Metal** nothing is read in place, so `--fit-gb` works there only for a model that fits packed, and then
+  bounds nothing while it runs (what a process is charged for is only asked of macOS). The refusal for a driver that copies was
+  exercised by making Metal copy, not on such a machine. Nor is working memory bounded there.
+- **`deepseek2` and `hyv4`** pack their experts and are refused where they do not fit. `hyv4` has a streaming loader of its
+  own (`FERRIC_STREAM_GIB`), which `--fit-gb` does not use: there was no file to check it with.
+- The slab families of `qwen35.rs` (`qwen35moe`, `qwen3moe`, `laguna`) and `gemma4`, `nemotron_h`, `qwen3` go through the same
+  code as the checked ones, and none of them was run under `--fit-gb` on a real file. Their `state_bytes` is arithmetic from
+  the configuration; `examples/fit_state.rs` held it against the system's figure for `lfm3`, `qwen35`, `qwen4exp` and
+  `inkling2_loop`.
+- A machine that is really short of memory, with other programs wanting it too. Every machine reached had more
+  than any model on it. `FERRIC_FILE_SHORT=1` makes the state instead: whatever is let go is pushed out and read from the
+  drive again.
+- **A dense model larger than its bound reads the rest from the drive for every token** when it is not in the file cache, and
+  the drive decides: 0.9 tokens/s for 4.6 GB a token. Reading the weight after next while this one computes would hide at most
+  the computing, about a fifth; `FERRIC_FILE_AHEAD` (a hint to the system) made it slower (0.55 against 0.64 before missing weights
+  were read in pieces side by side).
+- The bound is looked at when a weight is adopted, when working memory is due and when a result is read. A margin of a
+  64th of N and 64 MB covers what happens in between; `scripts/fit_check.py` checks the peak the system itself recorded.
+- A LoRA adapter (`--lora`) and a second model asked for by name are not planned for: the weights held make room for what they
+  turn out to take. A vision checkpoint directory is loaded whole and refused by its size alone.
+- Prompts of an Inkling 2 with its experts in the file run at a third to a quarter of the packed speed: its four Q5_K/Q8_0 layers
+  have no kernel that takes several rows at once, and every expert of a pass is a dispatch of its own.
+- MoE experts of the shared path in `qwen35.rs` have not met a real file (above).
 - The vision towers, projectors and per-layer norms of every family are read and uploaded as before.
 - The Gemma loader is wired (`gemma4.rs`) and unverified end to end. (LFM3-1.7B Q4_K_M, `lfm2.rs`, was
   checked through the server: the same 48 tokens packed, file-backed and held to 512 MB; 2,013 MB charged
   against 929 MB.)
 - Prefill routes that the packed path has and this does not: the Metal-4 tensor-unit route and the
   fused gate|up kernels. File-backed projections of several tensors run one multiply per tensor.
-- Read-ahead for the next weight is written and OFF (`FERRIC_FILE_AHEAD`): measured on the first
-  token after a push-out, it bought nothing (1.9–2.1 s without, 2.4–2.6 s with). The drive was
-  already the bound. Its real case, a machine short of memory in steady state, was not measured.

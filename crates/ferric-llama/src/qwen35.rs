@@ -546,7 +546,7 @@ pub struct Qwen35 {
     ctx: Arc<Context>,
     /// Token embeddings stay packed in *host* RAM: only the prompt's rows are ever needed, so
     /// dequantizing those few rows on the CPU beats parking 338 MB on the GPU for a gather.
-    tok_embd: Vec<u8>,
+    tok_embd: crate::toktable::TokTable,
     emb_type: u32,       // ggml type id of token_embd (for per-row dequant — any quant, not just Q2_0)
     emb_row_bytes: usize, // packed bytes per embedding row
     pub layers: Vec<Layer>,
@@ -1052,6 +1052,18 @@ pub mod route_trace {
 }
 
 impl Qwen35 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let kv = c.n_head_kv * c.head_dim * 2 * n;
+        let layers: usize = self.layers.iter().map(|l| match &l.mixer {
+            Mixer::Gdn(w) => c.n_v_heads * c.head_v_dim() * c.head_k_dim + (c.conv_kernel - 1) * w.qkv_out,
+            Mixer::Attn(_) | Mixer::Lag(_) => kv,
+        }).sum();
+        ((layers + if self.mtp.is_some() { kv } else { 0 }) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Qwen35, String> {
         let mut cfg = Cfg::from_gguf(g)?;
         // Debug aid: FERRIC_MAX_LAYERS=N truncates the model (e.g. to isolate GPU-resource-limit issues).
@@ -1106,7 +1118,7 @@ impl Qwen35 {
         let head = if g.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
         let emb = g.tensor("token_embd.weight").ok_or("no token_embd")?;
         let emb_type = emb.ggml_type;
-        let tok_embd = g.raw("token_embd.weight")?;
+        let tok_embd = crate::toktable::TokTable::load(g, "token_embd.weight")?;
         let emb_row_bytes = tok_embd.len() / cfg.n_vocab;
         let lm_head = rq(ctx, g, rref, head, None)?;
         // The fork's graph check, at load: every folded weight went through a transform-applying site.

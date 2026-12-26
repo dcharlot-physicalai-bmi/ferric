@@ -112,6 +112,7 @@
 //! (`FERRIC_Q4_ROUTES_FROM`), which keeps two runs comparable to the last row;
 //! `scripts/qwen4exp_vs_reference.sh` does that and also prints what happens without it.
 use crate::qwen35::{f32t, qm, qm_cat, qm_pair, Expert, MoeExperts, MoeFfn};
+use crate::toktable::TokTable;
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::{nn, MropeMode, QMatrix, Tensor};
@@ -503,22 +504,6 @@ pub struct Qwen4Exp {
     sel_stats: Mutex<SelectorStats>,
 }
 
-/// The token embedding's stored rows: read once into memory, or left in the mapped model file.
-enum TokTable {
-    Owned(Vec<u8>),
-    #[cfg(not(target_arch = "wasm32"))]
-    File(Arc<ferric_tensor::filew::FileMap>, u64),
-}
-impl TokTable {
-    fn row(&self, i: usize, row_bytes: usize) -> &[u8] {
-        match self {
-            TokTable::Owned(v) => &v[i * row_bytes..(i + 1) * row_bytes],
-            #[cfg(not(target_arch = "wasm32"))]
-            TokTable::File(m, off) => m.bytes(off + (i * row_bytes) as u64, row_bytes),
-        }
-    }
-}
-
 /// What the block selector has done since the model was loaded (all attention blocks together).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SelectorStats {
@@ -738,6 +723,19 @@ pub fn impose_routes(path: Option<&str>) {
 }
 
 impl Qwen4Exp {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let layers: usize = self.layers.iter().map(|l| match &l.mixer {
+            Mixer::Gdn(_) => c.n_v_heads * c.head_v_dim() * c.head_k_dim + (c.conv_kernel - 1) * (2 * c.key_dim() + c.d_inner),
+            // The selector's keys are kept on the host, in vectors that double: every cell's, and one per block.
+            Mixer::Attn(w) => c.n_head_kv * c.head_dim * 2 * n + n.checked_div(w.kpool).map_or(0, |blocks| 2 * c.idx_dim * (n + blocks)),
+        }).sum();
+        let ple = c.ple.as_ref().map_or(0, |p| (p.conv_kernel - 1) * p.ngram * c.hc * c.d);
+        ((layers + ple) * 4) as u64
+    }
+
     /// The trunk alone: the next-N draft block is left in the file.
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Qwen4Exp, String> {
         Self::load_with(ctx, g, false)
@@ -823,14 +821,7 @@ impl Qwen4Exp {
         let emb_type = emb.ggml_type;
         let emb_row_bytes = ferric_gguf::type_size(emb_type, d)?;
         if emb.dims != [d as u64, cfg.n_vocab as u64] { return Err(format!("token_embd is {:?}, expected [{d}, {}]", emb.dims, cfg.n_vocab)); }
-        // Rows are read one at a time on the host, so with file-backed weights the table stays where it is.
-        #[cfg(not(target_arch = "wasm32"))]
-        let in_file = if crate::qwen35::file_weights() {
-            g.tensor_file_range("token_embd.weight").and_then(|(p, off, _)| Some(TokTable::File(crate::qwen35::file_map(p)?, off)))
-        } else { None };
-        #[cfg(target_arch = "wasm32")]
-        let in_file = None;
-        let tok_embd = match in_file { Some(t) => t, None => TokTable::Owned(g.raw("token_embd.weight")?) };
+        let tok_embd = TokTable::load(g, "token_embd.weight")?;
         Ok(Qwen4Exp {
             ones_d: Tensor::from_vec(ctx, &vec![1f32; d], &[d]),
             ties_libcxx: std::env::var("FERRIC_QWEN4_TIES").as_deref() == Ok("libcxx"),
@@ -981,7 +972,7 @@ impl Qwen4Exp {
         let mut v = Vec::with_capacity(tokens.len() * d);
         for &t in tokens {
             assert!((t as usize) < self.cfg.n_vocab, "token id {t} is outside the vocabulary of {}", self.cfg.n_vocab);
-            v.extend(ferric_gguf::deq_raw(self.tok_embd.row(t as usize, rb), d, self.emb_type).expect("embed row"));
+            v.extend(ferric_gguf::deq_raw(&self.tok_embd[t as usize * rb..(t as usize + 1) * rb], d, self.emb_type).expect("embed row"));
         }
         Tensor::from_vec(&self.ctx, &v, &[tokens.len(), d])
     }

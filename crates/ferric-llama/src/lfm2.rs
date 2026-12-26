@@ -243,7 +243,7 @@ pub struct Lfm2 {
     out_norm: Tensor,
     head: QMatrix,
     embd_ty: u32,
-    embd_raw: Vec<u8>,
+    embd_raw: crate::toktable::TokTable,
 }
 
 
@@ -267,6 +267,14 @@ impl Ffn {
 }
 
 impl Lfm2 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let conv = c.kv.iter().filter(|&&k| k == 0).count() * (c.conv_l - 1) * c.d;
+        ((c.kv.iter().sum::<usize>() * c.head_dim * 2 * KvBuf::rows_for(n) + conv) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Lfm2, String> {
         let md = g.metadata();
         // `lfm2moe` prefixes every key with its own arch name, so the prefix is read from the file
@@ -465,7 +473,7 @@ impl Lfm2 {
                       else { ft("token_embd_norm.weight", &[d]) },
             head: if g.tensor("output.weight").is_some() { qm("output.weight") } else { qm("token_embd.weight") },
             embd_ty: g.tensor("token_embd.weight").unwrap().ggml_type,
-            embd_raw: g.raw("token_embd.weight")?,
+            embd_raw: crate::toktable::TokTable::load(g, "token_embd.weight")?,
         })
     }
 

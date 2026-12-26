@@ -89,6 +89,7 @@ enum Picture {
 /// The projector types of `--mmproj`'s file that are read here.
 const QWEN4_PROJECTOR: &str = "qwen3vl_merger";
 const INKLING_PROJECTOR: &str = "inkling2v";
+const QWEN_IMAGE: &str = "<|image_pad|>";
 /// The image placeholder in Inkling 2's chat template.
 const INKLING_IMAGE: &str = "<|unused_200054|>";
 
@@ -119,7 +120,7 @@ pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &
             let tower = ferric_llama::qwen3vl_vision::VisionTower::load_gguf(ctx, &g).map_err(|e| format!("{path}: {e}"))?;
             if m.cfg.rope_sections.is_none() { return Err("this model file has no rope.dimension_sections, so an image has no positions in it".into()); }
             let width = tower.cfg.out_hidden;
-            (Kind::Qwen { tower: Box::new(Tower::Qwen3(tower)), pcfg: PreprocCfg::from_gguf(&g.metadata)? }, width, m.cfg.d, "<|image_pad|>")
+            (Kind::Qwen { tower: Box::new(Tower::Qwen3(tower)), pcfg: PreprocCfg::from_gguf(&g.metadata)? }, width, m.cfg.d, QWEN_IMAGE)
         }
         (Model::Inkling2(m, _), Some(INKLING_PROJECTOR)) => {
             let tower = inkling2_vision::VisionTower::load(ctx, &path)?;
@@ -127,13 +128,22 @@ pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &
             (Kind::Inkling(Box::new(tower)), width, m.cfg.d, INKLING_IMAGE)
         }
         _ => {
-            eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images");
+            if !ferric_tensor::survey::on() { eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images"); }
             return Ok(None);
         }
     };
     if width != d { return Err(format!("{path}: made for a text model of width {width}, this one is {d}")); }
     let img_tok = *vocab.get(image).ok_or_else(|| format!("the vocabulary has no {image} to stand for an image"))?;
     Ok(Some(Vision { kind, img_tok }))
+}
+
+/// The words of a model's vocabulary that stand for an image, which is all [`projector`] looks up in it.
+pub(crate) fn image_words(g: &ferric_gguf::GgufFile) -> HashMap<String, u32> {
+    let Some(ferric_gguf::Meta::Arr(a)) = g.metadata.get("tokenizer.ggml.tokens") else { return HashMap::new() };
+    a.iter().enumerate().filter_map(|(i, m)| match m {
+        ferric_gguf::Meta::Str(s) if s == QWEN_IMAGE || s == INKLING_IMAGE => Some((s.clone(), i as u32)),
+        _ => None,
+    }).collect()
 }
 
 /// Base64, standard or URL-safe alphabet, whitespace and padding ignored.
@@ -430,7 +440,7 @@ impl Engine {
         let card = card(&name, d).ok_or("config.json unreadable")?;
         let reasoning_markers = template.contains("<think>").then(|| ("<think>".to_string(), "</think>".to_string()));
         let spec_gate = std::sync::Mutex::new(crate::specgate::SpecGate::new(model.cfg.n_layer));
-        let n_ctx = crate::ctx_cap(card.context);
+        let n_ctx = crate::fit::context_beside(crate::ctx_cap(card.context), |n| model.state_bytes(n));
         let (im_start, im_end) = (id_of("<|im_start|>"), id_of("<|im_end|>"));
         Ok(Engine {
             ctx, model: Model::Dense(model), aux: shared.aux.clone(), card, chat_template, reasoning_markers,
@@ -439,7 +449,7 @@ impl Engine {
             prefix_cache: None, spec_gate, bpe, spm: None, add_space_prefix: false, tokens, u2b, im_start, im_end,
             bos_id: None, add_bos: false, eos_id: eos.first().copied(), add_eos: false, pooling: None, eos, name,
             token_bytes, specials, rstrip_after: Default::default(), template, prefix: std::cell::RefCell::new(None),
-            n_ctx, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults: Default::default(),
+            n_ctx, sequences: if crate::fit::on() { 1 } else { usize::MAX }, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults: Default::default(),
         })
     }
 }

@@ -12,6 +12,7 @@
 //!             ([..]: only on the loop's later passes, whose messages are all mixed when the pass begins;
 //!             (..): only on full-attention layers)
 //! ```
+use super::file::FileExperts;
 use super::{prof_add, Cache, Cfg, Inkling2, Layer, LoopLayer, Routes, P_ENCODE, P_HOST_EXPERTS, P_WAIT};
 use ferric_core::Context;
 use ferric_tensor::dtype::ink2::{self, BindGroup, Buffer, Dims, Kernels, Mix, Q8Mul, SlabRef, Step, FULL, NONE, WINDOW};
@@ -72,13 +73,17 @@ pub(super) struct DevLayer {
     /// (then multiplied by the generic packed kernels).
     proj: Vec<QMatrix>,
     wo: QMatrix,
-    /// `None`: this layer's experts run on the host.
+    /// `None`: this layer's experts are in the file, or run on the host.
     experts: Option<Experts>,
+    filed: Option<FileExperts>,
 }
 
 impl DevLayer {
-    pub fn load(ctx: &Arc<Context>, g: &impl super::GgufSource, il: usize, generic: bool, gate_up: (&[u8], u32, &[f32]), down: (&[u8], u32),
+    /// `stay`: the experts are left in the file, and `gate_up` and `down` hold no bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(ctx: &Arc<Context>, g: &impl super::GgufSource, il: usize, stay: bool, generic: bool, gate_up: (&[u8], u32, &[f32]), down: (&[u8], u32),
                 shape: (usize, usize, usize)) -> Result<DevLayer, String> {
+        let filed = if stay { Some(FileExperts::open(ctx, g, il, gate_up.2, shape)?) } else { None };
         use crate::qwen35::{qm, qm_cat};
         let b = |s: &str| format!("blk.{il}.{s}");
         let names = [b("attn_q.weight"), b("attn_rel.weight"), b("attn_gate.weight"), b("attn_k.weight"), b("attn_v.weight")];
@@ -89,10 +94,11 @@ impl DevLayer {
         };
         Ok(DevLayer {
             proj, wo: if generic { qm(ctx, g, &b("attn_output.weight"))? } else { qm_cat(ctx, g, &[&b("attn_output.weight")])? },
-            experts: Experts::build(ctx, gate_up.0, gate_up.1, down.0, down.1, gate_up.2, shape),
+            experts: if filed.is_some() { None } else { Experts::build(ctx, gate_up.0, gate_up.1, down.0, down.1, gate_up.2, shape) },
+            filed,
         })
     }
-    pub fn has_experts(&self) -> bool { self.experts.is_some() }
+    pub fn has_experts(&self) -> bool { self.experts.is_some() || self.filed.is_some() }
 }
 
 /// A multiply by a packed matrix: this module's Q8_0 kernel, or the generic one into the same buffer.
@@ -137,7 +143,7 @@ impl Ctrl {
 enum Stream { A, B, Prelude, Bank0, Bank1 }
 
 /// The buffers a pass works in, sized for [`ROWS`] rows.
-struct Work {
+pub(super) struct Work {
     streams: [Buffer; 5],
     /// Normalized block inputs, `[T][n_state][d]`.
     states: Buffer,
@@ -146,11 +152,11 @@ struct Work {
     mixed: Buffer, ain: Buffer,
     pj: Buffer, taps: Buffer, part: Buffer, att: Buffer, ao: Buffer,
     /// The stream after attention; the expert input before and after the controller.
-    finp: Buffer, fmix: Buffer, fx: Buffer,
-    low: Buffer, router: Buffer, selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
-    act: Buffer, moe: Buffer,
+    finp: Buffer, fmix: Buffer, pub fx: Buffer,
+    low: Buffer, router: Buffer, pub selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
+    pub act: Buffer, pub moe: Buffer,
     /// Picks gathered by expert, and the expert outputs before they are weighed: `[T][k][d]`.
-    order: Buffer, tiles: Buffer, each: Buffer,
+    pub order: Buffer, pub tiles: Buffer, pub each: Buffer,
     hidden: Buffer, logits: Buffer,
     /// `[rows, first row]` for the multiplies: of the pass, and of the head.
     rows: Buffer, head_rows: Buffer,
@@ -205,6 +211,8 @@ pub(super) struct Dev {
     ctx: Arc<Context>,
     id: u64,
     k: Kernels,
+    /// For the layers whose experts are in the file.
+    fk: Option<ink2::FileKernels>,
     layers: Vec<DevLayer>,
     /// Per physical layer: every vector of it (see `Dims::offsets`).
     statics: Vec<Buffer>,
@@ -254,6 +262,8 @@ impl Dev {
             situ_linear_beta: c.situ_linear_beta, expert_weights_scale: c.expert_weights_scale, softcap: c.softcap,
         };
         let k = Kernels::new(ctx, &dims)?;
+        let forms = [0, 1].map(|f| dev_layers.iter().any(|l| l.filed.as_ref().is_some_and(|e| e.form == f)));
+        let fk = forms.contains(&true).then(|| ink2::FileKernels::new(ctx, &dims, forms));
         let o = dims.offsets();
         let w = Work::new(ctx, &dims, c.n_vocab);
 
@@ -279,7 +289,7 @@ impl Dev {
             put(o.rel_clip, &l.rel_clip);
             if let Some(b) = &l.sel_bias { put(o.sel_bias, b); }
             // The host applies its own down scale, so its routing weights must come without it.
-            if dl.experts.is_some() { put(o.down_scale, &l.experts.down_scale); } else { put(o.down_scale, &vec![1.0; c.n_expert]); }
+            if dl.has_experts() { put(o.down_scale, &l.experts.down_scale); } else { put(o.down_scale, &vec![1.0; c.n_expert]); }
             put(o.sink, &l.sink.w);
             put(o.rel_bias, &l.rel_bias);
             ink2::weights(ctx, &s)
@@ -382,7 +392,7 @@ impl Dev {
         let sum = k.sum.bind(ctx, &[&w.each, &w.selw, &w.moe]);
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Dev {
-            ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), k, layers: dev_layers, statics, visits, group, sum, out_mix,
+            ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), k, fk, layers: dev_layers, statics, visits, group, sum, out_mix,
             head, head_mul, cap, n_vocab: c.n_vocab, keep_all, w: Mutex::new(w),
             stages: std::env::var("FERRIC_INKLING2_PROF").is_ok_and(|v| v == "2").then(Default::default),
             long: false.into(),
@@ -542,6 +552,13 @@ impl Dev {
             self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
             self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
             match (&v.experts, &v.grouped) {
+                (None, _) if self.layers[v.ip].filed.is_some() => {
+                    let (Some(fe), Some(fk)) = (&self.layers[v.ip].filed, &self.fk) else { unreachable!("made together") };
+                    let tw = std::time::Instant::now();
+                    let sel = self.wait(&w.selw, t * 2 * c.n_expert_used);
+                    waited += tw.elapsed().as_secs_f64();
+                    fe.run(ctx, k, fk, w, &self.sum, &sel, t);
+                }
                 (_, Some((a, b))) if t >= GROUP_FROM => {
                     self.stage("group", || k.group.go(ctx, &self.group, (1, 1, 1)));
                     self.stage("situ/8", || k.situ_grouped.go(ctx, a, k.situ_grouped_groups(t)));
@@ -578,6 +595,8 @@ impl Dev {
             if (vi + 1) % every == 0 { ink2::submit(ctx); }
         }
         self.stage("out_mix", || k.mix.go(ctx, &self.out_mix, (t, 1, 1)));
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(t);
         for (n, cache) in lens.iter().zip(caches.iter_mut()) {
             cache.pos += n;
             cache.dev.as_mut().expect("prepared").flip ^= 1;

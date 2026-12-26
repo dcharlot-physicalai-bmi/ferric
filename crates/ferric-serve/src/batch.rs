@@ -73,6 +73,9 @@ pub(crate) trait ServeModel {
     /// loop below runs with `max_batch == 1` and never calls `decode` with more than one sequence.
     fn can_batch(&self) -> bool;
 
+    /// The most sequences this model may run at once, whatever the server allows (`--fit-gb`).
+    fn sequences(&self) -> usize { usize::MAX }
+
     /// Tokenize a chat request's `messages`. `Err` = a message this path cannot feed (a 400).
     /// A chat request's prompt, rendered by the same rules as the serial path (template kwargs included).
     fn encode_chat(&self, req: &Value) -> Result<Vec<u32>, String>;
@@ -502,7 +505,7 @@ impl<M: ServeModel> Slot<M> {
     fn new(l: Loaded<M>, keep_alive: Option<std::time::Duration>, startup: bool, max_batch: usize) -> Slot<M> {
         // A model that cannot batch runs the SAME loop with one slot. There is no second code path to
         // rot: the fallback differs only in `max_batch` and in `decode` taking the solo forward.
-        let max_batch = if l.m.can_batch() { max_batch.max(1) } else { 1 };
+        let max_batch = if l.m.can_batch() { max_batch.min(l.m.sequences()).max(1) } else { 1 };
         Slot { key: l.key, m: l.m, bytes: l.bytes, sched: Scheduler::new(max_batch), gens: Vec::new(),
                keep_alive, last: std::time::Instant::now(), startup }
     }
@@ -1011,6 +1014,7 @@ impl ServeModel for Engine {
     fn energy_end(&self, t: Option<crate::energy::Ticket>, tokens: usize) -> Value { self.energy.end(t, tokens) }
     fn cards(&self) -> Vec<(String, Value)> { Engine::cards(self).iter().map(|c| (c.name.clone(), c.tag_entry())).collect() }
     fn context(&self) -> usize { self.n_ctx }
+    fn sequences(&self) -> usize { self.sequences }
 }
 
 // ---------------------------------------------------------------------------------------------

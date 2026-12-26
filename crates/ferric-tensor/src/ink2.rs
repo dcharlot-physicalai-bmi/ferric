@@ -194,6 +194,7 @@ pub fn work(ctx: &Context, n: usize) -> Buffer { crate::empty(ctx, n) }
 
 /// Weights, or any constant f32s.
 pub fn weights(ctx: &Context, data: &[f32]) -> Buffer {
+    let data = crate::survey::first_page(data);
     ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ink2.w"), contents: bytemuck::cast_slice(data),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST })
 }
@@ -208,6 +209,9 @@ pub fn set_uniform(ctx: &Context, b: &Buffer, data: &[u32]) { ctx.queue.write_bu
 
 /// Write f32s at element `at`, ordered like [`set_uniform`].
 pub fn upload(ctx: &Context, b: &Buffer, at: usize, data: &[f32]) { ctx.queue.write_buffer(b, (at * 4) as u64, bytemuck::cast_slice(data)); }
+
+/// As [`upload`], from the start and in whole words.
+pub fn upload_words(ctx: &Context, b: &Buffer, data: &[u32]) { ctx.queue.write_buffer(b, 0, bytemuck::cast_slice(data)); }
 
 /// Copy the first `n` f32s of `src` into `dst` (submits what was batched first).
 pub fn copy(ctx: &Context, src: &Buffer, dst: &Buffer, n: usize) {
@@ -486,6 +490,159 @@ pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_
 enum SlabKernel { SituNvfp4, SituQ5K, DownNvfp4, DownQ8 }
 /// A bound expert slab.
 pub struct Slab { form: SlabKernel, bg: BindGroup }
+
+// ---- experts read from the model file ---------------------------------------------------------
+//
+// The same experts, each a span of the mapped file (`crate::filew`) and not a row range of a packed slab: the
+// kernels above with the reads of a block changed and nothing else, so every sum is formed in the same order
+// and the bits are the slab's. What a slab keeps apart (`aux`, `codes`) lies together in a file's block:
+//
+//   NVFP4   nine words: a block's four scales in the first, its codes in the other eight
+//   Q5_K    44 words: scale and offset, three of sub-block scales, eight of high bits, 32 of codes
+//   Q8_0    34 bytes: a 16-bit scale, then the codes, so every other block is two bytes off the word grid
+//
+// What it costs is that the choice has to come back to the host before the spans it names can be bound.
+
+/// Replace, and fail where the kernel text no longer has it: a kernel edit must not leave a read behind.
+fn swap(s: &str, from: &str, to: &str) -> String {
+    assert!(s.contains(from), "experts from the file: `{from}` is no longer in the kernel text");
+    s.replace(from, to)
+}
+
+/// `row_dot` over an expert's span: `w` is its binding, `at` where it starts (a word; for Q8_0 a byte), `i` a suffix.
+fn row_dot_in_file(form: u32, w: &str, at: &str, i: usize) -> String {
+    let s = match form {
+        40 => {
+            let s = swap(ROWDOT_NVFP4, "aux[bi]", &format!("{w}[{at} + bi * 9u]"));
+            swap(&s, "codes[bi * 8u + ", &format!("{w}[{at} + bi * 9u + 1u + "))
+        }
+        13 => {
+            let s = swap(ROWDOT_Q5_K, "let ab = bi * 4u; let cb40 = bi * 40u;", &format!("let ab = {at} + bi * 44u; let cb40 = ab + 12u; let qh5 = ab + 4u;"));
+            let s = swap(&s, "__INNER__", &swap(Q5_K_INNER, "codes[cb40 + 32u + w]", "codes[qh5 + w]"));
+            format!("{Q4_K_HELPERS}{s}").replace("aux[", &format!("{w}[")).replace("codes[", &format!("{w}["))
+                .replace("scbyte(", &format!("scbyte_{i}(")).replace("scmin(", &format!("scmin_{i}("))
+        }
+        8 => {
+            let s = swap(ROWDOT_Q8, "let sw = unpack2x16float(aux[bi >> 1u]);", &format!("let bb = {at} + bi * 34u;"));
+            let s = swap(&s, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", &format!("let d = unpack2x16float(({w}[bb >> 2u] >> (8u * (bb & 3u))) & 0xffffu).x;"));
+            let s = swap(&s, "codes[bi * 8u + w]", &format!("word_{i}(bb + 2u + 4u * w)"));
+            format!("fn word_{i}(p: u32) -> u32 {{ let o = p >> 2u; if ((p & 3u) == 0u) {{ return {w}[o]; }} return ({w}[o] >> 16u) | ({w}[o + 1u] << 16u); }}{s}")
+        }
+        t => unreachable!("no expert kernel for ggml type {t}"),
+    };
+    swap(&s, "fn row_dot(", &format!("fn row_dot_{i}("))
+}
+
+/// The forms a layer's experts may have in the file: ggml types of gate|up and down.
+pub const FILE_FORMS: [(u32, u32); 2] = [(40, 40), (13, 8)];
+
+/// The kernels for experts in the file. `row`: a row's K experts in one dispatch, as the slab kernels run
+/// them, each expert's span a binding; one pair for each of [`FILE_FORMS`] in use. `tiled`: one NVFP4 expert
+/// over tiles of its rows ([`GROUP_WGSL`]).
+pub struct FileKernels { row: [Option<(Kernel, Kernel)>; 2], tiled: Option<(Kernel, Kernel)> }
+
+/// An expert's two spans, gate|up and down: the buffer, and the byte it starts at.
+pub type ExpertSpans = [(std::sync::Arc<Buffer>, u32); 2];
+
+impl FileKernels {
+    /// Lanes a gate|up and a down row are split over: the slab kernels' choice, which decides the order of a sum.
+    fn parts(c: &Dims, form: usize) -> (usize, usize) {
+        let (up, down) = [(64, 64), (256, 32)][form];
+        (split(c.d / up, SITU_LANES), split(c.ff / down, DOWN_LANES).min(256 / c.n_used))
+    }
+    fn header(c: &Dims) -> String { format!("{}{NVFP4_VEC}", Kernels::header(c)) }
+    fn finish(c: &Dims, src: &str, parts: usize) -> String {
+        src.replace("__PARTS__", &parts.to_string()).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta))
+    }
+    fn row_sources(c: &Dims, form: usize) -> [(&'static str, String); 2] {
+        let (up_ty, down_ty) = FILE_FORMS[form];
+        let (situ_parts, down_parts) = Self::parts(c, form);
+        // One `row_dot` per slot, each over its own binding.
+        let dots = |ty: u32, from: usize| -> String {
+            let each: String = (0..c.n_used).map(|i| format!("@group(0) @binding({}) var<storage,read> w{i}: array<u32>;\n{}", from + i,
+                row_dot_in_file(ty, &format!("w{i}"), &format!("F[{}].{}", i / 4, ["x", "y", "z", "w"][i % 4]), i))).collect();
+            let pick: String = (0..c.n_used).map(|i| format!("case {i}u: {{ return row_dot_{i}(row, r, in_dim, first, step); }} ")).collect();
+            format!("{each}fn row_dot(slot: u32, row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {{ switch slot {{ {pick}default: {{ return 0.0; }} }} }}\n")
+        };
+        let slab = "@group(0) @binding(1) var<storage,read>        codes:  array<u32>;\n@group(0) @binding(2) var<storage,read>        aux:    array<u32>;\n";
+        // Where each slot's span starts, and in the last vector the row.
+        let at = "@group(0) @binding(1) var<uniform> F: array<vec4<u32>, 3>;\n";
+        let s = swap(&swap(SITU_WGSL, slab, at), "@binding(3)", "@binding(2)").replace("@binding(4)", "@binding(3)").replace("@binding(5)", "@binding(4)");
+        let s = swap(&swap(&swap(&s, "let base = e * (2u * FF) + o;", ""), "row_dot(base, ", "row_dot(wg.y, o, "), "row_dot(base + FF, ", "row_dot(wg.y, o + FF, ");
+        let situ = swap(&s, "wg.z", "F[2].x").replace("__XTYPE__", "vec4<f32>").replace("__ROWDOT__", &dots(up_ty, 5))
+            .replace("__OPW__", &(64 / situ_parts).to_string()).replace("__LANES__", &(64 / situ_parts * situ_parts).to_string());
+        let s = swap(&swap(DOWN_WGSL, slab, at), "@binding(3)", "@binding(2)").replace("@binding(4)", "@binding(3)");
+        let s = swap(&swap(&s, "let e = u32(selw[sb + K + slot]);", ""), "row_dot(e * D + wg.x, ", "row_dot(slot, wg.x, ");
+        let down = swap(&s, "wg.y", "F[2].x").replace("__XTYPE__", "vec4<f32>").replace("__ROWDOT__", &dots(down_ty, 4))
+            .replace("__LANES__", &(down_parts * c.n_used).to_string());
+        let h = Self::header(c);
+        let labels = [["ink2.situ_file_nvfp4", "ink2.down_file_nvfp4"], ["ink2.situ_file_q5k", "ink2.down_file_q8"]][form];
+        [(labels[0], Self::finish(c, &format!("{h}{situ}"), situ_parts)), (labels[1], Self::finish(c, &format!("{h}{down}"), down_parts))]
+    }
+    /// One NVFP4 expert: `F` is its span's first word and its first tile.
+    fn tiled_sources(c: &Dims) -> [(&'static str, String); 2] {
+        let tiled = |src: &str, blocks: &[&str], first: &str| {
+            let s = blocks.iter().fold(src.to_string(), |s, b| swap(&swap(&s, &format!("aux[{b}]"), &format!("codes[F.x + ({b}) * 9u]")),
+                                                                    &format!("codes[({b}) * 8u + "), &format!("codes[F.x + ({b}) * 9u + 1u + ")));
+            let s = swap(&s, "@group(0) @binding(2) var<storage,read>        aux:    array<u32>;", "@group(0) @binding(2) var<uniform> F: vec4<u32>;");
+            swap(&swap(&s, "tiles[wg.y]", "tiles[F.y + wg.y]"), first, "o * NBLK")
+        };
+        let (h, (situ_parts, down_parts)) = (Self::header(c), Self::parts(c, 0));
+        [("ink2.situ_file_tiled", Self::finish(c, &format!("{h}{}", tiled(SITU_TILED_WGSL, &["bg + blk", "bu + blk"], "(e * (2u * FF) + o) * NBLK")), situ_parts)),
+         ("ink2.down_file_tiled", Self::finish(c, &format!("{h}{}", tiled(DOWN_TILED_WGSL, &["b0 + blk"], "(tile.x * D + o) * NBLK")), down_parts))]
+    }
+
+    /// Whether this fabric binds as many buffers at once as these kernels need.
+    pub fn runs_on(ctx: &Context, n_used: usize) -> bool { n_used <= 8 && ctx.device.limits().max_storage_buffers_per_shader_stage as usize >= n_used + 4 }
+
+    /// `forms`: which of [`FILE_FORMS`] the model's layers have.
+    pub fn new(ctx: &Context, c: &Dims, forms: [bool; 2]) -> FileKernels {
+        let pair = |s: [(&'static str, String); 2]| (Kernel::new(ctx, s[0].0, &s[0].1), Kernel::new(ctx, s[1].0, &s[1].1));
+        FileKernels { row: [0, 1].map(|i| forms[i].then(|| pair(Self::row_sources(c, i)))), tiled: forms[0].then(|| pair(Self::tiled_sources(c))) }
+    }
+
+    /// Row `row` through its K experts, given in the order of its slots: what the two slab kernels do for that row.
+    /// `at`: two uniforms of twelve words that no other dispatch of the submission reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row(&self, ctx: &Context, c: &Dims, form: usize, row: usize, experts: &[ExpertSpans], x: &Buffer, scale: &Buffer, selw: &Buffer, act: &Buffer, out: &Buffer, at: &[Buffer; 2]) {
+        let (situ, down) = self.row[form].as_ref().expect("made for the forms the model has");
+        for (part, u) in at.iter().enumerate() {
+            let mut first = [0u32; 12];
+            let bytes = [FILE_FORMS[form].0, FILE_FORMS[form].1][part] == 8;
+            for (w, e) in first.iter_mut().zip(experts) { *w = if bytes { e[part].1 } else { e[part].1 / 4 }; }
+            first[8] = row as u32;
+            set_uniform(ctx, u, &first);
+        }
+        let bind = |k: &Kernel, part: usize, head: &[&Buffer]| k.bind(ctx, &head.iter().copied().chain(experts.iter().map(|e| e[part].0.as_ref())).collect::<Vec<_>>());
+        situ.go(ctx, &bind(situ, 0, &[x, &at[0], act, selw, scale]), (c.ff.div_ceil(64 / Self::parts(c, form).0), c.n_used, 1));
+        down.go(ctx, &bind(down, 1, &[act, &at[1], out, selw]), (c.d, 1, 1));
+    }
+
+    /// One NVFP4 expert over its rows, tiles `first..first + n` of `tiles`; [`Kernels::sum`] weighs what `each` holds after all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert(&self, ctx: &Context, c: &Dims, e: &ExpertSpans, (first, n): (usize, usize), x: &Buffer, scale: &Buffer, act: &Buffer, each: &Buffer, order: &Buffer, tiles: &Buffer) {
+        let (situ, down) = self.tiled.as_ref().expect("made for the forms the model has");
+        let at = |part: usize| uniform(ctx, &[e[part].1 / 4, first as u32, 0, 0]);
+        situ.go(ctx, &situ.bind(ctx, &[x, &e[0].0, &at(0), act, order, tiles, scale]), (c.ff.div_ceil(64), n, 1));
+        down.go(ctx, &down.bind(ctx, &[act, &e[1].0, &at(1), each, order, tiles]), (c.d.div_ceil(64), n, 1));
+    }
+}
+
+/// What [`GROUP_WGSL`] writes, `order` and `tiles`, and per expert in order `(expert, first tile, tiles)`.
+pub type Grouped = (Vec<u32>, Vec<[u32; 4]>, Vec<(usize, usize, usize)>);
+
+/// [`GROUP_WGSL`] on the host, for picks that are here already: `ids[i]` is the expert of pick `i`.
+pub fn group_picks(ids: &[u32]) -> Grouped {
+    let mut order: Vec<u32> = (0..ids.len() as u32).collect();
+    order.sort_by_key(|&i| (ids[i as usize], i));
+    let (mut tiles, mut experts, mut at) = (Vec::new(), Vec::new(), 0u32);
+    for of_one in order.chunk_by(|a, b| ids[*a as usize] == ids[*b as usize]) {
+        let (e, first) = (ids[of_one[0] as usize], tiles.len());
+        for t in of_one.chunks(8) { tiles.push([e, t.len() as u32, at, 0]); at += t.len() as u32; }
+        experts.push((e as usize, first, tiles.len() - first));
+    }
+    (order, tiles, experts)
+}
 
 // exp, tanh and the sigmoid to about one unit in the last place. The built-in ones of a GPU may be off by four or
 // five, and this model feeds each visit's output to the next 47: with them a visit was three times as far from the
@@ -1496,11 +1653,33 @@ mod tests {
         assert!(worst[0] <= 1.5 && worst[1] <= 2.5 && worst[2] <= 2.5, "{worst:?}");
     }
 
+    /// The kernels for experts in the file have no slab to read (that they read the file right is
+    /// `scripts/inkling2_file_check.sh`'s to say).
+    #[test]
+    fn the_file_kernels_have_no_slab() {
+        let d = mini();
+        for (label, src) in (0..FILE_FORMS.len()).flat_map(|i| FileKernels::row_sources(&d, i)).chain(FileKernels::tiled_sources(&d)) {
+            assert!(!src.contains("aux[") && !src.contains(" aux:"), "{label} still reads a slab's scales");
+            assert!(!src.contains("* 8u +") && !src.contains("* 40u"), "{label} still reads a slab's codes");
+        }
+    }
+
+    #[test]
+    fn picks_are_grouped_as_the_kernel_groups_them() {
+        let ids = [5, 2, 5, 9, 2, 5, 5, 5, 5, 5, 5, 5, 5];
+        let (order, tiles, experts) = group_picks(&ids);
+        assert_eq!(order, [1, 4, 0, 2, 5, 6, 7, 8, 9, 10, 11, 12, 3]);
+        assert_eq!(tiles, [[2, 2, 0, 0], [5, 8, 2, 0], [5, 2, 10, 0], [9, 1, 12, 0]]);
+        assert_eq!(experts, [(2, 0, 1), (5, 1, 2), (9, 3, 1)]);
+    }
+
     #[test]
     fn every_kernel_validates_without_a_gpu() {
         let d = mini();
         d.check().unwrap();
         let mut all = Kernels::sources(&d);
+        for form in 0..FILE_FORMS.len() { all.extend(FileKernels::row_sources(&d, form)); }
+        all.extend(FileKernels::tiled_sources(&d));
         for (rows, cols) in [(d.proj_rows(), d.d), (d.d, d.n_head * d.head_dim), (200_058, d.d)] {
             for flat in [false, true] { all.push(("ink2.q8", q8_source(rows, cols, flat))); }
         }

@@ -472,7 +472,7 @@ impl QKvCache {
 
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = need.max(self.cap * 2).max(64);
+            let new_cap = crate::grown_rows(self.cap, need);
             self.grow(ctx, new_cap);
         }
 

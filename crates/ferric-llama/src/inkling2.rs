@@ -55,6 +55,22 @@ use std::sync::Arc;
 
 #[path = "inkling2_dev.rs"]
 mod dev;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "inkling2_file.rs"]
+mod file;
+/// No file to map in a browser.
+#[cfg(target_arch = "wasm32")]
+mod file {
+    use ferric_tensor::dtype::ink2;
+    pub(super) struct FileExperts { never: std::convert::Infallible, pub form: usize }
+    impl FileExperts {
+        pub fn can_open(_: &ferric_core::Context, _: &impl super::GgufSource, _: usize, _: usize, _: (usize, usize, usize)) -> bool { false }
+        pub fn open(_: &std::sync::Arc<ferric_core::Context>, _: &impl super::GgufSource, _: usize, _: &[f32], _: (usize, usize, usize)) -> Result<Self, String> {
+            Err("no model file to read experts from here".into())
+        }
+        pub fn run(&self, _: &ferric_core::Context, _: &ink2::Kernels, _: &ink2::FileKernels, _: &super::dev::Work, _: &ink2::BindGroup, _: &[f32], _: usize) { match self.never {} }
+    }
+}
 use dev::Want;
 
 /// How ggml's CPU backend sees the activation going into a matmul with this weight: it converts the
@@ -219,7 +235,7 @@ pub struct Inkling2 {
     /// Only the first `n_vocab` (unpadded) rows: the padded rows are cut from the logits anyway.
     head: Mat,
     embd_ty: u32,
-    embd_raw: Vec<u8>,
+    embd_raw: crate::toktable::TokTable,
     /// The device path, or `None` on the host path.
     dev: Option<Box<dev::Dev>>,
     /// Routing decisions recorded or imposed (see [`Routes`]).
@@ -238,6 +254,16 @@ pub struct Inkling2 {
     keep_all: bool,
     /// Optional per-layer-visit trace on stderr (`FERRIC_INKLING2_TRACE=1`): sums of the last row.
     trace: bool,
+}
+
+static IN_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether models loaded from now on leave their experts in the model file, when weights stay there at all
+/// (`qwen35::file_weights`): 13.8 of Inkling-2-Mini's 15 GB, for less than half its speed. Off by default, unless
+/// `FERRIC_INKLING2_FILE=1`: with all of them in memory a decoded token is one readback, and this takes one
+/// for each of its 48 layer visits, since a span can only be bound once its expert is known.
+pub fn leave_experts_in_file(on: bool) { IN_FILE.store(on, std::sync::atomic::Ordering::Relaxed); }
+fn experts_in_file() -> bool {
+    IN_FILE.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("FERRIC_INKLING2_FILE").is_ok_and(|v| v == "1")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,6 +617,17 @@ fn vec_of(g: &impl GgufSource, name: &str, dims: &[usize]) -> Result<Vec<f32>, S
 }
 
 impl Inkling2 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let kv = c.head_dim * self.layers[0].n_head_kv * 2;
+        let conv = 2 * (c.conv_l - 1) * (kv + 2 * c.d);
+        // The device's buffers are powers of two; a window layer's stops at its window and one pass.
+        let (full, near) = (n.next_power_of_two().max(256), (c.n_swa + 256).next_power_of_two());
+        (c.window.iter().map(|w| kv * if *w { full.min(near) } else { full } + conv).sum::<usize>() * 4) as u64
+    }
+
     /// Load for the host: every multiply on threads. The reference path.
     pub fn load(g: &impl GgufSource) -> Result<Inkling2, String> { Self::load_impl(g, None) }
 
@@ -745,6 +782,8 @@ impl Inkling2 {
             let attn_res_query = if il > 0 {
                 Some(vec_of(g, &b("attn_res_query.weight"), &if swa[il] { vec![d] } else { vec![d, 3] })?)
             } else { None };
+            // Left in the file where that was asked for and the device can read them there.
+            let stay = dev.is_some_and(|(ctx, _)| file::FileExperts::can_open(ctx, g, il, n_expert_used, (n_expert, expert_ff, d)));
             let ex = |name: &str, rows: usize, cols: usize| -> Result<(Vec<u8>, u32, Vec<f32>), String> {
                 let wn = b(&format!("{name}.weight"));
                 let t = g.tensor(&wn).ok_or_else(|| format!("inkling2: missing tensor {wn}"))?;
@@ -756,8 +795,8 @@ impl Inkling2 {
                 let row = ferric_gguf::type_size(t.ggml_type, cols)
                     .map_err(|e| format!("inkling2: {wn} (ggml type {}): {e}", t.ggml_type))?;
                 let ty = t.ggml_type;
-                let raw = g.raw(&wn)?;
-                if raw.len() != n_expert * rows * row {
+                let raw = if stay { Vec::new() } else { g.raw(&wn)? };
+                if !stay && raw.len() != n_expert * rows * row {
                     return Err(format!("inkling2: {wn} holds {} bytes, its shape says {}", raw.len(),
                                        n_expert * rows * row));
                 }
@@ -774,7 +813,7 @@ impl Inkling2 {
             let (mut gate_up, gate_up_ty, gate_up_scale) = ex("ffn_gate_up_exps", 2 * expert_ff, d)?;
             let (mut down, down_ty, down_scale) = ex("ffn_down_exps", d, expert_ff)?;
             if let Some((ctx, generic)) = dev {
-                let dl = dev::DevLayer::load(ctx, g, il, generic, (&gate_up, gate_up_ty, &gate_up_scale), (&down, down_ty), (n_expert, expert_ff, d))?;
+                let dl = dev::DevLayer::load(ctx, g, il, stay, generic, (&gate_up, gate_up_ty, &gate_up_scale), (&down, down_ty), (n_expert, expert_ff, d))?;
                 if dl.has_experts() { (gate_up, down) = (Vec::new(), Vec::new()); } else { host_experts.push((il, gate_up_ty, down_ty)); }
                 dev_layers.push(dl);
                 // A long burst of buffer creation can lose contents on Metal (`Context::flush`).
@@ -868,7 +907,7 @@ impl Inkling2 {
             out_norm, out_res_query,
             head: Mat { w: hw, rows: n_vocab, cols: d, kind: kind_of(ht.ggml_type) },
             embd_ty: et.ggml_type,
-            embd_raw: g.raw("token_embd.weight")?,
+            embd_raw: crate::toktable::TokTable::load(g, "token_embd.weight")?,
             dev: on_device,
             ref_emulation: keep && std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2"),
             ref_emulation_f16: keep && std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "2"),

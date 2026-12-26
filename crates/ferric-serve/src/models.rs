@@ -68,6 +68,9 @@ pub(crate) fn model_bytes(p: &Path) -> u64 { if p.is_dir() { crate::vision::weig
 
 pub(crate) struct Hub {
     shared: Shared,
+    /// How many requests at once the command line asks for, and the default: `--fit-gb` weighs both
+    /// against the context.
+    batch: (Option<usize>, usize),
     dirs: Vec<PathBuf>,
     /// Names given on the command line (`--name`), by key.
     names: HashMap<String, String>,
@@ -103,8 +106,8 @@ fn total_bytes(path: &Path) -> u64 {
 fn base_name(s: &str) -> &str { s.strip_suffix(":latest").unwrap_or(s) }
 
 impl Hub {
-    pub(crate) fn new(shared: Shared) -> Hub {
-        Hub { shared, dirs: vec![hub_dir()], names: HashMap::new(), headers: HashMap::new(), info: HashMap::new() }
+    pub(crate) fn new(shared: Shared, asked_batch: Option<usize>, max_batch: usize) -> Hub {
+        Hub { shared, batch: (asked_batch, max_batch), dirs: vec![hub_dir()], names: HashMap::new(), headers: HashMap::new(), info: HashMap::new() }
     }
 
     /// A name for the model at `key` other than its file stem (`--name`).
@@ -250,9 +253,12 @@ impl batch::Source for Hub {
         let shared = self.shared.clone();
         // `Engine::load_in` refuses a bad file by panicking (fail-closed at startup is its contract); a
         // model loaded for a request must refuse THAT request, not take the server down.
-        let eng = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if Path::new(key).is_dir() {
-                Engine::load_hf_in(&shared, key, name.clone())
-            } else { Ok(Engine::load_in(&shared, key, name.clone())) }))
+        let (asked, most) = self.batch;
+        let eng = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let plan = crate::fit::plan(&shared.ctx, key, &name, asked, most)?;
+                if Path::new(key).is_dir() { Engine::load_hf_in(&shared, key, name.clone()) }
+                else { Ok(Engine::load_in(&shared, key, name.clone(), plan)) }
+            }))
             .map_err(|p| p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "the loader panicked".to_string()))??;
         eprintln!("ferric-serve: loaded {name} in {:.1} s ({} layers, context {}{})", t.elapsed().as_secs_f64(), eng.model.n_layer(), eng.n_ctx,
