@@ -197,7 +197,6 @@ fn main() {
             report("ferric's rows, prompt + greedy", &want, &lg, Some(LOGIT_TOL));
             println!("    greedy ids: {same}/{n_gen} the same");
             if r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
-            if ids.len() > 600 { println!("  (a long prompt: no controls)"); continue; }
             let refrows = f32s(&format!("{}/{}.rows.f32", pos[1], job.name));
             let from_ref = all(&refrows).0;
             report("the reference's rows, prompt", &want, &from_ref, Some(LM_TOL));
@@ -207,6 +206,7 @@ fn main() {
             let mut s = 1u64;
             let nudged: Vec<f32> = refrows.iter().map(|&x| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x + if s >> 63 == 0 { 1e-5 } else { -1e-5 } * rms }).collect();
             report("  those nudged by 1e-5, self vs self", &from_ref, &all(&nudged).0, None);
+            if ids.len() > 600 { println!("  (a long prompt: no controls)"); continue; }
             if j == 0 {
                 let mut c = Cache::new(&m.cfg);
                 let mut lg3 = m.forward(&toks[..at], &mut c).expect("forward");
