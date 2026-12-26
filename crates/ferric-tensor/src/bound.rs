@@ -143,7 +143,7 @@ pub(crate) fn before_alloc(ctx: &Context, bytes: u64) {
         while FLIGHT.with_borrow(|f| { let t = f.total().fresh; t > 0 && t + bytes > work }) { retire(ctx); }
         // What does not come back is a sequence growing (Inkling 2's K/V rows double, all layers at once), or one
         // allocation larger than the whole allowance: the weights make way for it now, not at the next read.
-        if on() { crate::filew::shrink_to_room(bytes); }
+        if let Some(most) = crate::filew::shrink_to_room(bytes) { drain(ctx, most, most); }
     }
     FLIGHT.with_borrow_mut(|f| f.open.fresh += bytes);
 }
@@ -244,6 +244,14 @@ pub(crate) fn small_buffers() -> usize { if on() { 512 } else { 4096 } }
 /// Rows a K/V buffer grows to when it must hold `need` and holds `cap`: double, or a quarter more under a bound.
 pub(crate) fn grown_rows(cap: usize, need: usize) -> usize {
     need.max(if on() { cap + cap / 4 } else { cap * 2 }).max(64)
+}
+
+/// A sequence's rows were moved (the copy is recorded) from `old` bytes to `new` of them. The growth is here to stay
+/// from now on, not from the next time the device is idle, since a long pass grows every layer's rows before
+/// that; and the old buffer is alive until the copy has run.
+pub fn moved(old: usize, new: usize) {
+    if on() { STAYS.fetch_add(new.saturating_sub(old) as u64, Relaxed); }
+    if WORK.load(Relaxed) > 0 { FLIGHT.with_borrow_mut(|f| f.open.fresh += old as u64); }
 }
 
 #[cfg(test)]

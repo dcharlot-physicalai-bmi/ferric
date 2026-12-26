@@ -535,6 +535,8 @@ impl QKvCache {
         }
         self.codes = Some(nc);
         self.scales = Some(ns);
+        let bytes = |rows: usize| (rows * nblk * self.fmt.code_words() + self.fmt.scale_words(rows * nblk)) * 4;
+        crate::moved(bytes(self.cap), bytes(new_cap));
         self.cap = new_cap;
     }
 
