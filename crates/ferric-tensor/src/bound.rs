@@ -143,7 +143,7 @@ pub(crate) fn before_alloc(ctx: &Context, bytes: u64) {
         while FLIGHT.with_borrow(|f| { let t = f.total().fresh; t > 0 && t + bytes > work }) { retire(ctx); }
         // What does not come back is a sequence growing (Inkling 2's K/V rows double, all layers at once), or one
         // allocation larger than the whole allowance: the weights make way for it now, not at the next read.
-        if on() { crate::filew::shrink_to_room(bytes); }
+        if let Some(most) = crate::filew::shrink_to_room(bytes) { drain(ctx, most, most); }
     }
     FLIGHT.with_borrow_mut(|f| f.open.fresh += bytes);
 }
@@ -242,9 +242,16 @@ unsafe impl std::alloc::GlobalAlloc for GivesBack {
 pub(crate) fn small_buffers() -> usize { if on() { 512 } else { 4096 } }
 
 /// Rows a K/V buffer grows to when it must hold `need` and holds `cap`: double, or a quarter more under a bound.
-pub(crate) fn grown_rows(cap: usize, need: usize) -> usize {
-    need.max(if on() { cap + cap / 4 } else { cap * 2 }).max(64)
+/// The growth, of `row` bytes a row, is here to stay from now on, not from the next time the device is idle: a
+/// long pass grows every layer's rows before that.
+pub(crate) fn grown_rows(cap: usize, need: usize, row: usize) -> usize {
+    let rows = need.max(if on() { cap + cap / 4 } else { cap * 2 }).max(64);
+    stays((rows - cap) * row);
+    rows
 }
+
+/// `bytes` more are here to stay.
+pub fn stays(bytes: usize) { if on() { STAYS.fetch_add(bytes as u64, Relaxed); } }
 
 #[cfg(test)]
 mod tests {
@@ -282,7 +289,7 @@ mod tests {
     #[test]
     fn rows_grow_by_doubling_unless_there_is_a_bound() {
         assert!(!on());
-        assert_eq!((grown_rows(0, 1), grown_rows(100, 101), grown_rows(100, 900)), (64, 200, 900));
+        assert_eq!((grown_rows(0, 1, 8), grown_rows(100, 101, 8), grown_rows(100, 900, 8)), (64, 200, 900));
         assert_eq!(weights_room(0), None);
     }
 }
