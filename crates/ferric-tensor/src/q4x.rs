@@ -83,6 +83,141 @@ impl Mat {
     pub fn nbytes(&self) -> u64 { self.bufs.iter().map(|b| b.size()).sum() }
 }
 
+// ---- from the file to the device ------------------------------------------------------------
+
+/// Bytes of one tensor in a model file: which file, from where, how many.
+pub type FilePart = (std::path::PathBuf, u64, u64);
+
+/// **Weights from the model file into device buffers**, read by several threads straight into upload memory. One thread
+/// reading into a vector, splitting its blocks and copying the result into a buffer mapped at creation loaded a
+/// 16 GB model at 0.4 GB/s on an NVIDIA Thor (a third of the time reading, a third in buffers the graphics layer first
+/// fills with zeros, a third splitting blocks); this keeps two upload buffers for the whole load and reuses them.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Loader<'a> { ctx: &'a Context, stage: [Buffer; 2], sent: std::cell::RefCell<[Option<wgpu::SubmissionIndex>; 2]>, turn: std::cell::Cell<usize>, threads: usize }
+
+/// Upload memory, and the largest piece of a file one thread takes at a time.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGE: usize = 96 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const PIECE: usize = 2 << 20;
+
+/// A place in upload memory that several threads write, each its own part.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct Dst(*mut u8);
+// SAFETY: the pointer is only used through `Dst::at`, for ranges no two threads share.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Send for Dst {}
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Sync for Dst {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Dst {
+    /// # Safety
+    /// `n` is inside the mapping.
+    unsafe fn at(self, n: usize) -> *mut u8 { unsafe { self.0.add(n) } }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> Loader<'a> {
+    pub fn new(ctx: &'a Context) -> Loader<'a> {
+        let stage = [0, 1].map(|_| ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.stage"), size: STAGE as u64,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
+        Loader { ctx, stage, sent: Default::default(), turn: Default::default(), threads: std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12) }
+    }
+
+    /// The tensors `parts`, all of one format and width, stacked on the output side. `Ok(None)`: a format or a size these
+    /// kernels do not take.
+    pub fn mat(&self, parts: &[FilePart], ggml_type: u32, rows: usize, cols: usize) -> Result<Option<Mat>, String> {
+        // (bytes of a block in the file, in the first buffer, in the second)
+        let (fmt, blk, a, b) = match (ggml_type, Fmt::of_file(ggml_type)) {
+            (_, Some(f)) => { let n = match f { Fmt::Q4K => 144, Fmt::Q5K => 176, Fmt::Iq4Xs => 136, Fmt::F32 => 128, _ => 64 }; (f, n, n, 0) }
+            (8, _) => (Fmt::Q8, 34, 32, 2),
+            (14, _) => (Fmt::Q6K, 210, 192, 20),
+            _ => return Ok(None),
+        };
+        let bytes: u64 = parts.iter().map(|p| p.2).sum();
+        let per = if matches!(fmt, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs | Fmt::Q6K) { 256 } else { 32 };
+        // Two blocks of Q8_0 share a word of scales.
+        let even = |n: u64| n.is_multiple_of(2 * blk as u64);
+        if !cols.is_multiple_of(per) || bytes != (rows * (cols / per) * blk) as u64 || !parts.iter().all(|p| even(p.2)) { return Ok(None); }
+        let blocks = rows * (cols / per);
+        if (blocks * a) as u64 > self.ctx.max_binding { return Ok(None); }
+        let buf = |n: usize| self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size: (n as u64).next_multiple_of(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut bufs = vec![buf(blocks * a)];
+        if b > 0 { bufs.push(buf(blocks * b)); }
+        // blocks that fit the upload memory at once
+        let most = STAGE / (a + b) / 64 * 64;
+        let mut done = 0;
+        for (path, off, len) in parts {
+            let n = *len as usize / blk;
+            for from in (0..n).step_by(most) {
+                let m = most.min(n - from);
+                self.send(m * a, m * b, |dst| self.fill(path, off + (from * blk) as u64, m, fmt, (blk, a, b), dst), &bufs, (done * a) as u64, (done * b) as u64)?;
+                done += m;
+            }
+        }
+        Ok(Some(Mat { fmt, rows, cols, bufs }))
+    }
+
+    /// Fill upload memory with `la` bytes for the first buffer and `lb` for the second, and send them on their way.
+    fn send(&self, la: usize, lb: usize, fill: impl FnOnce(Dst) -> Result<(), String>, bufs: &[Buffer], at_a: u64, at_b: u64) -> Result<(), String> {
+        let i = self.turn.replace(1 - self.turn.get());
+        let s = &self.stage[i];
+        s.slice(..).map_async(wgpu::MapMode::Write, |_| {});
+        // Mapping waits for the copy this buffer was last read by.
+        self.ctx.device.poll(match self.sent.borrow_mut()[i].take() { Some(ix) => wgpu::PollType::Wait { submission_index: Some(ix), timeout: None }, None => wgpu::PollType::Poll })
+            .map_err(|e| format!("upload memory: {e:?}"))?;
+        let r = {
+            let mut view = s.slice(..).get_mapped_range_mut().map_err(|e| format!("upload memory: {e:?}"))?;
+            fill(Dst(view.slice(..).as_raw_element_ptr().as_ptr()))
+        };
+        s.unmap();
+        r?;
+        let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(s, 0, &bufs[0], at_a, la as u64);
+        if lb > 0 { enc.copy_buffer_to_buffer(s, la as u64, &bufs[1], at_b, lb as u64); }
+        self.sent.borrow_mut()[i] = Some(self.ctx.queue.submit([enc.finish()]));
+        Ok(())
+    }
+
+    /// `n` blocks from `off` of a file: those of one buffer as they are, the others taken apart, in pieces by several threads.
+    fn fill(&self, path: &std::path::Path, off: u64, n: usize, fmt: Fmt, (blk, a, b): (usize, usize, usize), dst: Dst) -> Result<(), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let piece = (PIECE / blk).next_multiple_of(2);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || -> Result<(), String> {
+            let say = |e: std::io::Error| format!("{}: {e}", path.display());
+            let mut f = std::fs::File::open(path).map_err(say)?;
+            let mut raw = vec![0u8; if b > 0 { piece * blk } else { 0 }];
+            loop {
+                let from = next.fetch_add(piece, std::sync::atomic::Ordering::Relaxed);
+                if from >= n { return Ok(()); }
+                let m = piece.min(n - from);
+                f.seek(SeekFrom::Start(off + (from * blk) as u64)).map_err(say)?;
+                // SAFETY: `from .. from + m` was handed to this thread alone, and `n` blocks of `a` bytes, then `n` of `b`, fit
+                // the mapping (`most` in `mat`). The memory is written here and read by nobody until it is unmapped.
+                let (da, db) = unsafe { (std::slice::from_raw_parts_mut(dst.at(from * a), m * a), std::slice::from_raw_parts_mut(dst.at(n * a + from * b), m * b)) };
+                if b == 0 { f.read_exact(da).map_err(say)?; continue; }
+                let raw = &mut raw[..m * blk];
+                f.read_exact(raw).map_err(say)?;
+                for ((r, x), y) in raw.chunks_exact(blk).zip(da.chunks_exact_mut(a)).zip(db.chunks_exact_mut(b)) {
+                    match fmt {
+                        Fmt::Q8 => { y.copy_from_slice(&r[..2]); x.copy_from_slice(&r[2..]); }
+                        // `ql qh | scales d` as `Q6_KWeights` has them: codes, then d and the scales
+                        _ => { x.copy_from_slice(&r[..192]); y[..4].copy_from_slice(&[r[208], r[209], 0, 0]); y[4..].copy_from_slice(&r[192..208]); }
+                    }
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..self.threads.min(n.div_ceil(piece))).map(|_| s.spawn(work)).collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| "a loading thread panicked".to_string())?)
+        })
+    }
+}
+
 // ---- decoders: 32 weights at a time ---------------------------------------------------------
 
 /// Eight vectors of four weights, in the row's order.

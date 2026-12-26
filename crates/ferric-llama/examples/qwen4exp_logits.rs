@@ -47,7 +47,7 @@ fn main() {
     // per row: largest difference, whether every bit is equal, whether the top token is
     let mut diffs: Vec<(f32, bool, bool)> = Vec::new();
     let mut put = |v: &[f32]| {
-        f.write_all(bytemuck::cast_slice(v)).unwrap();
+        for x in v { f.write_all(&x.to_le_bytes()).unwrap(); }
         for row in v.chunks_exact(nv) {
             let Some(r) = &mut old else { return };
             let mut b = vec![0u8; 4 * nv];

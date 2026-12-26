@@ -11,7 +11,6 @@
 //!                | proj kv (keys pool select) att (join) out      |        experts        shared
 //! ```
 use super::{Cache, Cfg};
-use crate::qwen35::qm;
 use ferric_core::Context;
 use ferric_gguf::GgufSource;
 use ferric_tensor::dtype::q4x::{self, Add, BindGroup, Buffer, Dims, ExpertBufs, Experts, Fmt, Kernels, Mat, Mul, Step};
@@ -38,23 +37,29 @@ struct PleW { kv: Mat, norms: Buffer, taps: Buffer }
 /// One block's weights.
 pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, router: Mat, experts: [Mat; 3], shared: [Mat; 2], ple: Option<PleW> }
 
-/// Tensors of one format and width stacked on the output side.
-fn mat(ctx: &Arc<Context>, g: &impl GgufSource, names: &[&str]) -> Result<Mat, String> {
-    let ts = names.iter().map(|n| g.tensor(n).ok_or_else(|| format!("no tensor '{n}'"))).collect::<Result<Vec<_>, _>>()?;
-    let (ty, cols) = (ts[0].ggml_type, ts[0].dims[0] as usize);
-    if ts.iter().any(|t| t.ggml_type != ty || t.dims[0] as usize != cols) { return Err(format!("{names:?} differ in format or width")); }
-    let rows = ts.iter().map(|t| t.dims[1..].iter().product::<u64>() as usize).sum();
-    let mut raw = g.raw(names[0])?;
-    for n in &names[1..] { raw.extend(g.raw(n)?); }
-    let m = match Fmt::of_file(ty) {
-        Some(_) => Mat::from_file_bytes(ctx, &raw, ty, rows, cols),
-        None => Mat::of(&QMatrix::from_bytes(ctx, &raw, ty, rows, cols)?),
-    };
-    m.ok_or_else(|| format!("{names:?}: no device kernel for format {ty} at {rows} x {cols}"))
-}
-/// The one merged tensor, or the separate ones stacked the same way.
-fn merged(ctx: &Arc<Context>, g: &impl GgufSource, one: &str, parts: [&str; 2]) -> Result<Mat, String> {
-    if g.tensor(one).is_some() { mat(ctx, g, &[one]) } else { mat(ctx, g, &parts) }
+/// Where the weights come from: the file, read past the source where it says where a tensor lies.
+pub(super) struct From<'a, G: GgufSource> { ctx: &'a Arc<Context>, g: &'a G, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader<'a> }
+impl<'a, G: GgufSource> From<'a, G> {
+    fn new(ctx: &'a Arc<Context>, g: &'a G) -> Self { From { ctx, g, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader::new(ctx) } }
+    /// Tensors of one format and width stacked on the output side.
+    fn mat(&self, names: &[&str]) -> Result<Mat, String> {
+        let (ctx, g) = (self.ctx, self.g);
+        let ts = names.iter().map(|n| g.tensor(n).ok_or_else(|| format!("no tensor '{n}'"))).collect::<Result<Vec<_>, _>>()?;
+        let (ty, cols) = (ts[0].ggml_type, ts[0].dims[0] as usize);
+        if ts.iter().any(|t| t.ggml_type != ty || t.dims[0] as usize != cols) { return Err(format!("{names:?} differ in format or width")); }
+        let rows = ts.iter().map(|t| t.dims[1..].iter().product::<u64>() as usize).sum();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(parts) = names.iter().map(|n| g.tensor_file_range(n)).collect::<Option<Vec<_>>>() && let Some(m) = self.files.mat(&parts, ty, rows, cols)? { return Ok(m); }
+        let mut raw = g.raw(names[0])?;
+        for n in &names[1..] { raw.extend(g.raw(n)?); }
+        let m = match Fmt::of_file(ty) {
+            Some(_) => Mat::from_file_bytes(ctx, &raw, ty, rows, cols),
+            None => Mat::of(&QMatrix::from_bytes(ctx, &raw, ty, rows, cols)?),
+        };
+        m.ok_or_else(|| format!("{names:?}: no device kernel for format {ty} at {rows} x {cols}"))
+    }
+    /// The one merged tensor, or the separate ones stacked the same way.
+    fn merged(&self, one: &str, parts: [&str; 2]) -> Result<Mat, String> { if self.g.tensor(one).is_some() { self.mat(&[one]) } else { self.mat(&parts) } }
 }
 fn vecs(ctx: &Arc<Context>, g: &impl GgufSource, names: &[String], each: usize) -> Result<Buffer, String> {
     let mut v = Vec::new();
@@ -86,13 +91,14 @@ pub(super) fn dims(c: &Cfg) -> Result<Dims, String> {
 }
 
 impl DevLayer {
-    pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, il: usize) -> Result<DevLayer, String> {
+    pub(super) fn load(src: &From<impl GgufSource>, c: &Cfg, il: usize) -> Result<DevLayer, String> {
+        let (ctx, g) = (src.ctx, src.g);
         let b = |s: &str| format!("blk.{il}.{s}");
         let hcd = c.hc * c.d;
         let expect = |m: Mat, what: &str, rows: usize, cols: usize| if m.rows == rows && m.cols == cols { Ok(m) } else { Err(format!("blk.{il} {what} is {}x{}, expected {rows}x{cols}", m.rows, m.cols)) };
         let side = |kind: &str| -> Result<Side, String> {
-            let low = merged(ctx, g, &b(&format!("hc_{kind}_down_inject.weight")), [&b(&format!("hc_{kind}_down.weight")), &b(&format!("hc_{kind}_inject.weight"))])?;
-            Ok(Side { low: expect(low, "mixer down", c.hc_rank + c.hc, hcd)?, up: expect(mat(ctx, g, &[&b(&format!("hc_{kind}_up.weight"))])?, "mixer up", hcd, c.hc_rank)?,
+            let low = src.merged(&b(&format!("hc_{kind}_down_inject.weight")), [&b(&format!("hc_{kind}_down.weight")), &b(&format!("hc_{kind}_inject.weight"))])?;
+            Ok(Side { low: expect(low, "mixer down", c.hc_rank + c.hc, hcd)?, up: expect(src.mat(&[&b(&format!("hc_{kind}_up.weight"))])?, "mixer up", hcd, c.hc_rank)?,
                       norm: vecs(ctx, g, &[b(&format!("hc_{kind}_norm.weight"))], hcd)? })
         };
         let mixer = if c.recurrent[il] {
@@ -105,23 +111,23 @@ impl DevLayer {
             if st.len() != 2 * c.n_v_heads + c.head_v_dim() { return Err(format!("blk.{il}: delta net vectors have {} values", st.len())); }
             let conv = g.dequant(&b("ssm_conv1d.weight"))?;
             if conv.len() != qkv * c.conv_kernel { return Err(format!("blk.{il} ssm_conv1d has {} values", conv.len())); }
-            MixW::Gdn { proj: expect(mat(ctx, g, &names.iter().map(|s| s.as_str()).collect::<Vec<_>>())?, "delta net projection", qkv + c.d_inner + 2 * c.n_v_heads, c.d)?,
-                        out: expect(mat(ctx, g, &[&b("ssm_out.weight")])?, "ssm_out", c.d, c.d_inner)?,
+            MixW::Gdn { proj: expect(src.mat(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>())?, "delta net projection", qkv + c.d_inner + 2 * c.n_v_heads, c.d)?,
+                        out: expect(src.mat(&[&b("ssm_out.weight")])?, "ssm_out", c.d, c.d_inner)?,
                         taps: q4x::weights(ctx, &tap_major(&conv, c.conv_kernel)), statics: q4x::weights(ctx, &st) }
         } else {
             let sel = if c.compress[il] > 0 {
-                Some(SelW { q: expect(mat(ctx, g, &[&b("indexer.q_proj.weight")])?, "indexer q", c.idx_heads * c.idx_dim, c.d)?, k: expect(mat(ctx, g, &[&b("indexer.k_proj.weight")])?, "indexer k", c.idx_dim, c.d)?,
+                Some(SelW { q: expect(src.mat(&[&b("indexer.q_proj.weight")])?, "indexer q", c.idx_heads * c.idx_dim, c.d)?, k: expect(src.mat(&[&b("indexer.k_proj.weight")])?, "indexer k", c.idx_dim, c.d)?,
                             norms: vecs(ctx, g, &[b("indexer.q_norm.weight"), b("indexer.k_norm.weight")], c.idx_dim)? })
             } else { None };
-            MixW::Attn { proj: expect(mat(ctx, g, &[&b("attn_q.weight"), &b("attn_k.weight"), &b("attn_v.weight")])?, "attention projection", 2 * (c.n_head + c.n_head_kv) * c.head_dim, c.d)?,
-                         out: expect(mat(ctx, g, &[&b("attn_output.weight")])?, "attn_output", c.d, c.n_head * c.head_dim)?,
+            MixW::Attn { proj: expect(src.mat(&[&b("attn_q.weight"), &b("attn_k.weight"), &b("attn_v.weight")])?, "attention projection", 2 * (c.n_head + c.n_head_kv) * c.head_dim, c.d)?,
+                         out: expect(src.mat(&[&b("attn_output.weight")])?, "attn_output", c.d, c.n_head * c.head_dim)?,
                          norms: vecs(ctx, g, &[b("attn_q_norm.weight"), b("attn_k_norm.weight")], c.head_dim)?, sel }
         };
         let ple = match &c.ple {
             Some(p) if p.layer == il => {
                 let w = g.dequant(&b("ple_conv1d.weight"))?;
                 if w.len() != p.conv_kernel * hcd { return Err(format!("blk.{il} ple_conv1d has {} values", w.len())); }
-                Some(PleW { kv: expect(mat(ctx, g, &[&b("ple_key.weight"), &b("ple_value.weight")])?, "n-gram projection", hcd + c.d, p.n_heads() * p.dim)?,
+                Some(PleW { kv: expect(src.mat(&[&b("ple_key.weight"), &b("ple_value.weight")])?, "n-gram projection", hcd + c.d, p.n_heads() * p.dim)?,
                             norms: vecs(ctx, g, &["ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight"].map(b), hcd)?, taps: q4x::weights(ctx, &tap_major(&w, p.conv_kernel)) })
             }
             _ => None,
@@ -130,12 +136,12 @@ impl DevLayer {
         router.extend(g.dequant(&b("ffn_gate_inp_shexp.weight"))?);
         if router.len() != (c.n_expert + 1) * c.d { return Err(format!("blk.{il}: the router has {} values", router.len())); }
         let (ne, ff, d) = (c.n_expert, c.expert_ff, c.d);
-        let slab = |n: &str, rows: usize, cols: usize| expect(mat(ctx, g, &[&b(n)])?, n, ne * rows, cols);
+        let slab = |n: &str, rows: usize, cols: usize| expect(src.mat(&[&b(n)])?, n, ne * rows, cols);
         Ok(DevLayer {
             attn: side("attn")?, ffn: side("ffn")?, mixer, ple, router: Mat::from_f32(ctx, &router, ne + 1, d),
             experts: [slab("ffn_gate_exps.weight", ff, d)?, slab("ffn_up_exps.weight", ff, d)?, slab("ffn_down_exps.weight", d, ff)?],
-            shared: [expect(mat(ctx, g, &[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?, "shared expert", 2 * c.shared_ff, d)?,
-                     expect(mat(ctx, g, &[&b("ffn_down_shexp.weight")])?, "shared expert down", d, c.shared_ff)?],
+            shared: [expect(src.mat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?, "shared expert", 2 * c.shared_ff, d)?,
+                     expect(src.mat(&[&b("ffn_down_shexp.weight")])?, "shared expert down", d, c.shared_ff)?],
         })
     }
 }
@@ -244,11 +250,12 @@ impl Dev {
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str) -> Result<Dev, String> {
         let dims = dims(c)?;
         let mut layers = Vec::with_capacity(c.n_layer);
-        for il in 0..c.n_layer { layers.push(DevLayer::load(ctx, g, c, il)?); ctx.flush(); }
+        let src = From::new(ctx, g);
+        for il in 0..c.n_layer { layers.push(DevLayer::load(&src, c, il)?); ctx.flush(); }
         let k = Kernels::new(ctx, &dims)?;
         let w = Work::new(ctx, &dims, c.n_vocab, c.ple.as_ref().map_or(0, |p| p.n_heads() * p.dim));
-        let head_side = Side { low: mat(ctx, g, &["output_hc_down.weight"])?, up: mat(ctx, g, &["output_hc_up.weight"])?, norm: vecs(ctx, g, &["output_hc_norm.weight".into()], dims.wide())? };
-        let lm = Mat::of(&qm(ctx, g, head)?).map_or_else(|| mat(ctx, g, &[head]), Ok)?;
+        let head_side = Side { low: src.mat(&["output_hc_down.weight"])?, up: src.mat(&["output_hc_up.weight"])?, norm: vecs(ctx, g, &["output_hc_norm.weight".into()], dims.wide())? };
+        let lm = src.mat(&[head])?;
         if lm.rows != c.n_vocab || lm.cols != c.d { return Err(format!("the output head is {}x{}", lm.rows, lm.cols)); }
         let side = |s: &Side| [k.low(ctx, &s.low, &w.xn, &w.low, &w.rows), k.up(ctx, &s.up, &w.low, &w.xn, &w.h, &w.rows)];
         let mut blocks = Vec::with_capacity(c.n_layer);

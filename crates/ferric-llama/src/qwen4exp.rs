@@ -500,7 +500,8 @@ pub struct Qwen4Exp {
     layers: Vec<Layer>,
     nextn: Option<NextN>,
     head_hc: HcW,
-    lm_head: QMatrix,
+    /// `None` on the device path, which has its own.
+    lm_head: Option<QMatrix>,
     ple_table: Option<PleTable>,
     ones_d: Tensor,
     /// Break selector ties as the reference's CPU backend does instead of its GPU backend.
@@ -871,11 +872,13 @@ impl Qwen4Exp {
         #[cfg(target_arch = "wasm32")]
         let in_file = None;
         let tok_embd = match in_file { Some(t) => t, None => TokTable::Owned(g.raw("token_embd.weight")?) };
+        // On the device path the head is there already.
+        let lm_head = if on_device.is_some() { None } else { Some(qm(ctx, g, head)?) };
         Ok(Qwen4Exp {
             ones_d: Tensor::from_vec(ctx, &vec![1f32; d], &[d]),
             ties_libcxx, dev: on_device,
             sel_stats: Mutex::new(SelectorStats::default()),
-            lm_head: qm(ctx, g, head)?,
+            lm_head,
             tok_embd, emb_type, emb_row_bytes, layers, nextn, head_hc, ple_table,
             cfg, ctx: ctx.clone(),
         })
@@ -1509,7 +1512,7 @@ impl Qwen4Exp {
     /// The output head on rows of [`Self::forward_hidden_cached`].
     pub fn logits(&self, hidden: &Tensor) -> Tensor {
         if let Some(d) = &self.dev { return d.logits(hidden); }
-        hidden.matmul_q(&self.lm_head)
+        hidden.matmul_q(self.lm_head.as_ref().expect("the host path's head"))
     }
 
     /// The stream the output head reads (after the last mixer, which stands in for an output norm).
