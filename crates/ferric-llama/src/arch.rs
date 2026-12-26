@@ -70,6 +70,9 @@ pub enum Runtime {
     /// [`crate::inkling2`] — looped MoE with relative-position attention, sinks, short convolutions
     /// and depth mixing. Computes on the host.
     Inkling2,
+    /// [`crate::qwen4exp`] — gated delta net / attention on hyper-connected streams, MoE with a
+    /// shared expert, hashed n-gram per-layer embeddings, block-pooled sparse attention.
+    Qwen4,
 }
 
 impl Runtime {
@@ -87,6 +90,7 @@ impl Runtime {
             Runtime::Cosmos => "cosmos",
             Runtime::Hyv4 => "hyv4",
             Runtime::Inkling2 => "inkling2",
+            Runtime::Qwen4 => "qwen4",
         }
     }
 }
@@ -490,6 +494,30 @@ pub const REGISTRY: &[Arch] = &[
                   refuses this file with \"unknown model architecture: laguna\", so it cannot be \
                   diffed against anything and must not be promoted on output that merely looks right" },
 
+    // ---- Qwen4 ---------------------------------------------------------------------------
+    Arch { name: "qwen4exp", runtime: Runtime::Qwen4, status: Status::Verified,
+           note: "Qwen4-35B-A3B (crate::qwen4exp): 40 trunk blocks on 4 hyper-connected residual \
+                  streams (30 gated delta net, 10 gated GQA attention), 256 experts top-8 plus a gated \
+                  shared expert, hashed n-gram per-layer embeddings read by row from the 11.5 GB \
+                  second file, and the block-pooled attention selector (512 of the blocks before a \
+                  query, lowest index on ties). Compared on Qwen4-35B-A3B-UD-Q4_K_M with llama.cpp \
+                  snapshot 4530d1c836d8 (NOT the model authors' code), its GPU backend fed one token \
+                  per micro-batch, the one reference path with float activations. With the \
+                  reference's expert routing imposed (top-8 routing is a discontinuity: left to \
+                  itself any two runs part at the first near-tie, ferric's own prefill and decode \
+                  included) over 5, 45, 504 and 2,765 prompt ids plus 32 greedy steps each: worst \
+                  |logit diff| 2.3e-3, 2.4e-3, 3.5e-2, 2.9e-2 on logits up to 30, median row \
+                  1.1e-3..2.6e-3, top token equal on all 36/76/535/796 rows, greedy ids identical; \
+                  one-token decode vs prefill within 7.0e-4. The long prompt drops selector blocks \
+                  from position 2,051 (7,450 selections, 15% of the scored blocks dropped; none \
+                  had a tie on the cut, so the tie rule is from reading the reference's GPU kernel \
+                  and is NOT covered by the comparison). Routing for itself, ferric's greedy ids still equal the \
+                  reference's on all four, with logits drifting by ~1 as the reference's own \
+                  batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
+                  llama-tokenize; chat ids equal to the reference server's on two conversations. \
+                  NOT done: the next-N draft block (blk.40, not loaded), images, batched decode. \
+                  Gate: scripts/qwen4exp_vs_reference.sh" },
+
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,
            note: "Liquid LFM2/LFM2.5; per-layer kv array marks conv blocks, conv state is PRE-conv. \
@@ -738,7 +766,7 @@ mod tests {
             let generates_text = match a.runtime {
                 Runtime::Dense | Runtime::Hybrid | Runtime::Lfm2 | Runtime::Gemma4
                     | Runtime::DeepSeek2 | Runtime::NemotronH | Runtime::Cosmos
-                    | Runtime::Hyv4 | Runtime::Inkling2 => true,
+                    | Runtime::Hyv4 | Runtime::Inkling2 | Runtime::Qwen4 => true,
                 // Encoder: embeddings and cross-encoder scores, no LM head.
                 Runtime::Bert => false,
                 // Encoder too — a different one, but the same answer: no LM head to generate from.

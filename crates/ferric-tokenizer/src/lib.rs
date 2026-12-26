@@ -81,6 +81,10 @@ pub enum Pre {
     /// (`LLAMA_VOCAB_PRE_TYPE_QWEN35`); it is not an alias for qwen2, and the difference is every
     /// script that writes with marks.
     Qwen35,
+    /// Qwen4 (`qwen4`): Qwen 3.5's rule, plus a pre-token that is already a vocabulary entry is
+    /// emitted whole (llama.cpp gives it `LLAMA_VOCAB_PRE_TYPE_QWEN35` with `ignore_merges = true`,
+    /// read from llama-vocab.cpp at snapshot 4530d1c836d8).
+    Qwen4,
     /// Tencent Hy4 (`hyv4`), and the deepseek3-llm / hunyuan-dense family it shares a regex with.
     ///
     /// Structurally unlike the other two: **no digit rule and no contraction rule**. Its six
@@ -175,7 +179,7 @@ impl Pre {
     /// ⚠ Scoped to what has been VERIFIED against the reference. llama.cpp also sets it for DEFAULT,
     /// GPT4O, JAIS, TEKKEN, DEEPSEEK3 and others; those rules are not implemented here yet, so
     /// claiming the flag for them would be asserting behaviour for a path that does not exist.
-    pub fn ignores_merges(self) -> bool { matches!(self, Pre::Llama3 | Pre::Inkling2) }
+    pub fn ignores_merges(self) -> bool { matches!(self, Pre::Llama3 | Pre::Inkling2 | Pre::Qwen4) }
 
     /// Is this `tokenizer.ggml.pre` value one Ferric actually IMPLEMENTS, or does it fall open?
     ///
@@ -183,7 +187,7 @@ impl Pre {
     /// `Pre::Gpt2` either way. This is what lets a caller — or a conformance sweep — tell "we chose
     /// GPT-2" from "we defaulted to GPT-2 because nobody taught us this one".
     pub fn is_mapped(pre: &str) -> bool {
-        matches!(pre, "gpt2" | "qwen2" | "qwen35" | "laguna" | "hyv4" | "deepseek3-llm" | "hunyuan-dense"
+        matches!(pre, "gpt2" | "qwen2" | "qwen35" | "qwen4" | "laguna" | "hyv4" | "deepseek3-llm" | "hunyuan-dense"
                       | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral"
                       | "midm-2.0" | "lfm2" | "jina-v5-nano" | "inkling2")
             || GPT2_ALIASES.contains(&pre)
@@ -212,6 +216,7 @@ impl Pre {
             // NUMBER 137). Pinned by `marks_join_the_letter_run_under_qwen35_and_not_under_qwen2`,
             // which also pins that Qwen2 must STILL split it.
             Some("qwen35") => Pre::Qwen35,
+            Some("qwen4") => Pre::Qwen4,
             Some("laguna") => Pre::Laguna,
             // The eight values llama.cpp folds into LLAMA_VOCAB_PRE_TYPE_LLAMA3 — verified in
             // llama-vocab.cpp, not inferred from the names.
@@ -649,7 +654,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
         }
         return out;
     }
-    if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Llama3) { return pretokenize_qwen_family(text, pre) }
+    if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Qwen4 | Pre::Llama3) { return pretokenize_qwen_family(text, pre) }
     // Digits step: isolate each digit; group consecutive non-digits.
     let mut frags: Vec<Vec<char>> = Vec::new();
     let mut cur: Vec<char> = Vec::new();
@@ -681,7 +686,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
     // vowel sign U+0947 (Mn), splitting `नमस्ते` mid-syllable. The table is generated from the
     // reference tokenizer's own data; see `unicode_classes`.
     let is_l = |c: char| {
-        if pre == Pre::Qwen35 { unicode_classes::is_letter(c) || unicode_classes::is_mark(c) }
+        if matches!(pre, Pre::Qwen35 | Pre::Qwen4) { unicode_classes::is_letter(c) || unicode_classes::is_mark(c) }
         else { unicode_classes::is_letter(c) }
     };
     let is_n = |c: char| unicode_classes::is_number_cat(c);
@@ -706,7 +711,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
             //
             // A space still falls through to the branch below when what follows is NOT a letter, so
             // ` (Reyes` keeps its ` (` punctuation chunk and tokenises identically under both schemes.
-            if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Llama3) && !is_l(c) && !is_n(c) && c != '\r' && c != '\n'
+            if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Qwen4 | Pre::Llama3) && !is_l(c) && !is_n(c) && c != '\r' && c != '\n'
                 && i + 1 < n && is_l(f[i + 1]) {
                 let mut e = i + 1;
                 while e < n && is_l(f[e]) { e += 1; }
@@ -837,7 +842,7 @@ fn pretokenize_gpt4o(text: &str) -> Vec<String> {
 fn pretokenize_qwen_family(text: &str, pre: Pre) -> Vec<String> {
     let cs: Vec<char> = text.chars().collect();
     let n = cs.len();
-    let marks = pre == Pre::Qwen35;
+    let marks = matches!(pre, Pre::Qwen35 | Pre::Qwen4);
     let is_l = |c: char| unicode_classes::is_letter(c) || (marks && unicode_classes::is_mark(c));
     let is_n = |c: char| unicode_classes::is_number_cat(c);
     let is_nl = |c: char| c == '\r' || c == '\n';
@@ -1287,6 +1292,24 @@ mod qwen35_pretokenizer_tests {
     /// the same edit — the one assertion that proves the `\p{M}` fix changed user-visible
     /// tokenization could not fail, and `--list` showed two tests in this module, not three.
     /// `rustc` DID say so (`function ... is never used`); the workspace gate grepped only `^error`.
+    /// `qwen4` is llama.cpp's QWEN35 pre-type with `ignore_merges` set (llama-vocab.cpp at snapshot
+    /// 4530d1c836d8): the same splits as Qwen 3.5, and a pre-token the vocabulary already holds is
+    /// emitted whole. 33 of 33 strings against `llama-tokenize` on Qwen4-35B-A3B (the corpus does
+    /// not tell the two rules apart: it has no word whose merges lead away from its own entry).
+    #[test]
+    fn qwen4_is_the_qwen35_rule_with_whole_word_lookup() {
+        assert_eq!(Pre::from_gguf(Some("qwen4")), Pre::Qwen4);
+        assert!(Pre::is_mapped("qwen4"));
+        assert!(Pre::Qwen4.ignores_merges() && !Pre::Qwen35.ignores_merges());
+        for s in ["नमस्ते दुनिया", "Halvorsen-Reyes said: don't, 3.14!", "  two\n\nlines "] {
+            assert_eq!(pretokenize_with(s, Pre::Qwen4), pretokenize_with(s, Pre::Qwen35), "{s:?}");
+        }
+        // "ab" is in the vocabulary but no merge builds it: only the whole-word lookup reaches it.
+        let vocab: HashMap<String, u32> = [("a", 0u32), ("b", 1), ("ab", 2)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(Bpe::new_with_pre(vocab.clone(), &[], Pre::Qwen4).encode("ab"), vec![2]);
+        assert_eq!(Bpe::new_with_pre(vocab, &[], Pre::Qwen35).encode("ab"), vec![0, 1]);
+    }
+
     #[test]
     fn marks_join_the_letter_run_under_qwen35_and_not_under_qwen2() {
         assert_eq!(pretokenize_with("नमस्ते", Pre::Qwen35), vec!["नमस्ते"],

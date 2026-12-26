@@ -77,14 +77,14 @@ use ferric_tensor::Tensor;
 /// The loaded model — a dense Qwen3/Llama/Gemma/Phi, or the Qwen3.5/3.6 **GDN-hybrid** (gated delta net
 /// + periodic full attention). Both expose a `forward_cached` returning logits, so the generate loop and
 /// guided decoding are architecture-agnostic; only the KV/recurrent cache type differs.
-pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4),
+pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4), Qwen4(ferric_llama::qwen4exp::Qwen4Exp),
     /// Computes on the host; the context is only for handing rows back as a `Tensor` where a caller wants one.
     Inkling2(ferric_llama::inkling2::Inkling2, Arc<Context>) }
-pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache), Inkling2(ferric_llama::inkling2::Cache) }
+pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache), Inkling2(ferric_llama::inkling2::Cache), Qwen4(ferric_llama::qwen4exp::Cache) }
 impl Model {
-    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab, Model::Inkling2(m, _) => m.cfg.n_vocab } }
-    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer, Model::Inkling2(m, _) => m.cfg.n_layer } }
-    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d, Model::Inkling2(m, _) => m.cfg.d } }
+    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab, Model::Inkling2(m, _) => m.cfg.n_vocab, Model::Qwen4(m) => m.cfg.n_vocab } }
+    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer, Model::Inkling2(m, _) => m.cfg.n_layer, Model::Qwen4(m) => m.cfg.n_layer } }
+    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d, Model::Inkling2(m, _) => m.cfg.d, Model::Qwen4(m) => m.cfg.d } }
     /// **Which runtimes `Engine::load` can build a generative `Model` from.**
     ///
     /// The dispatch consults this before matching, so "the registry says supported" and "the server
@@ -99,7 +99,7 @@ impl Model {
     pub(crate) fn dispatchable(r: ferric_llama::arch::Runtime) -> Result<(), &'static str> {
         use ferric_llama::arch::Runtime as R;
         match r {
-            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 | R::Inkling2 => Ok(()),
+            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 | R::Inkling2 | R::Qwen4 => Ok(()),
             R::Bert => Err("a BERT encoder: no KV cache and no LM head, so it cannot serve chat or \
                             completions. Point FERRIC_RERANK_MODEL at it instead"),
             R::ModernBert => Err("a ModernBERT encoder: RoPE, symmetric-band local attention and \
@@ -127,6 +127,7 @@ impl Model {
             Model::Hyv4(m) => ModelCache::Hyv4(ferric_llama::hyv4::Hyv4Cache::new(m)
                 .unwrap_or_else(|e| panic!("hyv4 cache: {e}"))),
             Model::Inkling2(m, _) => ModelCache::Inkling2(ferric_llama::inkling2::Cache::new(&m.cfg)),
+            Model::Qwen4(m) => ModelCache::Qwen4(ferric_llama::qwen4exp::Cache::new(&m.cfg)),
         }
     }
     /// Logits for the LAST position only — all a generation step needs. The dense runtime heads just that
@@ -139,6 +140,7 @@ impl Model {
             let row = m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
             return Tensor::from_vec(ctx, &row, &[1, m.cfg.n_vocab]);
         }
+        if let (Model::Qwen4(m), ModelCache::Qwen4(c)) = (self, &mut *cache) { return m.forward_last(tokens, c); }
         let n = self.n_vocab();
         let full = self.forward_cached(tokens, cache);
         let rows = full.numel() / n;
@@ -174,6 +176,7 @@ impl Model {
                 let lg = m.forward(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
                 Tensor::from_vec(ctx, &lg, &[tokens.len(), m.cfg.n_vocab])
             }
+            (Model::Qwen4(m), ModelCache::Qwen4(c)) => m.forward(tokens, c),
             _ => unreachable!("model/cache kind mismatch"),
         }
     }
@@ -224,6 +227,10 @@ impl Model {
             // No batched path exists: each sequence carries 48 slots of KV and conv state, and
             // nothing has been written or checked that advances several at once.
             Model::Inkling2(..) => false,
+            // No `forward_batch` exists for it: the delta-net state, the selector's block keys and
+            // the per-layer embedding's token history are all per sequence, and nothing has shown
+            // a batched path keeps them apart. Serial until that exists and is checked.
+            Model::Qwen4(_) => false,
         }
     }
 
@@ -255,6 +262,7 @@ impl Model {
                 m.decode_batch(tokens, &mut cs)
             }
             Model::Inkling2(..) => unreachable!("inkling2 has no batched path; supports_batching is false"),
+            Model::Qwen4(_) => unreachable!("qwen4exp has no batched path; supports_batching is false"),
         }
     }
 
@@ -297,6 +305,12 @@ impl Model {
                 let mut c = ferric_llama::inkling2::Cache::new(&m.cfg);
                 let h = m.forward_hidden(ids, &mut c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
                 Tensor::from_vec(ctx, &h, &[ids.len(), m.cfg.d])
+            }
+            // What the output head reads: the last hyper-connection mixer stands in for the
+            // output norm, so this is "all blocks, then the final norm" as on the other arms.
+            Model::Qwen4(m) => {
+                let mut c = ferric_llama::qwen4exp::Cache::new(&m.cfg);
+                m.forward_hidden_cached(ids, &mut c)
             }
         }
     }
@@ -656,6 +670,8 @@ impl Engine {
             ferric_llama::arch::Runtime::Inkling2 =>
                 Model::Inkling2(ferric_llama::inkling2::Inkling2::load(&g)
                     .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
+            ferric_llama::arch::Runtime::Qwen4 =>
+                Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load(&ctx, &g).unwrap_or_else(|e| panic!("load qwen4exp: {e}"))),
             ferric_llama::arch::Runtime::Bert =>
                 unreachable!("Bert is refused by Model::dispatchable before this match"),
             ferric_llama::arch::Runtime::ModernBert =>

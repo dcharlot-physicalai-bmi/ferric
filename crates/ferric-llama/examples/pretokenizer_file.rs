@@ -34,7 +34,7 @@ fn main() {
     println!("{}  pre={declared:?} -> {actual:?}   prompt {:?}",
              path.rsplit('/').next().unwrap_or(&path), text);
     for (name, p) in [("Gpt2", Pre::Gpt2), ("Qwen2", Pre::Qwen2), ("Qwen35", Pre::Qwen35),
-                      ("Llama3", Pre::Llama3), ("Laguna", Pre::Laguna), ("Hyv4", Pre::Hyv4)] {
+                      ("Qwen4", Pre::Qwen4), ("Llama3", Pre::Llama3), ("Laguna", Pre::Laguna), ("Hyv4", Pre::Hyv4)] {
         let ids = Bpe::new_with_pre(vocab.clone(), &merges, p).encode(&text);
         let tag = match (&want, p == actual) {
             (Some(w), _) if *w == ids => "  <= MATCHES llama.cpp",
