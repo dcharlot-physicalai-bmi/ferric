@@ -86,7 +86,13 @@
 #   dozens of units in the last place (tanh near 0 by thousands), and the kernels now carry their own.
 #
 #   Speed, one GPU hold on a shared machine, the commit before this work -> after:
-@SPEEDBLOCK@
+#     (load 6 of 32 cores; prompt figures include logits for every row)
+#                        12 ids         54 ids         443 ids        1255 ids
+#     prompt, ids/s      24.8 -> 71.7   44.7 -> 298    56.5 -> 373    57.3 -> 352
+#     decode, tokens/s   6.9 -> 63.2    6.7 -> 62.1    6.2 -> 59.6    5.8 -> 57.4
+#     8 sequences together, tokens/s over all: 26.7 -> 116 (examples/inkling2_batched_decode.rs)
+#   A decoded token is one round trip (144 before) and 685 to 733 dispatches: 16 ms of device time, of which
+#   the experts take 6, the projections 2.5, attention 1.3 and the head 0.8 (FERRIC_INKLING2_PROF=2).
 #   The reference against itself, same file, same ids (max |d| / mean / argmax):
 #     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
 #     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286

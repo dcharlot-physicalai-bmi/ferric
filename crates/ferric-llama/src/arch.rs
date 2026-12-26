@@ -580,7 +580,10 @@ pub const REGISTRY: &[Arch] = &[
                   apart, arithmetic with the routing imposed and the free-running pass, and says which \
                   one fails. Against the f64 run the device is the closest of the three (mean row \
                   1.27e-5; reference 1.38e-5, host path 1.53e-5). Speed, a shared M3 Ultra, before -> \
-                  after in one GPU hold: @SPEED@ \
+                  after in one GPU hold at load 6: greedy decode 6.9 / 6.7 / 6.2 / 5.8 -> 63 / 62 / 60 / 57 \
+                  tokens/s after 12 / 54 / 443 / 1255 ids (144 round trips a token -> 1), prompts 25 / \
+                  45 / 57 / 57 -> 72 / 298 / 373 / 352 ids/s with logits for every row, 8 sequences \
+                  together 27 -> 116 tokens/s. \
                   Batched decode (forward_batch): token ids and logits identical to each sequence \
                   alone, bit for bit, at n = 2/3/4/8 \
                   (examples/inkling2_batched_decode.rs). ⚠ Do NOT expect that against the reference's other paths: its \
@@ -592,7 +595,7 @@ pub const REGISTRY: &[Arch] = &[
                   the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
                   pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
                   22/22 multi-script strings; ferric-serve renders the file's template and answers \
-                  \"Paris\" with the thinking block split off. Not done: the vision projector, DSpark draft heads, loop.varying, positions past \
+                  \"Paris\" with the thinking block split off. Not done here: DSpark draft heads, loop.varying, positions past \
                   8192 free-running (checked block by block only)" },
 
     // ---- safetensors-only ----------------------------------------------------------------
