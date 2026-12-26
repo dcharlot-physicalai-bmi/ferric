@@ -497,7 +497,8 @@ pub(crate) struct Engine {
     /// `<arch>.context_length`: the prompt plus everything generated must fit. A request with no
     /// `max_tokens` generates until a stop token or this limit, as OpenAI, llama-server and Ollama do.
     n_ctx: usize,
-    /// The image path, for a vision model served from its authors' checkpoint directory (`vision`).
+    /// The image path (`vision`): a model served from its authors' checkpoint directory, or Qwen4 with its
+    /// projector file (`--mmproj`).
     vision: Option<vision::Vision>,
     /// LoRA adapters named on the command line (`--lora name=path`), uploaded once: (name, adapter, card).
     adapters: Vec<(String, Arc<ferric_llama::lora::DeviceLora>, ollama::Card)>,
@@ -694,6 +695,7 @@ impl Engine {
             ferric_llama::arch::Runtime::ModernBert =>
                 unreachable!("ModernBert is refused by Model::dispatchable before this match"),
         };
+        let vision = vision::projector(&ctx, &model, &vocab).unwrap_or_else(|e| panic!("load the projector: {e}"));
         eprintln!("arch {arch:?} -> {} runtime ({}) — {}",
                   entry.runtime.label(), entry.status.label(), entry.note);
         let u2b = byte_decoder();
@@ -771,7 +773,7 @@ impl Engine {
                      let n: usize = std::env::var("FERRIC_PREFIX_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
                      (n > 0).then(|| std::cell::RefCell::new(ferric_llama::prefix::PrefixCache::new(n)))
                  },
-                 rstrip_after, n_ctx, vision: None, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults }
+                 rstrip_after, n_ctx, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults }
     }
 
     /// Tokenize a raw-text fragment through whichever tokenizer this model uses. `at_start` = this is
@@ -1244,6 +1246,8 @@ impl Engine {
                     delta = d;
                     row
                 }
+                (Some(mm), ModelCache::Qwen4(c)) if step == 0 =>
+                    self.vision_prefill_qwen4(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 // Generated token k-1 sits at position len + delta + (k-1) — see `vision_decode`.
                 (Some(_), ModelCache::Dense(c)) => self.vision_decode(input[0], prompt.len() as i64 + delta + step as i64 - 1, c),
                 _ => self.model.forward_cached_last_host(&input, &mut cache),
@@ -1773,7 +1777,7 @@ pub fn run() {
     let path: Option<String> = args.get(1).filter(|a| !a.starts_with("--")).cloned();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!("usage: ferric-serve [model.gguf | owner/repo[:file.gguf]] [--embed <encoder.gguf>] [--rerank <cross-encoder.gguf>] \
-                   [--asr <parakeet.gguf>] [--api-key K] [--host H] [--port N] [--name S] [--max-models N] [--keep-alive 5m]\n\
+                   [--asr <parakeet.gguf>] [--mmproj <projector.gguf>] [--api-key K] [--host H] [--port N] [--name S] [--max-models N] [--keep-alive 5m]\n\
                    Any other GGUF in FERRIC_MODELS (default ~/.cache/ferric/hub) loads when a request names it.");
         std::process::exit(0);
     }
@@ -1804,6 +1808,14 @@ pub fn run() {
             "--embed" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_EMBED_MODEL", p) }; } i += 2; }
             "--rerank" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_RERANK_MODEL", p) }; } i += 2; }
             "--asr" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_ASR_MODEL", p) }; } i += 2; }
+            // The picture half of a model that keeps it in a second file (Qwen4), as llama-server's flag.
+            "--mmproj" => {
+                if let Some(p) = args.get(i + 1) {
+                    if let Err(e) = vision::check_mmproj(p) { eprintln!("ferric-serve: {e}"); std::process::exit(2); }
+                    unsafe { std::env::set_var("FERRIC_MMPROJ", p) };
+                }
+                i += 2;
+            }
             "--name" => { name = args.get(i + 1).cloned().unwrap_or(name); i += 2; }
             "--max-models" => { max_models = args.get(i + 1).and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(max_models); i += 2; }
             "--keep-alive" => { keep_alive = args.get(i + 1).cloned().unwrap_or(keep_alive); i += 2; }

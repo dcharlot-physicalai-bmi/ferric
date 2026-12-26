@@ -23,6 +23,12 @@
 //! cache above all — could answer one request about another request's picture. Image prompts are never
 //! seeded from, or offered to, the prefix cache, and never batched.
 //!
+//! **Qwen4** (`qwen4exp`) is the other way in: its text model is a GGUF and its tower a second GGUF, the
+//! projector, named with `--mmproj <file>` (or `FERRIC_MMPROJ`). It is Qwen3-VL's tower without deepstack,
+//! so decoding, planning and patching are the same calls; `qwen4exp::Cache` keeps where the picture lies,
+//! so the decode steps after it are the text path's own (`vision_prefill_qwen4`). What was compared with
+//! what is in the registry note for `qwen4exp` and `scripts/qwen4exp_mm_vs_reference.sh`.
+//!
 //! Limits, refused by name: one image per request (the verified path; Qwen3-VL's deepstack features land
 //! at one image's rows), no video, no remote URLs (the server does not fetch: send a `data:` URL).
 use crate::{byte_decoder, genopts, images, ollama, template, Engine, Model, Shared};
@@ -58,6 +64,37 @@ pub(crate) struct MmInput {
     /// Where its `<|image_pad|>` run starts in the prompt, and how long it is.
     start: usize,
     n: usize,
+}
+
+/// The projector type of `--mmproj`'s file that is read here.
+const QWEN4_PROJECTOR: &str = "qwen3vl_merger";
+
+/// `--mmproj <file>`: refuse at startup what cannot be served, rather than answer about no image later.
+pub(crate) fn check_mmproj(path: &str) -> Result<(), String> {
+    let g = ferric_gguf::GgufFile::open(path).map_err(|e| format!("--mmproj {path}: {e}"))?;
+    match g.metadata.get("clip.projector_type").or_else(|| g.metadata.get("clip.vision.projector_type")) {
+        Some(ferric_gguf::Meta::Str(t)) if t == QWEN4_PROJECTOR => Ok(()),
+        Some(ferric_gguf::Meta::Str(t)) => Err(format!("--mmproj {path}: a projector of type {t:?}; {QWEN4_PROJECTOR:?} (Qwen4) is read from a file")),
+        _ => Err(format!("--mmproj {path}: not a vision projector (no clip.projector_type)")),
+    }
+}
+
+/// The projector `--mmproj` / `FERRIC_MMPROJ` names, for a text model it belongs to. `Ok(None)`: none is
+/// named, or this is another family (served without images). One made for another width is an error.
+pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &HashMap<String, u32>) -> Result<Option<Vision>, String> {
+    let Some(path) = std::env::var("FERRIC_MMPROJ").ok().filter(|p| !p.is_empty()) else { return Ok(None) };
+    let Model::Qwen4(m) = model else {
+        eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images");
+        return Ok(None);
+    };
+    let g = ferric_gguf::GgufFile::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let tower = ferric_llama::qwen3vl_vision::VisionTower::load_gguf(ctx, &g).map_err(|e| format!("{path}: {e}"))?;
+    if tower.cfg.out_hidden != m.cfg.d {
+        return Err(format!("{path}: made for a text model of width {}, this one is {}", tower.cfg.out_hidden, m.cfg.d));
+    }
+    if m.cfg.rope_sections.is_none() { return Err("this model file has no rope.dimension_sections, so an image has no positions in it".into()); }
+    let img_tok = *vocab.get("<|image_pad|>").ok_or("the vocabulary has no <|image_pad|> to stand for an image")?;
+    Ok(Some(Vision { tower: Tower::Qwen3(tower), pcfg: PreprocCfg::from_gguf(&g.metadata)?, img_tok }))
 }
 
 /// Base64, standard or URL-safe alphabet, whitespace and padding ignored.
@@ -146,6 +183,9 @@ impl Engine {
         let (msgs, imgs) = split_images(messages)?;
         if imgs.is_empty() { return Ok(None); }
         let Some(v) = &self.vision else {
+            if matches!(self.model, Model::Qwen4(_)) {
+                return Err(format!("{} reads images only with its projector file: start the server with --mmproj <mmproj-*.gguf>", self.name));
+            }
             return Err(format!("{} does not read images; serve a vision model ({}) from its checkpoint directory",
                                self.name, VL_TYPES.join(", ")));
         };
@@ -189,6 +229,18 @@ impl Engine {
         let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, mm.start, &mut Vec::new());
         let last = h.narrow(0, ids.len() - 1, 1).contiguous();
         Ok((pollster::block_on(m.logits_from_normed(&last).to_vec()), ri.delta))
+    }
+
+    /// The prefill of an image prompt on Qwen4: the tower's rows in place of the `<|image_pad|>` run. The
+    /// cache keeps where the image lies, so every step after this is an ordinary one. Returns the last
+    /// row's logits.
+    pub(crate) fn vision_prefill_qwen4(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
+        let (Some(Vision { tower: Tower::Qwen3(t), pcfg, .. }), Model::Qwen4(m)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
+        let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
+        let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, &mm.px, &[mm.gh * mm.gw, row_w]), mm.gh, mm.gw)?;
+        let pic = ferric_llama::qwen4exp::Picture { start: mm.start, rows: &rows, lines: mm.gh / pcfg.merge, cols: mm.gw / pcfg.merge };
+        let h = m.forward_pictures(ids, &[pic], cache)?;
+        Ok(pollster::block_on(m.logits(&h.narrow(0, ids.len() - 1, 1).contiguous()).to_vec()))
     }
 
     /// One decode step after an image. ⛔ The position is `index + delta`, NOT the cache index: an image
@@ -336,6 +388,31 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--mmproj` is checked before anything is loaded: a file of another kind stops the server at once.
+    #[test]
+    fn a_projector_of_another_kind_is_refused_by_name() {
+        let file = |name: &str, kv: &[(&str, &str)]| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend((kv.len() as u64).to_le_bytes());
+            for (k, v) in kv {
+                b.extend((k.len() as u64).to_le_bytes()); b.extend(k.as_bytes()); b.extend(8u32.to_le_bytes());
+                b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes());
+            }
+            b.resize(b.len().next_multiple_of(32), 0);
+            let p = std::env::temp_dir().join(format!("ferric-mmproj-{}-{name}.gguf", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let ok = file("ok", &[("general.architecture", "clip"), ("clip.projector_type", "qwen3vl_merger")]);
+        let other = file("other", &[("general.architecture", "clip"), ("clip.projector_type", "pixtral")]);
+        let text = file("text", &[("general.architecture", "qwen3")]);
+        assert_eq!(check_mmproj(&ok), Ok(()));
+        assert!(check_mmproj(&other).unwrap_err().contains("pixtral"));
+        assert!(check_mmproj(&text).unwrap_err().contains("not a vision projector"));
+        assert!(check_mmproj("/nonexistent/x.gguf").is_err());
+        for p in [ok, other, text] { std::fs::remove_file(p).ok(); }
+    }
 
     #[test]
     fn images_are_found_in_every_dialects_spelling_and_urls_are_refused() {

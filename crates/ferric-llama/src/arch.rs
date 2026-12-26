@@ -515,8 +515,26 @@ pub const REGISTRY: &[Arch] = &[
                   reference's on all four, with logits drifting by ~1 as the reference's own \
                   batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
                   llama-tokenize; chat ids equal to the reference server's on two conversations. \
-                  NOT done: the next-N draft block (blk.40, not loaded), images, batched decode. \
-                  Gate: scripts/qwen4exp_vs_reference.sh" },
+                  ⭐ Batched decode: examples/batched_decode_qwen4exp.rs, 24 greedy steps, batches of 2, 3 \
+                  and 4 sequences (6 to 77 ids) and one of 2,060/33/2,075 ids (two past the selector's \
+                  budget): every sequence has the ids it has alone, logits within 1.7e-5. The next-N \
+                  draft block (blk.40, opt-in: FERRIC_Q4_DRAFT=<K>): scripts/qwen4exp_draft_vs_reference.sh, \
+                  the block run on the reference's trunk residuals over 5/45/504 prompt ids plus a chain \
+                  of 4 drafts: worst |logit diff| 7.7e-3, 5.8e-3, 4.9e-3 on logits up to 39, top token \
+                  equal on all 9/49/508 rows, draft chains identical; 96 greedy tokens with 1, 2 and 3 \
+                  drafts per pass on the 45- and 504-id prompts have the ids of plain decode. \
+                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file): the \
+                  tower is checked, the language side is NOT. On three pictures (320x320, 500x220, \
+                  640x488: 100, 112, 300 tokens) the tower's rows are within 1.2e-5, 7.1e-6 and 4.7e-4 \
+                  (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
+                  float32, on the same projector weights); llama.cpp's are 7e-3 to 1e-2 from it, because \
+                  its merger takes the GELU by the tanh formula. Rotary positions equal the reference's on \
+                  all three prompts (131, 138 and 332 ids). ⚠ No logits and no answer have been compared: the first prompt with a \
+                  picture hung the Radeon 8060S (RADV; ring gfx_0.0.0 timeout, driver reset) and nothing was \
+                  retried. No earlier run of this family on an AMD GPU is recorded (the text comparisons above \
+                  are Metal), so whether text hangs that card too is not known. Until scripts/qwen4exp_mm_vs_reference.sh passes, a picture answer is unverified. \
+                  NOT done: video, more than one picture per request, drafting after a picture. \
+                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh" },
 
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,
