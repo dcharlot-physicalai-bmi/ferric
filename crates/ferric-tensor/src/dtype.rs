@@ -6100,7 +6100,7 @@ mod expert_grid_tests {
         // gate|up: [T, in] -> [T, k, eff]
         let (t, k, eff) = (520usize, 8usize, 512usize);
         let (x, sw, rows) = (input(&[t, inn]), chosen(t, k), n_exp * 2 * eff);
-        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[140, 142], 1), rows, inn);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 1), rows, inn);
         check("q4_k_swiglu_id", t, &x, &sw, |x, s| x.matmul_q4_k_swiglu_id(&w, s, k, eff));
         let w = Q8_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 34, &[0], 2), rows, inn);
         check("q8_0_swiglu_id", t, &x, &sw, |x, s| x.matmul_q8_0_swiglu_id(&w, s, k, eff));
@@ -6110,7 +6110,7 @@ mod expert_grid_tests {
         // down with the weighted sum: [T, k, in] -> [T, out]
         let (t, k, out) = (1030usize, 2usize, 2048usize);
         let (x, sw, rows) = (input(&[t, k, inn]), chosen(t, k), n_exp * out);
-        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[140, 142], 4), rows, inn);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 4), rows, inn);
         check("q4_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q4_k_id_wsum(&w, s, out));
         let w = Q6_KWeights::from_bytes(&ctx, &blocks(rows, 210, &[208], 5), rows, inn);
         check("q6_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q6_k_id_wsum(&w, s, out));
