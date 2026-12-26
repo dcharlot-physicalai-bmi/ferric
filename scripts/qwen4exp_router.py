@@ -93,11 +93,13 @@ head = f"{label}: " if label else ""
 print(f"{head}{n} routing decisions ({npos} positions x {L} blocks), {int(differ.sum())} differ ({100.0 * differ.mean():.2f}%) at {len(np.unique(idx // L))} positions"
       + (f"; first at position {pos_of(idx[0])[0]}, block {pos_of(idx[0])[1]}" if len(idx) else ""))
 c = dl[clean]
-print(f"   on matching state, {int(clean.sum())} decisions: router logit difference median {q(c, .5):.1e}, 99.9% {q(c, .999):.1e}, max {float(c.max()):.1e} "
+worst = int(np.flatnonzero(clean)[c.argmax()])
+print(f"   on matching state, {int(clean.sum())} decisions: router logit difference median {q(c, .5):.1e}, 99.9% {q(c, .999):.1e}, max {float(c.max()):.1e} at position {pos_of(worst)[0]} block {pos_of(worst)[1]} "
       f"(logits span {float(lb.min()):.1f}..{float(lb.max()):.1f}; the reference's 8th expert leads its 9th by median {q(gap, .5):.1e})")
 if root.any():
     r = mar[root]
-    print(f"   on matching state, {int(root.sum())} differ: margin median {q(r, .5):.1e}, max {float(r.max()):.1e}; "
+    at = int(np.flatnonzero(root)[r.argmax()])
+    print(f"   on matching state, {int(root.sum())} differ: margin median {q(r, .5):.1e}, max {float(r.max()):.1e} at position {pos_of(at)[0]} block {pos_of(at)[1]} (router logit difference there {dl[at]:.1e}); "
           f"{100.0 * float((gap <= r.max()).mean()):.2f}% of all decisions are that close or closer")
 else:
     print("   on matching state, none differ")

@@ -323,6 +323,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+/// `FERRIC_Q4_DRAFT=<K>`: Qwen4 loads its next-N draft block and drafts K tokens per trunk pass
+/// (K from 1 to 8; unset, empty or 0 is off).
+fn q4_draft_k() -> Option<usize> {
+    std::env::var("FERRIC_Q4_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&k| k > 0).map(|k| k.min(8))
+}
+
 /// GPT-2 byte↔printable-unicode map inverted — turn vocab entries back into raw bytes.
 fn byte_decoder() -> HashMap<char, u8> {
     let mut m = HashMap::new();
@@ -671,8 +677,9 @@ impl Engine {
             ferric_llama::arch::Runtime::Inkling2 =>
                 Model::Inkling2(ferric_llama::inkling2::Inkling2::load(&g)
                     .unwrap_or_else(|e| panic!("load inkling2: {e}")), ctx.clone()),
+            // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
             ferric_llama::arch::Runtime::Qwen4 =>
-                Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load(&ctx, &g).unwrap_or_else(|e| panic!("load qwen4exp: {e}"))),
+                Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load_with(&ctx, &g, q4_draft_k().is_some()).unwrap_or_else(|e| panic!("load qwen4exp: {e}"))),
             ferric_llama::arch::Runtime::Bert =>
                 unreachable!("Bert is refused by Model::dispatchable before this match"),
             ferric_llama::arch::Runtime::ModernBert =>
@@ -909,6 +916,8 @@ impl Engine {
         if let Model::Hybrid(m) = &self.model {
             if m.mtp.is_some() && std::env::var("FERRIC_NOSPEC").is_err() { return false; }
         }
+        // The same condition for Qwen4 with its draft block loaded (`FERRIC_Q4_DRAFT`).
+        if matches!(&self.model, Model::Qwen4(m) if m.has_draft()) { return false; }
         true
     }
 
@@ -1200,6 +1209,10 @@ impl Engine {
                 }
             }
         }
+        // Qwen4 with its next-N draft block loaded (opt-in, `FERRIC_Q4_DRAFT=<K>`).
+        if let Model::Qwen4(m) = &self.model && m.has_draft() && opts.image.is_none() {
+            return self.generate_q4_draft(m, prompt, max_tokens, opts, guide, on_delta);
+        }
         // Prompt-lookup speculation (opt-in): dense runtime, f32 cache, no constraint, no image.
         if let (Some(k), true, None, Model::Dense(_)) = (lookup_k(), guide.is_none(), opts.image.as_ref(), &self.model) {
             if crate::qwen3_cache_is_f32() { return self.generate_lookup(prompt, max_tokens, opts, k, on_delta); }
@@ -1240,6 +1253,110 @@ impl Engine {
         }
         let fed: Vec<u32> = prompt.iter().chain(r#gen.iter()).copied().collect();
         if mm.is_none() { self.remember(&fed, &mut cache); }
+        if let Some(d) = em.flush() { on_delta(&d, &lps[lp_sent..]); }
+        GenOut { text: em.text, prompt_tokens: prompt.len(), gen_tokens: r#gen.len(), finish, logprobs: lps, ids: r#gen, energy: Value::Null, stop_seq: em.hit_str.clone() }
+    }
+
+    /// Generation on Qwen4 with its own next-N draft block proposing `k_draft` tokens per trunk
+    /// pass (`FERRIC_Q4_DRAFT=<K>`, off by default). Every emitted token is chosen by
+    /// `select_token` from the trunk's logits at a position whose inputs were all confirmed, and
+    /// the RNG advances once per emitted token, as in the plain loop; a draft only decides how
+    /// many positions one trunk pass covers. A pass over several rows goes through the many-row
+    /// kernels where the plain loop's one-row pass does not, so the logits differ in their last
+    /// digits; what was measured about the ids is in the registry note for `qwen4exp` and in
+    /// `scripts/qwen4exp_draft_vs_reference.sh`.
+    ///
+    /// The draft block needs the trunk's residual of every prompt position, so this path
+    /// prefills the whole prompt each request: no prompt-prefix reuse, and no shared decode batch.
+    fn generate_q4_draft(&self, m: &ferric_llama::qwen4exp::Qwen4Exp, prompt: &[u32], max_tokens: usize, opts: &GenOpts, mut guide: Option<ferric_agent::guide::Guide>, mut on_delta: impl FnMut(&str, &[Value])) -> GenOut {
+        use ferric_llama::qwen4exp::{Cache, DraftCache};
+        let k_draft = q4_draft_k().unwrap_or(1);
+        let n_vocab = self.model.n_vocab();
+        let argmax = |r: &[f32]| (0..n_vocab).max_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap()).unwrap() as u32;
+        let rows = |t: &Tensor, at: usize, len: usize| t.narrow(0, at, len).contiguous();
+        let mut rng: u64 = opts.rng;
+        let mut r#gen: Vec<u32> = Vec::new();
+        let mut em = Emitter::new(&opts.stop);
+        let (mut lps, mut lp_sent): (Vec<Value>, usize) = (Vec::new(), 0);
+        let mut finish = "length";
+        let sm = &opts.sampling;
+        let (mut drafted, mut accepted, mut passes) = (0usize, 0usize, 0usize);
+        // Commit one token; true when generation must stop here (a stop string, or the peer left).
+        macro_rules! commit {
+            ($tok:expr_2021, $row:expr_2021) => {{
+                if let Some(g) = guide.as_mut() { g.commit($tok, self.token_bytes[$tok as usize].as_deref()); }
+                if opts.logprobs { lps.push(self.lp_entry($row, $tok, opts)); }
+                r#gen.push($tok);
+                let full = if opts.with_specials { self.detok_all(&r#gen) } else { self.detok(&r#gen) };
+                if let Some(d) = em.update(&full) { on_delta(&d, &lps[lp_sent..]); lp_sent = lps.len(); }
+                if em.hit_stop || peer_gone() { finish = "stop"; }
+                em.hit_stop || peer_gone()
+            }};
+        }
+        let n = prompt.len();
+        let mut cache = Cache::new(&m.cfg);
+        let wide = m.forward_wide(prompt, &mut cache);
+        let v = pollster::block_on(m.logits(&m.head(&rows(&wide, n - 1, 1))).to_vec());
+        let mut go = max_tokens > 0;
+        let mut unfed: Vec<u32> = Vec::new();   // chosen tokens the trunk has not been fed
+        let mut ptoks: Vec<u32> = Vec::new();   // confirmed pairs the draft block has not been fed
+        let mut phid = rows(&wide, n - 1, 1);
+        let mut dc = DraftCache::default();
+        if go {
+            match self.select_token(&v, &guide, sm, prompt, &r#gen, &mut rng).filter(|t| !self.eos.contains(t)) {
+                Some(t) => {
+                    go = !commit!(t, &v) && r#gen.len() < max_tokens;
+                    unfed.push(t);
+                    ptoks.push(t);
+                }
+                None => { finish = "stop"; go = false; }
+            }
+        }
+        if go { m.draft_start(prompt, &wide, &mut dc); }
+        while go {
+            // Draft: the confirmed pairs go into the block's cache, the guesses into a copy of it.
+            let wd = m.draft_wide(&ptoks, &phid, &mut dc);
+            let mut hcur = rows(&wd, ptoks.len() - 1, 1);
+            let mut probe = dc.clone();
+            let mut drafts: Vec<u32> = Vec::with_capacity(k_draft);
+            for j in 0..k_draft {
+                if j > 0 { hcur = m.draft_wide(&[drafts[j - 1]], &hcur, &mut probe); }
+                drafts.push(argmax(&pollster::block_on(m.draft_logits(&hcur).to_vec())));
+            }
+            // Verify: one trunk pass over the unfed tokens and the drafts; a copy first, to go back to.
+            let snap = cache.clone();
+            let k = unfed.len();
+            let toks: Vec<u32> = unfed.iter().copied().chain(drafts.iter().copied()).collect();
+            let w = m.forward_wide(&toks, &mut cache);
+            let lg = pollster::block_on(m.logits(&m.head(&rows(&w, k - 1, k_draft + 1))).to_vec());
+            passes += 1;
+            drafted += k_draft;
+            let (mut acc, mut last) = (0usize, 0u32);
+            for j in 0..=k_draft {
+                let row = &lg[j * n_vocab..(j + 1) * n_vocab];
+                let Some(t) = self.select_token(row, &guide, sm, prompt, &r#gen, &mut rng).filter(|t| !self.eos.contains(t)) else { finish = "stop"; go = false; break };
+                if commit!(t, row) || r#gen.len() >= max_tokens { go = false; break; }
+                last = t;
+                if j == k_draft || t != drafts[j] { break; }
+                acc += 1;
+            }
+            accepted += acc;
+            if !go { break; }
+            // Rows k-1 ..= k-1+acc saw only confirmed tokens: they pair with the accepted drafts and `last`.
+            ptoks = drafts[..acc].iter().copied().chain([last]).collect();
+            phid = rows(&w, k - 1, acc + 1);
+            if acc == k_draft {
+                unfed = vec![last];
+            } else {
+                // A wrong guess is in the cache: back to before this pass; the confirmed tokens are fed next time.
+                cache = snap;
+                unfed.extend(drafts[..acc].iter().copied());
+                unfed.push(last);
+            }
+        }
+        if std::env::var("FERRIC_SPEC_TRACE").is_ok() {
+            eprintln!("qwen4 draft: {} tokens in {passes} trunk passes; {accepted} of {drafted} drafts accepted", r#gen.len());
+        }
         if let Some(d) = em.flush() { on_delta(&d, &lps[lp_sent..]); }
         GenOut { text: em.text, prompt_tokens: prompt.len(), gen_tokens: r#gen.len(), finish, logprobs: lps, ids: r#gen, energy: Value::Null, stop_seq: em.hit_str.clone() }
     }
