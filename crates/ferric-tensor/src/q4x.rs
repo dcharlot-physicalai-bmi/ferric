@@ -498,26 +498,30 @@ impl Mul {
     /// `rows`: a uniform `[row count, first row of x, first vector of the weights, first row of out]`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 3], large_from: LargeFrom, x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
-        let c = cut(w.rows, w.cols / 32);
-        let of = [(Form::Few, shapes[0]), (Form::Many, shapes[1]), (Form::Many, shapes[2])].map(|(f, s)| {
-            let k = pipes.get(ctx, label, mul_source(w.fmt, w.rows, w.cols, s, f));
-            let mut b = vec![(0, whole(x)), (1, whole(out)), (2, whole(rows))];
-            b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b.bound())));
-            b.extend(more.iter().enumerate().map(|(i, b)| ((Shape::MORE + i) as u32, whole(b))));
-            let lanes = if f == Form::Few { c.lanes } else { many_lanes(c, s.share) };
-            let threads = w.rows / s.of.len();
-            Bound { bg: k.bind_at(ctx, b), k, groups: threads.div_ceil(64 / lanes), threads: threads * lanes }
-        });
-        Mul { of: of.into(), large_from }
+        Mul { of: (0..3).map(|i| Bound::new(ctx, pipes, label, w, i, shapes[i], [x, out, rows], more)).collect(), large_from }
     }
-    pub fn go(&self, ctx: &Context, t: usize) {
-        let l = self.large_from;
-        self.go_as(ctx, t, if t < MANY_FROM { 0 } else if t >= l.rows && self.of[2].threads * t.div_ceil(8) >= l.threads { 2 } else { 1 })
-    }
+    pub fn go(&self, ctx: &Context, t: usize) { self.go_as(ctx, t, form(t, self.large_from, self.of[2].threads)) }
     /// `form`: 0 for few rows, 1 for many, 2 for very many.
-    pub fn go_as(&self, ctx: &Context, t: usize, form: usize) {
-        let b = &self.of[form];
-        b.k.go(ctx, &b.bg, if form == 0 { (b.groups, t, 1) } else { (t.div_ceil(8), b.groups, 1) });
+    pub fn go_as(&self, ctx: &Context, t: usize, form: usize) { self.of[form].go(ctx, t, form) }
+}
+/// The form for `t` rows, `threads` being those the last form has for 8 of them.
+fn form(t: usize, l: LargeFrom, threads: usize) -> usize {
+    if t < MANY_FROM { 0 } else if t >= l.rows && threads * t.div_ceil(8) >= l.threads { 2 } else { 1 }
+}
+impl Bound {
+    #[allow(clippy::too_many_arguments)]
+    fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, form: usize, s: &Shape, [x, out, rows]: [&Buffer; 3], more: &[&Buffer]) -> Bound {
+        let (c, f) = (cut(w.rows, w.cols / 32), if form == 0 { Form::Few } else { Form::Many });
+        let k = pipes.get(ctx, label, mul_source(w.fmt, w.rows, w.cols, s, f));
+        let mut b = vec![(0, whole(x)), (1, whole(out)), (2, whole(rows))];
+        b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b.bound())));
+        b.extend(more.iter().enumerate().map(|(i, b)| ((Shape::MORE + i) as u32, whole(b))));
+        let lanes = if f == Form::Few { c.lanes } else { many_lanes(c, s.share) };
+        let threads = w.rows / s.of.len();
+        Bound { bg: k.bind_at(ctx, b), k, groups: threads.div_ceil(64 / lanes), threads: threads * lanes }
+    }
+    fn go(&self, ctx: &Context, t: usize, form: usize) {
+        self.k.go(ctx, &self.bg, if form == 0 { (self.groups, t, 1) } else { (t.div_ceil(8), self.groups, 1) });
     }
 }
 /// Rows from which a weight is read once for 8 of them.
@@ -553,7 +557,9 @@ impl FloatMat {
         // Pieces of rows, each a submission of its own when there are several: see `submission_budget_ms`.
         for a in (0..t).step_by(FLOAT_ROWS) {
             let n = FLOAT_ROWS.min(t - a);
-            Mul::new(ctx, pipes, "matmul_float/8", &self.w, shapes.each_ref(), tune.large_from, &x.buf, &out, &uniform(ctx, &[n as u32, a as u32, 0, a as u32]), &[]).go(ctx, n);
+            // Only the form this many rows take is compiled: a tower has seven shapes, and three forms of each are seconds.
+            let f = form(n, tune.large_from, rows / shapes[2].of.len());
+            Bound::new(ctx, pipes, "matmul_float/8", &self.w, f, &shapes[f], [&x.buf, &out, &uniform(ctx, &[n as u32, a as u32, 0, a as u32])], &[]).go(ctx, n, f);
             if t > FLOAT_ROWS { submit(ctx); }
         }
         crate::Tensor::from_parts(ctx, out, vec![t, rows])
