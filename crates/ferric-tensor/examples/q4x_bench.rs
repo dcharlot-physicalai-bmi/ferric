@@ -48,7 +48,7 @@ fn main() {
             for &share in &shares { for &each in &eachs {
             let x: Vec<f32> = (0..t.next_multiple_of(8) * cols).map(|_| rnd() as f32 / (1u32 << 23) as f32 - 1.0).collect();
             let (xb, out, g) = (q4x::weights(&ctx, &x), q4x::work(&ctx, t * rows), q4x::uniform(&ctx, &[t as u32, 0, 0, 0]));
-            let m = Mul::new(&ctx, &pipes, "mul", &w, [&Shape { share, ..Shape::plain(cols, rows, each) }; 3], 0, &xb, &out, &g, &[]);
+            let m = Mul::new(&ctx, &pipes, "mul", &w, [&Shape { share, ..Shape::plain(cols, rows, each) }; 3], q4x::LargeFrom { rows: 0, threads: 0 }, &xb, &out, &g, &[]);
             let macs = (t * rows * cols) as f64;
             let xt = Tensor::from_vec(&ctx, &x[..t * cols], &[t, cols]);
             let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each{}:", w.fmt.label(), if share { ", shared" } else { "" });

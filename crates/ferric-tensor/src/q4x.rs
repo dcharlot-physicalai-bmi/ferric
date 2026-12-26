@@ -289,14 +289,14 @@ fn decoder(fmt: Fmt, name: &str, at: usize, nu: usize, base: &str) -> String {
         // A block's first vector is `d | dmin`, then 12 bytes of 6-bit scales and minimums.
         Fmt::Q4K | Fmt::Q5K => {
             let five = fmt == Fmt::Q5K;
-            let one = |i: usize| format!("ds * vec4<f32>(unpack4xU8(w{}.{})) - dm", i / 4, ["x", "y", "z", "w"][i % 4]);
+            let one = |i: usize| format!("fma(ds, vec4<f32>(unpack4xU8(w{}.{})), dm)", i / 4, ["x", "y", "z", "w"][i % 4]);
             let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + 1u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
                                   else { format!("(N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)") };
             format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n\
                 fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {}u; let hd = N_w[b]; let dd = unpack2x16float(hd.x);\n\
                     let j = 8u * (s & 3u); let p = hd.y >> j; let q = hd.z >> j; let r = hd.w >> j; var sc = p & 63u; var mn = q & 63u;\n\
                     if (s >= 4u) {{ sc = (r & 15u) | ((p >> 2u) & 48u); mn = ((r >> 4u) & 15u) | ((q >> 2u) & 48u); }}\n\
-                    let ds = dd.x * f32(sc); let dm = dd.y * f32(mn); let c = b + {}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
+                    let ds = vec4<f32>(dd.x * f32(sc)); let dm = vec4<f32>(-(dd.y * f32(mn))); let c = b + {}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
                     let w0 = {}; let w1 = {};\n return W8({}); }}\n", if five { 11 } else { 9 }, if five { 3 } else { 1 }, word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
         }
         // Low nibbles are values 0..16 of a sub-block, high nibbles 16..32. See `IQ4_POLY` for the codebook.
@@ -335,9 +335,12 @@ pub struct Cut { pub lanes: usize, pub runs: usize }
 /// row ([`many`]). Changes no bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout { pub each: usize, pub share: bool }
-/// The layouts a device is given: one up to `large_from` rows, one from there on.
+/// The layouts a device is given: `small`, and `large` from so many rows and so many threads with work of their own on; and
+/// the routed experts', which have a few rows each whatever the prompt's length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: usize }
+pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: LargeFrom, pub experts: Layout }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeFrom { pub rows: usize, pub threads: usize }
 pub fn cut(outputs: usize, units: usize) -> Cut {
     // As short as the workgroup allows: with one token in flight a lane that walks a long row spends its time waiting.
     let want = if outputs > 65536 { 16 } else { 64 };
@@ -372,8 +375,18 @@ impl Shape {
 }
 
 const DOTS: [(&str, &str); 8] = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d"), ("4", "e"), ("5", "f"), ("6", "g"), ("7", "h")];
-/// `dot(x, w)` over the eight vectors of a unit, always added in this order.
-fn dots(x: &str, w: &str) -> String { DOTS.iter().map(|(i, f)| format!("dot({x}{i}, {w}.{f})")).collect::<Vec<_>>().join(" + ") }
+/// Add a unit's 32 products to `to`: one chain of fused multiply-adds, value by value, then `to = to + chain`. Written
+/// out as `fma` so that no compiler decides for itself which products to fuse (one did, differently in two kernels
+/// that must agree to the last bit), and because it is a fifth fewer instructions than eight `dot`s and their sum.
+fn add_products(to: &str, x: &str, w: &str) -> String {
+    let mut s = String::from("{ ");
+    for (n, (i, f)) in DOTS.iter().enumerate() {
+        for (m, c) in ["x", "y", "z", "w"].iter().enumerate() {
+            s += &if n + m == 0 { format!("var p = {x}{i}.{c} * {w}.{f}.{c}; ") } else { format!("p = fma({x}{i}.{c}, {w}.{f}.{c}, p); ") };
+        }
+    }
+    s + &format!("{to} = {to} + p; }}\n")
+}
 /// `let x<name>0 .. x<name>7`: a unit's activations from vector `at` on.
 fn loads(name: &str, at: &str) -> String { (0..8).map(|i| format!("let {name}{i} = x[{at} + {i}u]; ")).collect() }
 
@@ -404,7 +417,7 @@ fn few(head: &str, f: &Few) -> String {
     let (c, Cut { lanes, runs }) = (f.each, f.cut);
     let (k, per) = (f.nu / lanes, lanes / runs);
     let v = ["x", "y", "z", "w"];
-    let run = format!("{}\n{}{}", loads("x", "xu"), f.decode, (0..c).map(|j| format!("a.{} = a.{} + ({});\n", v[j], v[j], dots("x", &format!("w{j}")))).collect::<String>());
+    let run = format!("{}\n{}{}", loads("x", "xu"), f.decode, (0..c).map(|j| add_products(&format!("a.{}", v[j]), "x", &format!("w{j}"))).collect::<String>());
     let walk = if k == 1 { format!("{{ let u = lane; let xu = xb + u * 8u; {run} }}") } else { format!("for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = lane * {k}u + i; let xu = xb + u * 8u; {run} }}") };
     format!("{head}var<workgroup> red: array<vec4<f32>, 64>;\n@compute @workgroup_size(64)\n\
         fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
@@ -433,7 +446,7 @@ fn many(head: &str, m: &Many) -> String {
     let each = |f: &dyn Fn(usize, usize) -> String| (0..8).map(|i| (0..c).map(|j| f(i, j)).collect::<String>()).collect::<String>();
     let half = |lo: usize, f: &dyn Fn(usize) -> String| (lo..lo + 4).map(f).collect::<String>();
     let step = |i: usize| format!("{{ let xu = b{i} + u * 8u; {}\n {} }}\n", loads("x", "xu"),
-        (0..c).map(|j| format!("a{i}_{j} = a{i}_{j} + ({}); ", dots("x", &format!("w{j}")))).collect::<String>());
+        (0..c).map(|j| add_products(&format!("a{i}_{j}"), "x", &format!("w{j}"))).collect::<String>());
     let run = format!("{}{}if (n > 4u) {{\n{}}}\n", m.decode, half(0, &step), half(4, &step));
     let base = (0..8).map(|i| format!("let b{i} = {}; ", m.row_at.replace('#', &i.to_string()))).collect::<String>();
     let zero = |v: &str| each(&|i, j| format!("var {v}{i}_{j} = 0.0; "));
@@ -455,13 +468,15 @@ fn many(head: &str, m: &Many) -> String {
 }
 
 impl Tune {
-    /// By measured rate (`examples/q4x_bench.rs`, 26 December 2026). An NVIDIA Thor starts workgroups slowly: a whole row a
-    /// thread is 2.5 times as fast there as sharing it. A Radeon 8060S is 2 to 6 times as fast sharing rows while the matrix
-    /// comes from memory, which is what a prompt of up to a few hundred rows waits for, and a little slower once the
-    /// later rows find it in a cache. Other devices take the Radeon's: it is the one that cannot fall far behind.
+    /// By measured rate (`examples/q4x_bench.rs`, and `qwen4exp_speed --kernels` inside the model; 26 December 2026).
+    /// An NVIDIA Thor starts workgroups slowly: a whole row a thread is 2.5 times as fast there as sharing it, once
+    /// that gives threads enough. A Radeon 8060S is 2 to 6 times as fast sharing rows while the matrix comes from memory,
+    /// which is what a prompt of up to a few hundred rows waits for, and a little slower once the later rows find it in
+    /// a cache. Other devices take the Radeon's: it is the one that cannot fall far behind.
     pub fn of(ctx: &Context) -> Tune {
-        if ctx.adapter_name.contains("NVIDIA") { let l = Layout { each: 2, share: false }; return Tune { small: l, large: l, large_from: 0 }; }
-        Tune { small: Layout { each: 4, share: true }, large: Layout { each: 1, share: false }, large_from: 256 }
+        let (shared, whole) = (Layout { each: 4, share: true }, |each| Layout { each, share: false });
+        if ctx.adapter_name.contains("NVIDIA") { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 12, threads: 8000 }, experts: whole(4) } }
+        else { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 256, threads: 0 }, experts: shared } }
     }
 }
 
@@ -475,14 +490,14 @@ impl Pipes {
 }
 
 /// A compiled multiply with its bindings: for few rows, for many, and for very many.
-pub struct Mul { of: Vec<Bound>, large_from: usize }
+pub struct Mul { of: Vec<Bound>, large_from: LargeFrom }
 /// `threads`: lanes with work of their own, for 8 rows.
 struct Bound { k: std::sync::Arc<Kernel>, bg: BindGroup, groups: usize, threads: usize }
 impl Mul {
     /// `shapes`: what a thread does in each form ([`Shape::plain`] with as many outputs as suit it); all store the same.
     /// `rows`: a uniform `[row count, first row of x, first vector of the weights, first row of out]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 3], large_from: usize, x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
+    pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 3], large_from: LargeFrom, x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
         let c = cut(w.rows, w.cols / 32);
         let of = [(Form::Few, shapes[0]), (Form::Many, shapes[1]), (Form::Many, shapes[2])].map(|(f, s)| {
             let k = pipes.get(ctx, label, mul_source(w.fmt, w.rows, w.cols, s, f));
@@ -495,16 +510,18 @@ impl Mul {
         });
         Mul { of: of.into(), large_from }
     }
-    pub fn go(&self, ctx: &Context, t: usize) { self.go_as(ctx, t, if t >= self.large_from && t >= 64 { 2 } else if many_rows(t, self.of[1].threads) { 1 } else { 0 }) }
+    pub fn go(&self, ctx: &Context, t: usize) {
+        let l = self.large_from;
+        self.go_as(ctx, t, if t < MANY_FROM { 0 } else if t >= l.rows && self.of[2].threads * t.div_ceil(8) >= l.threads { 2 } else { 1 })
+    }
     /// `form`: 0 for few rows, 1 for many, 2 for very many.
     pub fn go_as(&self, ctx: &Context, t: usize, form: usize) {
         let b = &self.of[form];
         b.k.go(ctx, &b.bg, if form == 0 { (b.groups, t, 1) } else { (t.div_ceil(8), b.groups, 1) });
     }
 }
-/// Whether one thread for 8 rows beats a lane for every share of a row: where that still leaves threads enough for the
-/// device. Measured on an NVIDIA Thor and a Radeon 8060S (`examples/q4x_bench.rs`).
-fn many_rows(t: usize, threads: usize) -> bool { t >= 64 || t >= 12 && threads * t.div_ceil(8) >= 8192 }
+/// Rows from which a weight is read once for 8 of them.
+const MANY_FROM: usize = 12;
 
 /// **A 16- or 32-bit float matrix for many rows at once**: `Tensor::matmul` with a weight read once for every 8 rows, for
 /// a tower's or a projector's layers on a device whose own matrix units ferric does not use.
@@ -754,7 +771,7 @@ impl Kernels {
         let sum = (0..c.hc).map(|j| format!("xn[row * {}u + {}u + g] * xsig(s{j})", c.wide(), j * c.d)).collect::<Vec<_>>().join(" + ");
         let s = Shape { stride: c.low(), of: (0..c.hc).map(|j| format!("g + {}u", j * c.d)).collect(), share: false, post: format!("out[row * {}u + g] = ({sum}) * {};", c.d, f(1.0 / c.hc as f32)),
                         more: format!("@group(0) @binding({}) var<storage,read> xn: array<f32>;", Shape::MORE) };
-        Mul::new(ctx, &self.pipes, "q4x.up", w, [&s; 3], 0, low, h, rows, &[xn])
+        Mul::new(ctx, &self.pipes, "q4x.up", w, [&s; 3], LargeFrom { rows: 0, threads: 0 }, low, h, rows, &[xn])
     }
     /// The router's logits, and after them the sigmoid of the shared expert's gate.
     pub fn router(&self, ctx: &Context, w: &Mat, h: &Buffer, rt: &Buffer, rows: &Buffer) -> Mul {
@@ -794,8 +811,8 @@ impl Kernels {
         let down_few = format!("{h}{}@group(0) @binding(2) var<storage,read> selw: array<f32>;\n@group(0) @binding(3) var<uniform> G: vec4<u32>;\n{W8}{}{}",
             x_out("[T K][FF / 4]", "[T][D]"), decoder(down.fmt, "A", 4, c.ff / 32, "0u"),
             DOWN_FEW.replace("__RUNS__", &format!("{}u", dn_cut.runs)).replace("__UNITS__", &format!("{units}u")).replace("__LOADS__", &loads("x", "xu"))
-                .replace("__DOTS__", &["x", "y", "z", "w"].iter().enumerate().map(|(j, v)| format!("let w{j} = A(e * D + 4u * wg.x + {j}u, u); a.{v} = a.{v} + ({});\n", dots("x", &format!("w{j}")))).collect::<String>()));
-        let l = self.tune.small; // an expert has few rows whatever the prompt's length
+                .replace("__DOTS__", &["x", "y", "z", "w"].iter().enumerate().map(|(j, v)| format!("let w{j} = A(e * D + 4u * wg.x + {j}u, u); {}", add_products(&format!("a.{v}"), "x", &format!("w{j}")))).collect::<String>()));
+        let l = self.tune.experts;
         // rows gathered by expert: workgroups (outputs, tile), so that neighbours in time read the same rows of x
         let tile = |c: Cut, threads: &str| format!("{} let tile = tiles[wg.y]; let n = tile.y; let e = tile.x; let live = n > 0u && g < {threads};\n", many_who(c, l.share, "wg.x"));
         let pair = l.each / 2; // values of `silu(gate) * up` a thread makes: one, or two when it computes four outputs
@@ -831,7 +848,7 @@ impl Kernels {
     }
     /// Every pick's output into `each`, after [`Kernels::group`]; [`Kernels::sum`] weighs them.
     pub fn experts_many(&self, ctx: &Context, e: &Experts, t: usize) {
-        let (c, l) = (&self.dims, self.tune.small);
+        let (c, l) = (&self.dims, self.tune.experts);
         e.many[0].0.go(ctx, &e.many[0].1, ((c.ff / (l.each / 2).max(1)).div_ceil(64 / many_lanes(cut(c.ff, c.d / 32), l.share)), self.tiles(t), 1));
         e.many[1].0.go(ctx, &e.many[1].1, ((c.d / l.each).div_ceil(64 / many_lanes(cut(c.d, c.ff / 32), l.share)), self.tiles(t), 1));
     }
