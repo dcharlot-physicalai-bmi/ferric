@@ -10,12 +10,15 @@
 # pictures the same answer, or if a word that must be in an answer is not.
 # Both servers open the GPU: run this under gpu-lock on a shared host. Ports: FERRIC_PORT (18475), REF_PORT
 # (18476). REF_ARGS: default `-ngl 99 -ub 16 --mmproj-device BLAS`, the paths that keep activations in
-# float32 (see scripts/inkling2_vs_reference.sh). OUT: a folder to keep the replies in.
+# float32 (see scripts/inkling2_vs_reference.sh). OUT: a folder to keep the replies in. ASK: which of
+# circle page photo large circle-thinking to ask (`large` is the photograph at 2240x1400, over the cap:
+# 1000 rows, about half a minute of prompt on each side).
 set -u
 S="$1"; M="$2"; P="$3"; R="${4:-}"
 cd "$(dirname "$0")/.."
 FP="${FERRIC_PORT:-18475}"; RP="${REF_PORT:-18476}"
 D="$(mktemp -d)"; O="${OUT:-$D}"; mkdir -p "$O"
+ASK="${ASK:-circle page photo large circle-thinking}"
 PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null; wait $p 2>/dev/null; done; rm -rf "$D"' EXIT
 up() { # port pid log: /health answers 200 once the model is loaded
@@ -35,9 +38,12 @@ fx, out = sys.argv[1:]
 jobs = [("circle", fx + "/inkling2_vision/red_circle.png", "What shape is in this picture, and what colour is it?", 80, "none"),
         ("page", fx + "/inkling2_vision/page.png", "What does this page say?", 80, "none"),
         ("photo", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 300, "none"),
+        ("large", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 300, "none"),
         ("circle-thinking", fx + "/inkling2_vision/red_circle.png", "What shape is in this picture, and what colour is it?", 300, None)]
 for name, path, q, n, effort in jobs:
-    b = io.BytesIO(); Image.open(path).convert("RGB").save(b, "PNG")
+    im = Image.open(path).convert("RGB")
+    if name == "large": im = im.resize((2240, 1400), Image.BICUBIC)
+    b = io.BytesIO(); im.save(b, "PNG")
     url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
     r = {"model": "check", "max_tokens": n, "temperature": 0, "messages": [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": q}]}]}
@@ -47,7 +53,7 @@ for name, path, q, n, effort in jobs:
         r["messages"][0]["content"].insert(0, r["messages"][0]["content"][0])
         json.dump(r, open(f"{out}/two.req", "w"))
 PY
-ask() { for q in circle page photo circle-thinking; do
+ask() { for q in $ASK; do
   curl -s -m 600 "http://127.0.0.1:$1/v1/chat/completions" -H 'content-type: application/json' -d @"$D/$q.req" > "$O/$q.$2.json"; done; }
 
 "$S" "$M" --mmproj "$P" --name check --host 127.0.0.1 --port "$FP" >"$O/ferric.log" 2>&1 & FPID=$!; PIDS="$FPID"
@@ -61,10 +67,10 @@ if [ -n "$R" ]; then
   ask "$RP" ref
   kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; PIDS=""
 fi
-python3 - "$O" "${R:+ref}" <<'PY'
+python3 - "$O" "${R:+ref}" "$ASK" <<'PY'
 import json, sys
-out, ref = sys.argv[1:]
-must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "circle-thinking": ["red", "circle"]}
+out, ref, asked = sys.argv[1:]
+must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "large": ["bed"], "circle-thinking": ["red", "circle"]}
 bad, seen = [], {}
 two = open(f"{out}/two.ferric.txt").read()
 print("two pictures at once:", two[:300])
@@ -76,12 +82,13 @@ def reply(name, who):
         return (m.get("content") or "").strip(), (m.get("reasoning_content") or "").strip(), r["usage"]["prompt_tokens"], r["choices"][0]["finish_reason"]
     except Exception:
         return f"NOT A REPLY: {raw[:300]}", "", -1, ""
-for name, words in must.items():
+for name in asked.split():
+    words = must[name]
     f = reply(name, "ferric")
     print(f"\n{name}\n  ferric     ({f[2]} prompt tokens, {f[3]}) {f[0]!r}" + (f"\n    thinking {f[1][:300]!r}" if f[1] else ""))
     miss = [w for w in words if w not in f[0].lower()]
     if miss: bad.append(f"{name}: ferric's answer lacks {miss}")
-    if name != "circle-thinking":
+    if name in ("circle", "page", "photo"):
         if f[0] in seen: bad.append(f"{name}: the same answer as for {seen[f[0]]}")
         seen[f[0]] = name
     if ref:

@@ -14,13 +14,14 @@
 //! 3. what the last stage does when the picture is blank, when its 40 px squares are shuffled, and when
 //!    it is another picture: these must be far from the reference, or the check above proves nothing;
 //! 4. with `--model`: the logits of the whole prompt, every position, and N greedy steps from ferric's
-//!    own rows, again with the rounded pixels (judged) and as ferric runs (printed); the prompt from the
-//!    reference's rows (the text model alone); the prompt fed in three pieces (before, picture, after),
+//!    own rows, again as ferric runs (printed; its greedy ids are judged) and with the rounded pixels
+//!    (judged); the prompt from the reference's rows (the text model alone), and how far those logits
+//!    move when the rows are nudged by 1e-5, in ferric alone; the prompt fed in three pieces (before, picture, after),
 //!    which must not change a bit; and the blank and swapped picture.
 //!
 //! Exits 1 if the pixels differ, a stage is off by more than `STAGE_TOL` like for like or `OWN_TOL` as
-//! ferric runs (relative RMS), a logit by more than `LOGIT_TOL`, a top token or a greedy id differs like
-//! for like, or a control does NOT move the numbers.
+//! ferric runs (relative RMS), a logit by more than `LOGIT_TOL` (median row `MEDIAN_TOL`), a top token
+//! differs like for like, a greedy id differs either way, or a control does NOT move the numbers.
 use ferric_gguf::GgufFile;
 use ferric_llama::inkling2::{Cache, Inkling2};
 use ferric_llama::inkling2_vision::{preprocess, Pixels, VisionTower};
@@ -30,7 +31,12 @@ use std::sync::Arc;
 
 const STAGE_TOL: f64 = 1e-4;
 const OWN_TOL: f64 = 3e-2;
-const LOGIT_TOL: f64 = 5e-2;
+/// Worst row like for like. Loose because the text model amplifies: moving the rows by 1e-5 moves its
+/// own worst logit by as much (printed). The median row and the top tokens are what is held tight.
+const LOGIT_TOL: f64 = 0.5;
+const MEDIAN_TOL: f64 = 5e-3;
+/// Worst row from the reference's own rows, where nothing differs but the text model's arithmetic.
+const LM_TOL: f64 = 5e-3;
 
 fn f32s(path: &str) -> Vec<f32> {
     std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")).as_chunks::<4>().0.iter()
@@ -144,6 +150,7 @@ fn main() {
         eprintln!("text model loaded in {:.1} s", t.elapsed().as_secs_f32());
         let (nv, d) = (m.cfg.n_vocab, m.cfg.d);
         assert_eq!(d, tower.cfg.proj_dim, "the projector was made for another text model");
+        let mut differs = 0;
         for (j, job) in jobs.iter().enumerate() {
             let read_ids = |ext: &str| -> Vec<i64> {
                 std::fs::read_to_string(format!("{}/{}.{ext}", pos[1], job.name)).expect("ids").trim().split(',').map(|s| s.parse().expect("id")).collect()
@@ -154,9 +161,9 @@ fn main() {
             assert_eq!(n_img * d, job.rows.len(), "the prompt keeps another number of places than the picture has rows");
             let toks: Vec<u32> = ids.iter().map(|&i| i.max(0) as u32).collect();
             let all = |rows: &[f32]| { let mut c = Cache::new(&m.cfg); (m.head(&m.forward_hidden_spliced(&toks, &[(at, rows)], &mut c).expect("forward")), c) };
-            let greedy = |lg: &[f32], c: &mut Cache, mut each: Option<&mut Vec<f32>>| {
+            let greedy = |lg: &[f32], c: &mut Cache, steps: usize, mut each: Option<&mut Vec<f32>>| {
                 let mut out = vec![argmax(&lg[lg.len() - nv..])];
-                while out.len() < n_gen {
+                while out.len() < steps {
                     let r = m.forward_last(&[*out.last().unwrap()], c).expect("forward");
                     out.push(argmax(&r));
                     if let Some(e) = each.as_deref_mut() { e.extend(&r); }
@@ -166,52 +173,74 @@ fn main() {
             let want = f32s(&format!("{}/{}.logits.f32", pos[1], job.name));
             let want_gen: Vec<u32> = read_ids("gen").iter().map(|&i| i as u32).collect();
             println!("\n== {}: prompt {} ids, picture rows {at}..{}", job.name, ids.len(), at + n_img);
-            let report = |what: &str, lg: &[f32], judged: bool| {
+            // Per row against `want`: how far, and whether the top token is the same. What the model
+            // would say next in the middle of a picture is used by nobody, so those rows are counted apart.
+            let report = |what: &str, want: &[f32], lg: &[f32], worst_tol: Option<f64>| {
                 let n = lg.len().min(want.len()) / nv;
-                let rows: Vec<f64> = (0..n).map(|r| diff(&want[r * nv..(r + 1) * nv], &lg[r * nv..(r + 1) * nv]).0).collect();
-                let same = (0..n).filter(|r| argmax(&want[r * nv..(r + 1) * nv]) == argmax(&lg[r * nv..(r + 1) * nv])).count();
+                let row = |x: &[f32], r: usize| x[r * nv..(r + 1) * nv].to_vec();
+                let rows: Vec<f64> = (0..n).map(|r| diff(&row(want, r), &row(lg, r)).0).collect();
+                let same: Vec<bool> = (0..n).map(|r| argmax(&row(want, r)) == argmax(&row(lg, r))).collect();
+                let used = |r: &usize| *r < at || *r + 1 >= at + n_img; // the last picture row predicts the text after it
+                let (nu, su) = ((0..n).filter(used).count(), (0..n).filter(used).filter(|&r| same[r]).count());
+                let all_same = same.iter().filter(|&&x| x).count();
                 let worst = (0..n).max_by(|&a, &b| rows[a].total_cmp(&rows[b])).unwrap();
                 let mut sorted = rows.clone(); sorted.sort_by(f64::total_cmp);
-                println!("  {what:<34} rows {n:4}  max|d| {:.2e} (row {worst})  median row {:.2e}  top token {same}/{n}", rows[worst], sorted[n / 2]);
-                if judged && (rows[worst].is_nan() || rows[worst] > LOGIT_TOL || same != n) { bad.borrow_mut().push(format!("{}: {what}: max|d| {:.2e}, top token {same}/{n}", job.name, rows[worst])); }
+                let median = sorted[n / 2];
+                println!("  {what:<34} rows {n:4}  max|d| {:.2e} (row {worst})  median row {median:.2e}  top token {all_same}/{n} (outside the picture {su}/{nu})", rows[worst]);
+                if let Some(tol) = worst_tol && (rows[worst].is_nan() || rows[worst] > tol || median > MEDIAN_TOL || all_same != n) {
+                    bad.borrow_mut().push(format!("{}: {what}: max|d| {:.2e}, median {median:.2e}, top token {all_same}/{n}", job.name, rows[worst]));
+                }
             };
-            let t = std::time::Instant::now();
-            let (prompt, _) = all(&job.rows);
-            println!("  the prompt in one pass: {:.1} s", t.elapsed().as_secs_f32());
-            for (what, rows, judged) in [("like for like", &job.like, true), ("as ferric runs", &job.rows, false)] {
+            let mut prompt = Vec::new(); // ferric's own rows, the prompt alone
+            for (what, rows, tol) in [("as ferric runs", &job.rows, None), ("like for like", &job.like, Some(LOGIT_TOL))] {
+                let t = std::time::Instant::now();
                 let (mut lg, mut c) = all(rows);
+                if tol.is_none() { println!("  the prompt in one pass: {:.1} s", t.elapsed().as_secs_f32()); prompt = lg.clone(); }
                 let mut steps = Vec::new();
-                let r#gen = greedy(&lg, &mut c, Some(&mut steps));
+                let r#gen = greedy(&lg, &mut c, n_gen, Some(&mut steps));
                 let same = r#gen.iter().zip(&want_gen).take_while(|(a, b)| a == b).count();
                 // Past the first other id the two continue different texts: those rows are not compared.
                 lg.extend(&steps[..same.min(steps.len() / nv) * nv]);
-                report(&format!("{what}, prompt + greedy"), &lg, judged);
+                report(&format!("{what}, prompt + greedy"), &want, &lg, tol);
                 println!("    greedy ids: {same}/{} the same", want_gen.len());
-                if judged && r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
+                if r#gen != want_gen { bad.borrow_mut().push(format!("{}: {what}: greedy ids differ", job.name)); }
             }
-            report("the reference's rows, prompt", &all(&f32s(&format!("{}/{}.rows.f32", pos[1], job.name))).0, true);
+            let refrows = f32s(&format!("{}/{}.rows.f32", pos[1], job.name));
+            let from_ref = all(&refrows).0;
+            report("the reference's rows, prompt", &want, &from_ref, Some(LM_TOL));
+            // How much of that is the text model's own amplification: the same rows, each value moved by
+            // 1e-5 of the rows' RMS one way or the other, against the same rows untouched, in ferric alone.
+            let rms = (refrows.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / refrows.len() as f64).sqrt() as f32;
+            let mut s = 1u64;
+            let nudged: Vec<f32> = refrows.iter().map(|&x| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x + if s >> 63 == 0 { 1e-5 } else { -1e-5 } * rms }).collect();
+            report("  those nudged by 1e-5, self vs self", &from_ref, &all(&nudged).0, None);
             if j == 0 {
                 let mut c = Cache::new(&m.cfg);
                 let mut lg3 = m.forward(&toks[..at], &mut c).expect("forward");
                 lg3.extend(m.head(&m.forward_hidden_spliced(&toks[at..at + n_img], &[(0, &job.rows)], &mut c).expect("forward")));
                 lg3.extend(m.forward(&toks[at + n_img..], &mut c).expect("forward"));
-                let e = diff(&prompt, &lg3).0; // `prompt` is ferric's own rows
+                let e = diff(&prompt, &lg3).0;
                 println!("  fed in three pieces instead of one  max|d| {e:.1e}");
                 if e > 1e-6 { bad.borrow_mut().push(format!("{}: three pieces differ from one by {e:.1e}", job.name)); }
             }
             // The controls: the same question about nothing, and about another picture of the set, cut or
-            // repeated to this picture's number of rows.
+            // repeated to this picture's number of rows. Eight steps are enough to see another answer.
             let blank = tower.encode_host(&Pixels { px: vec![1.0; job.px.px.len()], ..job.px.clone() }).expect("tower");
-            let other = &jobs[(j + 1) % jobs.len()].rows;
-            let other: Vec<f32> = other.iter().cycle().take(job.rows.len()).copied().collect();
+            let other: Vec<f32> = jobs[(j + 1) % jobs.len()].rows.iter().cycle().take(job.rows.len()).copied().collect();
             for (what, rows) in [("control: blank picture", &blank), ("control: another picture's rows", &other)] {
                 let (lc, mut c) = all(rows);
-                report(what, &lc, false);
-                let g = greedy(&lc, &mut c, None);
-                println!("    answers {}", if g == want_gen { "THE SAME" } else { "differently" });
-                if g == want_gen { bad.borrow_mut().push(format!("{}: {what} changed nothing", job.name)); }
+                report(what, &want, &lc, None);
+                let k = 8.min(n_gen);
+                let same = n_gen > 0 && greedy(&lc, &mut c, k, None) == want_gen[..k];
+                println!("    first {k} ids of the answer: {}", if same { "THE SAME" } else { "others" });
+                let moved = diff(&want[(at + n_img) * nv..ids.len() * nv], &lc[(at + n_img) * nv..]).0;
+                if moved < 1.0 { bad.borrow_mut().push(format!("{}: {what} moved no logit of the question by more than {moved:.1e}", job.name)); }
+                if !same { differs += 1; }
             }
         }
+        // One control answer may open with the same words; all of them doing so means the picture is not read.
+        println!("\ncontrols whose answer opens differently: {differs} of {}", 2 * jobs.len());
+        if differs < jobs.len() { bad.borrow_mut().push("most controls changed no answer".into()); }
     }
     println!();
     let bad = bad.into_inner();
