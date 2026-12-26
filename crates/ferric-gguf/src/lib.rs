@@ -146,7 +146,13 @@ impl<'a> Cur<'a> {
         }
     }
 }
-pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
+pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> { let len = bytes.len(); parse_prefix(bytes, len) }
+
+/// [`parse`] on the first bytes of a file that is `file_len` long. The checks of the last tensor's extent need the file's
+/// length, not the prefix's: a file of ONE tensor starts it at offset zero, so no prefix of it looks like a prefix, the
+/// tensor looked cut off in each, and [`GgufFile::open`] read the whole file to be told otherwise (Qwen4's 11.5 GB
+/// n-gram table, twice over: 6 s on a Radeon box and 11 s on an NVIDIA Thor before a weight was loaded).
+fn parse_prefix(bytes: Vec<u8>, file_len: usize) -> Result<Gguf, String> {
     let mut c = Cur { b: &bytes, p: 0, ok: true };
     if c.u32() != u32::from_le_bytes(*b"GGUF") { return Err("not a GGUF file".into()); }
     let _ver = c.u32();
@@ -170,8 +176,8 @@ pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
     if !c.ok { return Err("GGUF header truncated or malformed".into()); }
     let align = match metadata.get("general.alignment") { Some(Meta::U(a)) => *a as usize, _ => 32 };
     let data_start = c.p.div_ceil(align) * align;
-    check_declared_strides(&tensors, bytes.len().saturating_sub(data_start), align)?;
-    resolve_ambiguous_types(&mut tensors, bytes.len().saturating_sub(data_start), align)?;
+    check_declared_strides(&tensors, file_len.saturating_sub(data_start), align)?;
+    resolve_ambiguous_types(&mut tensors, file_len.saturating_sub(data_start), align)?;
     // PQ2_0 (fork id 142) IS the group-128 layout this crate has always decoded as 42 — same 34-byte
     // block, same codes, same arithmetic (`dequantize_row_pq2_0` vs the legacy PrismML Q2_0), so it
     // rides every Q2_0 kernel as-is. Rewritten AFTER the type-42 resolution, which must only ever see
@@ -731,7 +737,7 @@ fn open_one(path: &std::path::Path) -> Result<(HashMap<String, Meta>, Vec<Tensor
         let mut buf = vec![0u8; cap];
         let n = read_prefix(&mut f, &mut buf)?;
         buf.truncate(n);
-        match parse(buf) {
+        match parse_prefix(buf, len) {
             Ok(g) => return Ok((g.metadata, g.tensors,
                                 Shard { f: std::cell::RefCell::new(f), data_start: g.data_start as u64,
                                         len: len as u64, path: path.to_path_buf() })),
@@ -1907,6 +1913,28 @@ mod mxfp4_tests {
         };
         assert!(e.contains("too small to disambiguate"), "got: {e}");
     }
+    /// A file of one tensor starts it at offset zero. Its header must parse from a prefix that knows the file's length,
+    /// or opening the file reads all of it; and a file that really is cut short must still be refused.
+    #[test]
+    fn one_large_tensor_opens_from_a_prefix_and_a_cut_file_does_not() {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(b"t");
+        b.extend(1u32.to_le_bytes());
+        b.extend((1u64 << 30).to_le_bytes()); // 4 GiB of f32
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        while b.len() % 32 != 0 { b.push(0); }
+        let whole = b.len() + (4usize << 30);
+        assert_eq!(parse_prefix(b.clone(), whole).expect("the header is all there").tensors[0].dims, [1 << 30]);
+        assert!(parse_prefix(b.clone(), whole - 4).is_err(), "four bytes are missing at the end of the file");
+        assert!(parse_prefix(b[..b.len() - 40].to_vec(), whole).is_err(), "the header itself is cut");
+    }
+
     #[test]
     fn type_42_resolves_by_stride_and_refuses_when_it_matches_neither() {
         let n = 1024usize;                 // 8 blocks of 128
