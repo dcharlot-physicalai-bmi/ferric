@@ -121,4 +121,6 @@ pub mod gemma4; // Google Gemma 4 (E2B/E4B): per-layer embeddings, shared KV, tw
 
 pub mod deepseek2; // DeepSeek-V2/V3/Coder-V2: MLA + DeepSeekMoE
 
+pub mod qwen4exp; // Qwen4: hyper-connected GDN/attention hybrid, MoE, n-gram per-layer embeddings
+
 pub mod sched; // continuous batching: admission, retirement, slot reuse

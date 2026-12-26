@@ -47,7 +47,8 @@ fn main() {
     // ⛔ EVERY variant must be listed, or a model whose rule is missing here reports NO "(current)"
     // row and the sweep quietly files it as "not BPE". That happened the moment Pre::Qwen35 landed:
     // the three checkpoints the fix was FOR vanished from the results it was meant to prove.
-    let variants: [(&str, Pre); 6] = [("Gpt2", Pre::Gpt2), ("Qwen2", Pre::Qwen2), ("Qwen35", Pre::Qwen35),
+    let variants: [(&str, Pre); 7] = [("Gpt2", Pre::Gpt2), ("Qwen2", Pre::Qwen2), ("Qwen35", Pre::Qwen35),
+                                      ("Qwen4", Pre::Qwen4),
                                       ("Llama3", Pre::Llama3), ("Laguna", Pre::Laguna), ("Hyv4", Pre::Hyv4)];
     let mut best = ("", 0usize);
     for (name, p) in variants {
