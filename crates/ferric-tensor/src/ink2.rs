@@ -12,10 +12,12 @@
 //!   gate's "decode-by-one equals prefill, bit for bit" is that property.
 //! - Rows come first in every working buffer (`[row][...]`), so one set of buffers sized for
 //!   [`Dims::rows`] serves every row count, and bind groups over them can be kept.
+//! - **Short lanes.** One token gives a kernel few outputs, and a thread that walks a long row waits for
+//!   memory at every step: the first version of these kernels spent 56 ms on a token whose weights take
+//!   6 ms to read. So a row is split over lanes of a workgroup, a few steps each, and summed at the end.
 //! - `vec4` storage throughout: every width (`d`, the head width, the bias width, the gate rank) must
 //!   be a multiple of 4 ([`Dims::check`]).
-use super::{Q5_KWeights, Q8_0Weights, Nvfp4Weights, QMatrix, QShard,
-            NVFP4_BODY, NVFP4_HELPERS, Q4_K_HELPERS, Q5_K_INNER, SITU_ROWDOT_NVFP4, SITU_ROWDOT_Q5_K};
+use super::{Q5_KWeights, Q8_0Weights, Nvfp4Weights, QMatrix, QShard, Q4_K_HELPERS, Q5_K_INNER};
 use ferric_core::Context;
 use wgpu::util::DeviceExt;
 pub use wgpu::{BindGroup, Buffer};
@@ -41,6 +43,8 @@ pub struct Dims {
     pub ff: usize,
     /// Normalized block inputs one pass keeps (every pass of the loop has its own).
     pub n_state: usize,
+    /// The most (query, state) scores one mixing dispatch computes.
+    pub n_score: usize,
     /// The window of a window layer, and the distances the bias of a window / a full layer covers.
     pub n_swa: usize,
     pub extent: [usize; 2],
@@ -62,11 +66,10 @@ impl Dims {
                           ("gate rank", self.gate_rank), ("expert count", self.n_expert)] {
             if v == 0 || !v.is_multiple_of(4) { return Err(format!("the {what} {v} is not a multiple of 4")); }
         }
-        if !matches!(self.gate_rank, 16 | 32 | 64 | 128) { return Err(format!("gate rank {}", self.gate_rank)); }
-        if !256usize.is_multiple_of(self.n_expert) { return Err(format!("{} experts do not divide a workgroup of 256", self.n_expert)); }
+        if self.n_expert > 256 { return Err(format!("{} experts, past a workgroup of 256", self.n_expert)); }
+        if self.n_score > 60 { return Err(format!("{} scores in one mix", self.n_score)); }
         if !(1..=8).contains(&self.n_used) || self.n_used > self.n_expert { return Err(format!("{} experts per token", self.n_used)); }
         if !matches!(self.head_dim, 16 | 32 | 64 | 128) { return Err(format!("head width {}", self.head_dim)); }
-        if self.n_state > 8 { return Err(format!("{} residual blocks per pass set", self.n_state)); }
         if !(2..=16).contains(&self.conv) { return Err(format!("{} convolution taps", self.conv)); }
         Ok(())
     }
@@ -249,11 +252,15 @@ pub struct Kernels {
     pub fin: Kernel,
     /// Convolution and residual.
     pub fout: Kernel,
-    pub ctrl: Kernel,
-    pub small: Kernel,
+    /// The loop controllers: gate inputs, the gated mix, and the norm after it.
+    pub ctrl_low: Kernel,
+    pub ctrl_mix: Kernel,
+    pub norm: Kernel,
+    /// Dense f32 rows: the sinks and tap logits, the router's logits.
+    pub dense: Kernel,
     pub kv: [Kernel; 2],
     pub att: [Kernel; 2],
-    pub route: Kernel,
+    pub pick: Kernel,
     pub situ_nvfp4: Kernel,
     pub situ_q5k: Kernel,
     pub down_nvfp4: Kernel,
@@ -266,6 +273,15 @@ pub struct Kernels {
 fn f(v: f32) -> String {
     // Every f32 round-trips through its bits; WGSL decimal literals would need care with exponents.
     format!("bitcast<f32>({}u)", v.to_bits())
+}
+
+/// Lanes a row of `n` blocks is split over: the divisor of `n` nearest to `want` (ties to the larger).
+fn split(n: usize, want: usize) -> usize {
+    (1..=n.min(64)).filter(|p| n.is_multiple_of(*p)).min_by_key(|p| (p.abs_diff(want), n - p)).unwrap_or(1)
+}
+/// Tuning: `FERRIC_INK2_LANES=situ,down,proj,wo`.
+fn lanes(i: usize, default: usize) -> usize {
+    std::env::var("FERRIC_INK2_LANES").ok().and_then(|v| v.split(',').nth(i).and_then(|x| x.parse().ok())).unwrap_or(default)
 }
 
 impl Kernels {
@@ -293,14 +309,16 @@ impl Kernels {
     /// The WGSL of every fixed-shape kernel, by label.
     fn sources(c: &Dims) -> Vec<(&'static str, String)> {
         let h = Self::header(c);
-        // Values one mixing workgroup reduces: the square sum, and a score per (query, state).
-        let nv = 1 + 4 * (c.n_state + 1);
-        let mix = MIX_WGSL.replace("__NV__", &nv.to_string());
+        // Values one mixing workgroup reduces: the square sum, and a score per (query, state). Lanes: as many as
+        // leave the reduction inside 16 KB of workgroup memory (the WebGPU baseline).
+        let nv = 1 + c.n_score;
+        let ml = [256usize, 192, 128, 64].into_iter().find(|l| (l + 1) * nv * 4 <= 16384).unwrap_or(64);
+        let mix = MIX_WGSL.replace("__NV__", &nv.to_string()).replace("__ML__", &ml.to_string());
         let conv = |src: &str| PAST_WGSL.replace("__SRC__", src);
         let mix_plain = format!("{h}{}", mix.replace("__CURBIND__", MIX_CUR_BIND).replace("__CONVFN__", "").replace("__CONV__", "")
             .replace("__ROW__", "wg.x"));
         let fin = format!("{h}{}", mix.replace("__CURBIND__", FIN_CUR_BIND).replace("__CONVFN__", &conv("src[row * D4 + i]"))
-            .replace("__CONV__", FIN_CONV).replace("__ROW__", "step.r0 + wg.x"));
+            .replace("__CONV__", &FIN_CONV.replace("__ML__", &ml.to_string())).replace("__ROW__", "step.r0 + wg.x"));
         let fout = format!("{h}{}", FOUT_WGSL.replace("__CONVFN__", &conv("src[row * D4 + i]")));
         let kv = |full: bool| format!("{h}{}", KV_WGSL.replace("__MASK__", if full { "step.mask_f" } else { "step.mask_w" })
             .replace("__KS__", if full { "c_k2()" } else { "c_k1()" }).replace("__TAPS__", if full { KV_TAPS } else { "" })
@@ -309,26 +327,31 @@ impl Kernels {
             .replace("__EXT__", &format!("{}u", c.extent[full as usize]))
             .replace("__FIRST__", if full { "step.base" } else { "max(step.base, max(pos + 1u, step.window) - step.window)" })
             .replace("__TAU__", if full { "max((f32(pos) + 1.0) * c_floor(), 1.0)" } else { "1.0" }));
-        let ctrl = format!("{h}{}", CTRL_WGSL.replace("__RANKN__", &c.gate_rank.to_string()));
         let scale = c.expert_weights_scale;
-        let route = format!("{h}{}", ROUTE_WGSL.replace("__NEN__", &c.n_expert.to_string()).replace("__KN__", &c.n_used.to_string())
+        let pick = format!("{h}{}", PICK_WGSL.replace("__NEN__", &c.n_expert.to_string()).replace("__KN__", &c.n_used.to_string())
             .replace("__SCALE__", &if scale != 0.0 && scale != 1.0 { format!(" * {}", f(scale)) } else { String::new() }));
-        let situ = |x: &str, helpers: &str, rowdot: String| format!("{h}{}", SITU_WGSL.replace("__XTYPE__", x).replace("__HELPERS__", helpers)
-            .replace("__ROWDOT__", &rowdot).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta)));
-        let down = |x: &str, helpers: &str, rowdot: String| format!("{h}{}", DOWN_WGSL.replace("__XTYPE__", x).replace("__HELPERS__", helpers)
-            .replace("__ROWDOT__", &rowdot));
-        let plain = std::env::var("FERRIC_INK2_PLAIN").is_ok_and(|v| v == "1");
-        let nv = |f: &dyn Fn(&str, &str, String) -> String| if plain { f("f32", NVFP4_HELPERS, SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY)) }
-                                                            else { f("vec4<f32>", NVFP4_VEC, ROWDOT_NVFP4.to_string()) };
+        // (activation type, decoder, values per block)
+        let nvfp4 = ("vec4<f32>", format!("{NVFP4_VEC}{ROWDOT_NVFP4}"), 64usize);
+        let q8 = ("vec4<f32>", ROWDOT_Q8.to_string(), 32);
+        let q5k = ("vec4<f32>", format!("{Q4_K_HELPERS}{}", ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER)), 256);
+        let situ = |(x, dot, blk): &(&str, String, usize)| {
+            let parts = split(c.d / blk, lanes(0, 9));
+            format!("{h}{}", SITU_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__BETA__", &f(c.situ_beta))
+                .replace("__LB__", &f(c.situ_linear_beta)).replace("__PARTS__", &parts.to_string()).replace("__OPW__", &(64 / parts).to_string())
+                .replace("__LANES__", &(64 / parts * parts).to_string()))
+        };
+        let down = |(x, dot, blk): &(&str, String, usize)| {
+            let parts = split(c.ff / blk, lanes(1, 6)).min(256 / c.n_used);
+            format!("{h}{}", DOWN_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__PARTS__", &parts.to_string())
+                .replace("__LANES__", &(parts * c.n_used).to_string()))
+        };
         vec![
-            ("ink2.mix", mix_plain), ("ink2.fin", fin), ("ink2.fout", fout), ("ink2.ctrl", ctrl),
-            ("ink2.small", format!("{h}{SMALL_WGSL}")),
+            ("ink2.mix", mix_plain), ("ink2.fin", fin), ("ink2.fout", fout),
+            ("ink2.ctrl_low", format!("{h}{CTRL_LOW_WGSL}")), ("ink2.ctrl_mix", format!("{h}{CTRL_MIX_WGSL}")), ("ink2.norm", format!("{h}{NORM_WGSL}")),
+            ("ink2.dense", format!("{h}{DENSE_WGSL}")),
             ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(false)), ("ink2.att_f", att(true)),
-            ("ink2.route", route),
-            ("ink2.situ_nvfp4", nv(&situ)),
-            ("ink2.situ_q5k", situ("vec4<f32>", Q4_K_HELPERS, SITU_ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER))),
-            ("ink2.down_nvfp4", nv(&down)),
-            ("ink2.down_q8", down("vec4<f32>", "", ROWDOT_Q8.to_string())),
+            ("ink2.pick", pick),
+            ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
             ("ink2.cap", CAP_WGSL.replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
     }
@@ -342,8 +365,9 @@ impl Kernels {
         };
         Ok(Kernels {
             dims: dims.clone(),
-            mix: k("ink2.mix"), fin: k("ink2.fin"), fout: k("ink2.fout"), ctrl: k("ink2.ctrl"), small: k("ink2.small"),
-            kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], route: k("ink2.route"),
+            mix: k("ink2.mix"), fin: k("ink2.fin"), fout: k("ink2.fout"),
+            ctrl_low: k("ink2.ctrl_low"), ctrl_mix: k("ink2.ctrl_mix"), norm: k("ink2.norm"), dense: k("ink2.dense"),
+            kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], pick: k("ink2.pick"),
             situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"),
             down_nvfp4: k("ink2.down_nvfp4"), down_q8: k("ink2.down_q8"),
             q8: Default::default(), k_cap: k("ink2.cap"),
@@ -365,7 +389,7 @@ impl Kernels {
         let k = self.q8_kernel(ctx, w);
         let par = uniform(ctx, &[stride as u32, split[0] as u32, split[1] as u32, 0]);
         let bg = k.bind(ctx, &[x, &w.codes, &w.scales, out, rows, &par]);
-        Q8Mul { k, bg, groups: w.rows.div_ceil(Q8_OPW) }
+        Q8Mul { k, bg, groups: w.rows.div_ceil(64 / q8_parts(w.rows, w.cols)) }
     }
 
     /// Bind the logit cap over a buffer of values.
@@ -375,6 +399,13 @@ impl Kernels {
         let wg = n.div_ceil(64);
         self.k_cap.go(ctx, bg, (wg.min(CAP_ROW), wg.div_ceil(CAP_ROW), 1));
     }
+
+    /// Workgroups of a gate|up dispatch over `t` rows, and of a down dispatch.
+    pub fn situ_groups(&self, w: SlabRef, t: usize) -> (usize, usize, usize) {
+        let blk = match w { SlabRef::Nvfp4(_) => 64, SlabRef::Q5K(_) => 256, SlabRef::Q8(_) => 32 };
+        (self.dims.ff.div_ceil(64 / split(self.dims.d / blk, lanes(0, 9))), self.dims.n_used, t)
+    }
+    pub fn down_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.d, t, 1) }
 
     /// Bind the gate|up slab: activations of the picked experts, `[T][k][ff]`.
     pub fn situ(&self, ctx: &Context, w: SlabRef, x: &Buffer, selw: &Buffer, scale: &Buffer, out: &Buffer) -> Slab<'_> {
@@ -484,7 +515,7 @@ struct Step { pos0: u32, n: u32, r0: u32, base: u32, mask_w: u32, mask_f: u32, w
 fn cur(row: u32, i: u32) -> vec4<f32> { return stream[row * D4 + i]; }
 "#;
 const FIN_CONV: &str = r#"
-    for (var i = t; i < D4; i = i + 64u) {
+    for (var i = t; i < D4; i = i + __ML__u) {
         var s = vec4<f32>(0.0);
         for (var k = 0u; k < NC; k = k + 1u) { s = s + S[O_PC + k * D4 + i] * past(k, wg.x, i, 2u * KD4); }
         var a = (src[row * D4 + i] + s) * c_k1();
@@ -506,17 +537,17 @@ struct Par { nb: u32, nq: u32, query: u32, weight: u32, store: u32, raw: u32, st
 __CURBIND__
 __CONVFN__
 const NV = __NV__u;
-var<workgroup> red: array<array<f32, __NV__>, 64>;
+var<workgroup> red: array<array<f32, __NV__>, __ML__>;
 var<workgroup> tot: array<f32, __NV__>;
 fn slot(s: u32) -> u32 { if (s < 4u) { return P.sl[s]; } return P.sl2[s - 4u]; }
-@compute @workgroup_size(64)
+@compute @workgroup_size(__ML__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x; let row = __ROW__;
     let nb = P.nb; let nq = P.nq; let ns = nb + 1u;
 __CONV__
     var part: array<f32, __NV__>;
     for (var v = 0u; v < NV; v = v + 1u) { part[v] = 0.0; }
-    for (var i = t; i < D4; i = i + 64u) {
+    for (var i = t; i < D4; i = i + __ML__u) {
         let c = cur(row, i);
         part[0] = part[0] + dot(c, c);
         if (P.raw == 0u) {
@@ -533,7 +564,7 @@ __CONV__
     workgroupBarrier();
     if (t < 1u + nq * ns) {
         var a = 0.0;
-        for (var j = 0u; j < 64u; j = j + 1u) { a = a + red[j][t]; }
+        for (var j = 0u; j < __ML__u; j = j + 1u) { a = a + red[j][t]; }
         tot[t] = a;
     }
     workgroupBarrier();
@@ -555,7 +586,7 @@ __CONV__
         }
     }
     var ms = vec4<f32>(0.0);
-    for (var i = t; i < D4; i = i + 64u) {
+    for (var i = t; i < D4; i = i + __ML__u) {
         let c = cur(row, i);
         let cn = c * inv;
         if (P.store != NONE) { states[(row * NS + P.store) * D4 + i] = cn; }
@@ -575,13 +606,13 @@ __CONV__
         workgroupBarrier();
         if (t < nq) {
             var a = 0.0;
-            for (var j = 0u; j < 64u; j = j + 1u) { a = a + red[j][t]; }
+            for (var j = 0u; j < __ML__u; j = j + 1u) { a = a + red[j][t]; }
             tot[t] = a;
         }
         workgroupBarrier();
         for (var q = 0u; q < nq; q = q + 1u) {
             let k = 1.0 / sqrt(tot[q] / f32(D) + c_eps());
-            for (var i = t; i < D4; i = i + 64u) {
+            for (var i = t; i < D4; i = i + __ML__u) {
                 let at = (row * P.stride + q) * D4 + i;
                 out[at] = out[at] * k * S[P.weight + q * D4 + i];
             }
@@ -613,103 +644,105 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-// A loop controller, whole: down-projection of [norm(cur); norm(message)], both gates, the mix of cur
-// and message, and the norm that follows. One workgroup per (row, controller).
-const CTRL_WGSL: &str = r#"
+// A loop controller in three dispatches, `P.first + wg` naming the controller.
+// 1. `low = down * [norm(cur); norm(message)]`: a workgroup per (gate input, controller, row). Each works out
+//    both norms again from the values it reads anyway.
+const CTRL_LOW_WGSL: &str = r#"
 struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;    // [T][stride_in][D4]
 @group(0) @binding(1) var<storage,read>       msg: array<vec4<f32>>;  // [T][4][D4]
 @group(0) @binding(2) var<storage,read>       W: array<vec4<f32>>;    // [4]{ down [RANK][2 D4], gain [D][RANK4], forget [D][RANK4] }
-@group(0) @binding(3) var<storage,read>       S: array<vec4<f32>>;
-@group(0) @binding(4) var<storage,read_write> out: array<vec4<f32>>;  // [T][stride_out][D4]
-@group(0) @binding(5) var<uniform>            P: Par;
-const L = 256u;
-var<workgroup> red: array<vec4<f32>, 256>;
-var<workgroup> r16: array<vec2<f32>, 16>;
-var<workgroup> lo: array<vec2<f32>, __RANKN__>;
-var<workgroup> low: array<f32, __RANKN__>;
-fn sq(v: vec4<f32>) -> vec4<f32> { return clamp(v, vec4<f32>(-15.0), vec4<f32>(15.0)); }
-@compute @workgroup_size(256)
+@group(0) @binding(3) var<storage,read_write> low: array<f32>;        // [T][4][RANK]
+@group(0) @binding(4) var<uniform>            P: Par;
+var<workgroup> red: array<vec4<f32>, 64>;
+@compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let row = wg.y; let c = P.first + wg.x;
-    let xb = (row * P.stride_in + min(wg.x, P.n_in - 1u)) * D4;
+    let t = lid.x; let r = wg.x; let row = wg.z; let c = P.first + wg.y;
+    let xb = (row * P.stride_in + min(wg.y, P.n_in - 1u)) * D4;
     let mb = (row * 4u + c) * D4;
-    let wb = c * RANK * D;                 // 4 d rank values = rank d vec4s per controller
-    let gb = wb + RANK * 2u * D4; let fb = gb + D * RANK4;
+    let wb = c * RANK * D + r * 2u * D4;                 // a controller holds 4 d rank values = rank d vec4s
     var a = vec4<f32>(0.0);
-    for (var i = t; i < D4; i = i + L) { let u = x[xb + i]; let v = msg[mb + i]; a.x = a.x + dot(u, u); a.y = a.y + dot(v, v); }
-    let parts = L / RANK; let dr = wb + (t % RANK) * 2u * D4;
-    for (var i = t / RANK; i < D4; i = i + parts) {
-        a.z = a.z + dot(W[dr + i], x[xb + i]);
-        a.w = a.w + dot(W[dr + D4 + i], msg[mb + i]);
+    for (var i = t; i < D4; i = i + 64u) {
+        let u = x[xb + i]; let v = msg[mb + i];
+        a = a + vec4<f32>(dot(u, u), dot(v, v), dot(W[wb + i], u), dot(W[wb + D4 + i], v));
     }
     red[t] = a;
     workgroupBarrier();
-    if (t < RANK) {
-        var s = vec2<f32>(0.0);
-        for (var j = 0u; j < parts; j = j + 1u) { s = s + red[t + j * RANK].zw; }
-        lo[t] = s;
+    if (t == 0u) {
+        var s = vec4<f32>(0.0);
+        for (var j = 0u; j < 64u; j = j + 1u) { s = s + red[j]; }
+        let inv = 1.0 / sqrt(s.xy / f32(D) + vec2<f32>(1e-6));
+        low[(row * 4u + c) * RANK + r] = dot(s.zw, inv);
     }
-    if (t < 16u) {
-        var s = vec2<f32>(0.0);
-        for (var j = t; j < L; j = j + 16u) { s = s + red[j].xy; }
-        r16[t] = s;
-    }
+}
+"#;
+// 2. `(1 - tanh(forget * low)) * cur + tanh(gain * low) * message`: one thread per channel.
+const CTRL_MIX_WGSL: &str = r#"
+struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
+@group(0) @binding(0) var<storage,read>       x: array<f32>;          // [T][stride_in][D]
+@group(0) @binding(1) var<storage,read>       msg: array<f32>;        // [T][4][D]
+@group(0) @binding(2) var<storage,read>       W: array<vec4<f32>>;
+@group(0) @binding(3) var<storage,read>       low: array<vec4<f32>>;  // [T][4][RANK4]
+@group(0) @binding(4) var<storage,read_write> out: array<f32>;        // [T][stride_out][D]
+@group(0) @binding(5) var<uniform>            P: Par;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let ch = wg.x * 64u + lid.x; let row = wg.z; let c = P.first + wg.y;
+    if (ch >= D) { return; }
+    let gb = c * RANK * D + RANK * 2u * D4 + ch * RANK4; let fb = gb + D * RANK4;
+    let lb = (row * 4u + c) * RANK4;
+    var g = 0.0; var f = 0.0;
+    for (var k = 0u; k < RANK4; k = k + 1u) { let l = low[lb + k]; g = g + dot(W[gb + k], l); f = f + dot(W[fb + k], l); }
+    let u = x[(row * P.stride_in + min(wg.y, P.n_in - 1u)) * D + ch];
+    out[(row * P.stride_out + wg.y) * D + ch] = (u - tanh(clamp(f, -15.0, 15.0)) * u) + tanh(clamp(g, -15.0, 15.0)) * msg[(row * 4u + c) * D + ch];
+}
+"#;
+// 3. The norm that follows, in place: one workgroup per (controller, row).
+const NORM_WGSL: &str = r#"
+struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
+@group(0) @binding(0) var<storage,read_write> v: array<vec4<f32>>;    // [T][stride_out][D4]
+@group(0) @binding(1) var<storage,read>       S: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>            P: Par;
+var<workgroup> red: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x; let vb = (wg.y * P.stride_out + wg.x) * D4;
+    var a = 0.0;
+    for (var i = t; i < D4; i = i + 256u) { let u = v[vb + i]; a = a + dot(u, u); }
+    red[t] = a;
     workgroupBarrier();
-    var ms = vec2<f32>(0.0);
-    for (var j = 0u; j < 16u; j = j + 1u) { ms = ms + r16[j]; }
-    let inv = 1.0 / sqrt(ms / f32(D) + vec2<f32>(1e-6));
-    if (t < RANK) { low[t] = dot(lo[t], inv); }
+    if (t < 16u) { var m = red[t]; for (var j = t + 16u; j < 256u; j = j + 16u) { m = m + red[j]; } red[t] = m; }
     workgroupBarrier();
-    var lv: array<vec4<f32>, RANK4>;
-    for (var k = 0u; k < RANK4; k = k + 1u) { lv[k] = vec4<f32>(low[4u * k], low[4u * k + 1u], low[4u * k + 2u], low[4u * k + 3u]); }
-    let ob = (row * P.stride_out + wg.x) * D4;
-    var so = 0.0;
-    for (var i = t; i < D4; i = i + L) {
-        var g = vec4<f32>(0.0); var f = vec4<f32>(0.0);
-        for (var h = 0u; h < 4u; h = h + 1u) {
-            let rw = (i * 4u + h) * RANK4;
-            var gs = 0.0; var fs = 0.0;
-            for (var k = 0u; k < RANK4; k = k + 1u) { gs = gs + dot(W[gb + rw + k], lv[k]); fs = fs + dot(W[fb + rw + k], lv[k]); }
-            g[h] = gs; f[h] = fs;
-        }
-        let u = x[xb + i];
-        let o = (u - tanh(sq(f)) * u) + tanh(sq(g)) * msg[mb + i];
-        out[ob + i] = o;
-        so = so + dot(o, o);
-    }
-    red[t].x = so;
-    workgroupBarrier();
-    if (t < 16u) {
-        var s = 0.0;
-        for (var j = t; j < L; j = j + 16u) { s = s + red[j].x; }
-        r16[t].x = s;
-    }
-    workgroupBarrier();
-    var tot = 0.0;
-    for (var j = 0u; j < 16u; j = j + 1u) { tot = tot + r16[j].x; }
-    let k = 1.0 / sqrt(tot / f32(D) + c_eps());
-    for (var i = t; i < D4; i = i + L) { out[ob + i] = out[ob + i] * k * S[P.weight + wg.x * D4 + i]; }
+    var s = 0.0;
+    for (var j = 0u; j < 16u; j = j + 1u) { s = s + red[j]; }
+    let k = 1.0 / sqrt(s / f32(D) + c_eps());
+    for (var i = t; i < D4; i = i + 256u) { v[vb + i] = v[vb + i] * k * S[P.weight + wg.x * D4 + i]; }
 }
 "#;
 
-// The sinks (from the Q input) and, on a full-attention layer, the K and V tap logits (from the K and V
-// inputs): a dense f32 matrix of a few dozen rows.
-const SMALL_WGSL: &str = r#"
+// A dense f32 matrix of a few dozen rows: a workgroup per (matrix row, row of x). The sinks (from the Q
+// input) and, on a full-attention layer, the K and V tap logits (from the K and V inputs); the router.
+const DENSE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;   // [T][stride][D4]
 @group(0) @binding(1) var<storage,read>       W: array<vec4<f32>>;   // [rows][D4]
-@group(0) @binding(2) var<storage,read_write> out: array<f32>;       // [T][SM]
-@group(0) @binding(3) var<uniform>            P: vec4<u32>;          // rows, stride, inputs (1: every output reads input 0)
-@compute @workgroup_size(32)
+@group(0) @binding(2) var<storage,read_write> out: array<f32>;       // [T][P.x]
+@group(0) @binding(3) var<uniform>            P: vec4<u32>;          // values per output row, stride, inputs (1: every output reads input 0)
+var<workgroup> red: array<f32, 64>;
+@compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let o = wg.x * 32u + lid.x;
-    if (o >= P.x) { return; }
+    let t = lid.x; let o = wg.x;
     var j = 0u;
     if (P.z > 1u && o >= NH) { j = select(2u, 1u, o < NH + NC * NKV); }
     let xb = (wg.y * P.y + j) * D4;
     var a = 0.0;
-    for (var i = 0u; i < D4; i = i + 1u) { a = a + dot(W[o * D4 + i], x[xb + i]); }
-    out[wg.y * SM + o] = a;
+    for (var i = t; i < D4; i = i + 64u) { a = a + dot(W[o * D4 + i], x[xb + i]); }
+    red[t] = a;
+    workgroupBarrier();
+    if (t == 0u) {
+        var s = 0.0;
+        for (var k = 0u; k < 64u; k = k + 1u) { s = s + red[k]; }
+        out[wg.y * P.x + o] = s;
+    }
 }
 "#;
 
@@ -860,38 +893,26 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // expert outputs are summed in, and it is kept. `scores` holds the biased scores of every expert, for
 // the routing record. `P.x = 1` takes the experts from `forced` instead (the weights stay ours),
 // except for a row whose first entry there is negative.
-const ROUTE_WGSL: &str = r#"
-@group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;     // [T][D4]
-@group(0) @binding(1) var<storage,read>       W: array<vec4<f32>>;     // [NE][D4]
-@group(0) @binding(2) var<storage,read>       S: array<vec4<f32>>;
-@group(0) @binding(3) var<storage,read_write> selw: array<f32>;        // [T][2 K]
-@group(0) @binding(4) var<storage,read_write> scores: array<f32>;      // [T][NE]
-@group(0) @binding(5) var<storage,read>       forced: array<f32>;      // [T][K]
-@group(0) @binding(6) var<uniform>            P: vec4<u32>;
-var<workgroup> red: array<f32, 256>;
+const PICK_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>       logits: array<f32>;      // [T][NE]
+@group(0) @binding(1) var<storage,read>       S: array<vec4<f32>>;
+@group(0) @binding(2) var<storage,read_write> selw: array<f32>;        // [T][2 K]
+@group(0) @binding(3) var<storage,read_write> scores: array<f32>;      // [T][NE]
+@group(0) @binding(4) var<storage,read>       forced: array<f32>;      // [T][K]
+@group(0) @binding(5) var<uniform>            P: vec4<u32>;
 var<workgroup> pr: array<f32, __NEN__>;
 var<workgroup> sel: array<f32, __NEN__>;
 var<workgroup> pick: array<u32, __KN__>;
-@compute @workgroup_size(256)
+@compute @workgroup_size(__NEN__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let row = wg.x; let parts = 256u / NE; let e = t % NE;
-    var a = 0.0;
-    for (var i = t / NE; i < D4; i = i + parts) { a = a + dot(W[e * D4 + i], x[row * D4 + i]); }
-    red[t] = a;
+    let t = lid.x; let row = wg.x;
+    let p = 1.0 / (1.0 + exp(-logits[row * NE + t]));
+    pr[t] = p; sel[t] = p + S[O_EB + (t >> 2u)][t & 3u];
     workgroupBarrier();
-    if (t < NE) {
-        var l = 0.0;
-        for (var j = t; j < 256u; j = j + NE) { l = l + red[j]; }
-        let p = 1.0 / (1.0 + exp(-l));
-        pr[t] = p; sel[t] = p + S[O_EB + (t >> 2u)][t & 3u];
-    }
-    workgroupBarrier();
-    if (t < NE) {
-        let s = sel[t]; var rank = 0u;
-        for (var o = 0u; o < NE; o = o + 1u) { if (sel[o] > s || (sel[o] == s && o < t)) { rank = rank + 1u; } }
-        scores[row * NE + t] = s;
-        if (rank < K) { pick[rank] = t; }
-    }
+    let s = sel[t]; var rank = 0u;
+    for (var o = 0u; o < NE; o = o + 1u) { if (sel[o] > s || (sel[o] == s && o < t)) { rank = rank + 1u; } }
+    scores[row * NE + t] = s;
+    if (rank < K) { pick[rank] = t; }
     workgroupBarrier();
     if (t == 0u) {
         var ids: array<u32, K>;
@@ -913,7 +934,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-// gate|up of the picked experts with SiTU, `[T][K][FF]`: workgroups (ff / 64, slot, row).
+// gate|up of the picked experts with SiTU, `[T][K][FF]`: workgroups (outputs, slot, row), an output's two
+// weight rows split over PARTS lanes.
 const SITU_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>        x:      array<__XTYPE__>;
 @group(0) @binding(1) var<storage,read>        codes:  array<u32>;
@@ -921,49 +943,67 @@ const SITU_WGSL: &str = r#"
 @group(0) @binding(3) var<storage,read_write>  out:    array<f32>;
 @group(0) @binding(4) var<storage,read>        selw:   array<f32>; // [T][w | id]
 @group(0) @binding(5) var<storage,read>        escale: array<f32>; // [NE]
-__HELPERS__
+const PARTS = __PARTS__u; const OPW = __OPW__u;
+var<workgroup> red: array<vec2<f32>, __LANES__>;
 __ROWDOT__
-@compute @workgroup_size(64)
+@compute @workgroup_size(__LANES__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let o = wg.x * 64u + lid.x;
-    if (o >= FF) { return; }
+    let t = lid.x; let part = t % PARTS; let o = wg.x * OPW + t / PARTS;
     let e = u32(selw[wg.z * 2u * K + K + wg.y]);
-    let base = e * (2u * FF); let esc = escale[e];
-    let g = row_dot(base + o, wg.z, D) * esc;
-    var u = row_dot(base + FF + o, wg.z, D) * esc;
-    let beta = __BETA__; let lb = __LB__;
-    let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
-    if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
-    out[(wg.z * K + wg.y) * FF + o] = a * u;
+    if (o < FF) {
+        let base = e * (2u * FF) + o;
+        red[t] = vec2<f32>(row_dot(base, wg.z, D, part, PARTS), row_dot(base + FF, wg.z, D, part, PARTS));
+    }
+    workgroupBarrier();
+    if (part == 0u && o < FF) {
+        var s = vec2<f32>(0.0);
+        for (var j = 0u; j < PARTS; j = j + 1u) { s = s + red[t + j]; }
+        s = s * escale[e];
+        let g = s.x; var u = s.y;
+        let beta = __BETA__; let lb = __LB__;
+        let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
+        if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+        out[(wg.z * K + wg.y) * FF + o] = a * u;
+    }
 }
 "#;
 
-// down of the picked experts and their weighted sum, `[T][D]`: workgroups (d / 64, row).
+// down of the picked experts and their weighted sum, `[T][D]`: a workgroup per (output, row), its lanes the
+// K experts by PARTS shares of a weight row; slots are added in order.
 const DOWN_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>        x:      array<__XTYPE__>;   // [T][K][FF]
 @group(0) @binding(1) var<storage,read>        codes:  array<u32>;
 @group(0) @binding(2) var<storage,read>        aux:    array<u32>;
 @group(0) @binding(3) var<storage,read_write>  out:    array<f32>;
 @group(0) @binding(4) var<storage,read>        selw:   array<f32>;
-__HELPERS__
+const PARTS = __PARTS__u;
+var<workgroup> red: array<f32, __LANES__>;
 __ROWDOT__
-@compute @workgroup_size(64)
+@compute @workgroup_size(__LANES__)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let o = wg.x * 64u + lid.x;
-    if (o >= D) { return; }
-    var total = 0.0;
-    for (var s = 0u; s < K; s = s + 1u) {
-        let e = u32(selw[wg.y * 2u * K + K + s]);
-        total = total + selw[wg.y * 2u * K + s] * row_dot(e * D + o, wg.y * K + s, FF);
+    let t = lid.x; let slot = t / PARTS; let sb = wg.y * 2u * K;
+    let e = u32(selw[sb + K + slot]);
+    red[t] = row_dot(e * D + wg.x, wg.y * K + slot, FF, t % PARTS, PARTS);
+    workgroupBarrier();
+    if (t == 0u) {
+        var total = 0.0;
+        for (var s = 0u; s < K; s = s + 1u) {
+            var a = 0.0;
+            for (var j = 0u; j < PARTS; j = j + 1u) { a = a + red[s * PARTS + j]; }
+            total = total + selw[sb + s] * a;
+        }
+        out[wg.y * D + wg.x] = total;
     }
-    out[wg.y * D + o] = total;
 }
 "#;
+
+// `row_dot(row, r, in_dim, first, step)`: weight row `row` of the slab times activation row `r`, over blocks
+// first, first + step, .. of the row. One per block format.
 
 // NVFP4, four values at a time and without a table: the eight magnitudes 0 1 2 3 4 6 8 12 are the nibbles
 // of one constant, bit 3 is the sign, and the UE4M3 scale is assembled from its bits (halved, as ggml does;
 // 0x7F is its NaN and reads as 0). A sub-block's 16 products are small integers times the activations,
-// summed before the scale. Same weights, bit for bit, as `NVFP4_BODY`; the sum runs in another order.
+// summed before the scale. Same weights, bit for bit, as the parent module's `NVFP4_BODY`.
 const NVFP4_VEC: &str = r#"
 fn ue4m3(b: u32) -> f32 {
     let e = (b >> 3u) & 15u; let m = b & 7u;
@@ -979,10 +1019,10 @@ fn low4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(0u, 8u, 16u, 24
 fn high4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(4u, 12u, 20u, 28u)) & vec4<u32>(15u); }
 "#;
 const ROWDOT_NVFP4: &str = r#"
-fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
     let nblk = in_dim / 64u; let x0 = (r * in_dim) >> 2u;
     var acc = 0.0;
-    for (var blk = 0u; blk < nblk; blk = blk + 1u) {
+    for (var blk = first; blk < nblk; blk = blk + step) {
         let bi = row * nblk + blk; let sc = aux[bi];
         for (var sb = 0u; sb < 4u; sb = sb + 1u) {
             let a = codes[bi * 8u + 2u * sb]; let b = codes[bi * 8u + 2u * sb + 1u];
@@ -995,11 +1035,28 @@ fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
 }
 "#;
 
+// The loops of `MATMUL_Q5_K_FLAT_WGSL` around `Q5_K_INNER`.
+const ROWDOT_Q5_K: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
+    let nblk = in_dim / 256u;
+    var acc = 0.0;
+    for (var blk = first; blk < nblk; blk = blk + step) {
+        let bi = row * nblk + blk; let ab = bi * 4u; let cb40 = bi * 40u;
+        let dd = unpack2x16float(aux[ab]); let d = dd.x; let dmin = dd.y;
+        let xbb = r * in_dim + blk * 256u;
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {
+__INNER__
+        }
+    }
+    return acc;
+}
+"#;
+
 const ROWDOT_Q8: &str = r#"
-fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
     let nblk = in_dim / 32u;
     var acc = 0.0;
-    for (var blk = 0u; blk < nblk; blk = blk + 1u) {
+    for (var blk = first; blk < nblk; blk = blk + step) {
         let bi = row * nblk + blk;
         let sw = unpack2x16float(aux[bi >> 1u]);
         let d = select(sw.y, sw.x, (bi & 1u) == 0u);
@@ -1012,16 +1069,36 @@ fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
 }
 "#;
 
-/// Outputs one workgroup of the Q8_0 multiply serves, and rows one thread serves: a weight is read once
-/// for that many rows.
-const Q8_OPW: usize = 64;
+/// Rows of x one thread of the Q8_0 multiply serves: a weight is read once for that many.
 const Q8_RB: usize = 8;
 
-fn q8_source(rows: usize, cols: usize) -> String {
-    Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32))
+/// Lanes an output's row is split over: a matrix with few outputs needs them to fill the device for one
+/// row of x; one with many (the vocabulary head) does not. Fixed by the matrix alone, so that a row's sum
+/// is the same however many rows are computed.
+fn q8_parts(rows: usize, cols: usize) -> usize {
+    let want = lanes(if rows > cols { 2 } else { 3 }, 0);
+    if want > 0 && rows < 65536 { return want; }
+    (65536 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
 }
+fn q8_source(rows: usize, cols: usize) -> String {
+    let parts = q8_parts(rows, cols);
+    Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32)).replace("__PARTS__", &format!("{parts}u"))
+        .replace("__OUT__", if parts == 1 { Q8_OUT_ONE } else { Q8_OUT_SPLIT })
+        .replace("__RED__", if parts == 1 { "" } else { "var<workgroup> red: array<array<f32, 8>, 64>;" })
+}
+const Q8_OUT_ONE: &str = "    if (o >= NOUT) { return; }\n    for (var i = 0u; i < nr; i = i + 1u) { out[(r0 + i) * NOUT + o] = acc[i]; }";
+const Q8_OUT_SPLIT: &str = r#"
+    for (var i = 0u; i < nr; i = i + 1u) { red[t][i] = acc[i]; }
+    workgroupBarrier();
+    if (part == 0u && o < NOUT) {
+        for (var i = 0u; i < nr; i = i + 1u) {
+            var s = 0.0;
+            for (var j = 0u; j < PARTS; j = j + 1u) { s = s + red[t + j][i]; }
+            out[(r0 + i) * NOUT + o] = s;
+        }
+    }"#;
 
-// Q8_0 multiply: one thread per (output, 8 rows), a block at a time.
+// Q8_0 multiply: a thread per (output, share of its row, 8 rows of x), a block at a time.
 const Q8_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;      // [T][stride][cols / 4]
 @group(0) @binding(1) var<storage,read>       codes: array<vec4<u32>>;  // 2 per block
@@ -1029,19 +1106,19 @@ const Q8_WGSL: &str = r#"
 @group(0) @binding(3) var<storage,read_write> out: array<f32>;          // [T][NOUT]
 @group(0) @binding(4) var<uniform>            G: vec4<u32>;             // rows, first row of x
 @group(0) @binding(5) var<uniform>            P: vec4<u32>;             // stride, first output of vector 1, of vector 2
-const NOUT = __NOUT__; const NBLK = __NBLK__; const IN4 = NBLK * 8u; const RB = 8u;
+const NOUT = __NOUT__; const NBLK = __NBLK__; const IN4 = NBLK * 8u; const RB = 8u; const PARTS = __PARTS__;
+__RED__
 fn b4(w: u32) -> vec4<f32> { return vec4<f32>(unpack4xI8(w)); }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let o = wg.x * 64u + lid.x;
-    if (o >= NOUT) { return; }
+    let t = lid.x; let part = t % PARTS; let o = wg.x * (64u / PARTS) + t / PARTS;
     let r0 = wg.y * RB; let nr = min(RB, G.x - r0);
     var j = 0u;
     if (P.x > 1u) { j = select(select(2u, 1u, o < P.z), 0u, o < P.y); }
     var acc: array<f32, 8>;
     for (var i = 0u; i < RB; i = i + 1u) { acc[i] = 0.0; }
     let x0 = ((G.y + r0) * P.x + j) * IN4; let xs = P.x * IN4;
-    for (var b = 0u; b < NBLK; b = b + 1u) {
+    for (var b = part; b < NBLK && o < NOUT; b = b + PARTS) {
         let bi = o * NBLK + b;
         let sw = unpack2x16float(scales[bi >> 1u]);
         let d = select(sw.y, sw.x, (bi & 1u) == 0u);
@@ -1055,7 +1132,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             acc[i] = acc[i] + d * s;
         }
     }
-    for (var i = 0u; i < nr; i = i + 1u) { out[(r0 + i) * NOUT + o] = acc[i]; }
+__OUT__
 }
 "#;
 
@@ -1081,7 +1158,7 @@ mod tests {
     /// Inkling-2-Mini's shape.
     fn mini() -> Dims {
         Dims { rows: 256, d: 2304, head_dim: 128, n_head: 24, n_head_kv: 8, n_rel: 16, conv: 4, gate_rank: 64, n_expert: 128, n_used: 8,
-               ff: 1152, n_state: 6, n_swa: 1024, extent: [1024, 1024], eps: 1e-6, qk_clip: 22.627_417, rel_clip: 8.0, log_scale_floor: 8192.0,
+               ff: 1152, n_state: 6, n_score: 15, n_swa: 1024, extent: [1024, 1024], eps: 1e-6, qk_clip: 22.627_417, rel_clip: 8.0, log_scale_floor: 8192.0,
                log_scale_alpha: 0.1, situ_beta: 4.0, situ_linear_beta: 25.0, expert_weights_scale: 8.0, softcap: 30.0 }
     }
 
@@ -1090,7 +1167,7 @@ mod tests {
         let d = mini();
         d.check().unwrap();
         let mut all = Kernels::sources(&d);
-        all.push(("ink2.q8", q8_source(d.proj_rows(), d.d)));
+        for (rows, cols) in [(d.proj_rows(), d.d), (d.d, d.n_head * d.head_dim), (200_058, d.d)] { all.push(("ink2.q8", q8_source(rows, cols))); }
         for (label, src) in all {
             let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())

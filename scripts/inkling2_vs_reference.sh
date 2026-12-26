@@ -158,13 +158,13 @@ for p in $PROMPTS; do
   "$REFTOOL" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.refnf.bin" --gen $GEN $REFARGS --noflash > "$OUT/\$p.refnf.out" 2> "$OUT/\$p.refnf.err" || echo "reference (noflash) failed on \$p"
 done
 EOS
-  # The same run once more with every routing decision recorded (it computes the same logits, which is
-  # checked): what the arithmetic comparison imposes on ferric.
+  # The same run once more with every routing decision recorded: what the arithmetic comparison imposes on
+  # ferric. Reading the scores back splits the reference's graph, so fewer of its operations are fused and
+  # its logits move a little (the report prints how much); this run's own logits go with its routing.
   if [ "${REF_HOST_ONLY:-0}" != 1 ] && [ -x "${INKLING2_TRACE:-}" ]; then
     cat >> "$OUT/ref.sh" <<EOS
 for p in $PROMPTS; do
   "$INKLING2_TRACE" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.refrt.bin" --gen $GEN $REFARGS --router "$OUT/\$p.ref.rt" > "$OUT/\$p.refrt.out" 2> "$OUT/\$p.refrt.err" || echo "reference (routing recorded) failed on \$p"
-  cmp "$OUT/\$p.ref.bin" "$OUT/\$p.refrt.bin" && echo "reference \$p: recording the routing changed no byte of its logits"
 done
 EOS
   fi
@@ -239,11 +239,16 @@ print(int(sys.argv[3])+next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(l
       gi="$(genline "$OUT/$p.imp.out")"
       echo " the $who's routing imposed on ferric:"
       cmpl "$OUT/$p.imp.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gi" --gen-b "$gr" --tol "$TOL" || FAILED=1
+      if [ -s "$OUT/$p.refrt.bin" ]; then
+        gq="$(genline "$OUT/$p.refrt.out")"
+        cmpl "$OUT/$p.imp.bin" "$OUT/$p.refrt.bin" "$nv" "  ferric vs the recorded run   " --prompt "$n" --gen-a "$gi" --gen-b "$gq" --tol "$TOL" || FAILED=1
+      fi
       RT "$OUT/$p.imp.rt" "$from" --imposed --upto "$(upto "$gi" "$gw" "$n")" --label "  what ferric would have chosen on the $who's state" || FAILED=1
       echo " ferric's own routing against the $who's:"
       RT "$OUT/$p.fer.rt" "$from" --upto "$(upto "$gf" "$gw" "$n")" --label "  free-running" || FAILED=1
     fi
     echo " the reference against itself:"
+    [ ! -s "$OUT/$p.refrt.bin" ] || cmpl "$OUT/$p.ref.bin" "$OUT/$p.refrt.bin" "$nv" "  reference vs its recorded run" --prompt "$n" --gen-a "$gr" --gen-b "$(genline "$OUT/$p.refrt.out")"
     cmpl "$OUT/$p.ref.bin" "$OUT/$p.refnf.bin" "$nv" "  reference vs its --noflash   " --prompt "$n" --gen-a "$gr" --gen-b "$gn"
   done
   FREE="$(printf '%s\n' $FREE | sort -u | tr '\n' ' ')"

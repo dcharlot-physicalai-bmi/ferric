@@ -173,5 +173,9 @@ int main(int argc, char ** argv) {
     if (g_router) fclose(g_router);
     printf("n_vocab=%d n=%d\n", nv, n);
     if (gen) { printf("gen="); for (size_t i = 0; i < outids.size(); i++) printf("%s%d", i ? "," : "", outids[i]); printf("\n"); }
+    // the Metal device refuses to be torn down at exit while a context still holds buffers on it
+    llama_batch_free(b);
+    llama_free(ctx);
+    llama_model_free(model);
     return 0;
 }

@@ -8,7 +8,7 @@
 //! rows and the convolution histories belong to the [`super::Cache`].
 //!
 //! ```text
-//! per visit:  [msg]  mix-in  [ctrl q,k,v]  proj  small  kv  att  wo  fin  [ctrl ffn]  route  situ  down  fout
+//! per visit:  [msg]  mix-in  [ctrl q,k,v]  proj  small  kv  att  wo  fin  [ctrl ffn]  router  pick  situ  down  fout
 //!             ([..]: only on the loop's later passes)
 //! ```
 use super::{prof_add, Cache, Cfg, Inkling2, Layer, LoopLayer, Routes, P_ENCODE, P_HOST_EXPERTS, P_WAIT};
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
 const ROWS: usize = 256;
 /// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`).
-const PROF_REPEAT: usize = 16;
+const PROF_REPEAT: usize = 64;
 /// Rows of logits computed and read at a time (a row is 0.8 MB).
 const HEAD_ROWS: usize = 32;
 
@@ -101,18 +101,28 @@ struct Visit {
     ip: usize, il: usize, kind: usize,
     msg: Option<BindGroup>,
     mix_in: BindGroup,
-    ctrl_in: Option<BindGroup>,
+    ctrl_in: Option<Ctrl>,
     /// Inputs the projections read: one for all of them, or one each for Q, K and V.
     n_in: usize,
     proj: Mul,
     small: BindGroup, small_rows: usize,
     wo: Mul,
     fin_par: Buffer,
-    ctrl_ffn: Option<BindGroup>,
-    route: BindGroup,
+    ctrl_ffn: Option<Ctrl>,
+    router: BindGroup, pick: BindGroup,
     experts: Option<(ink2_slab::Bound, ink2_slab::Bound)>,
     /// The stream this visit reads and the one it writes.
     from: Stream, to: Stream,
+}
+
+/// The three dispatches of a set of loop controllers.
+struct Ctrl { low: BindGroup, mix: BindGroup, norm: BindGroup, n: usize }
+impl Ctrl {
+    fn go(&self, ctx: &Context, k: &Kernels, t: usize) {
+        k.ctrl_low.go(ctx, &self.low, (k.dims.gate_rank, self.n, t));
+        k.ctrl_mix.go(ctx, &self.mix, (k.dims.d.div_ceil(64), self.n, t));
+        k.norm.go(ctx, &self.norm, (self.n, t, 1));
+    }
 }
 
 /// Slab bind groups name their kernel by which field of [`Kernels`] it is, so a visit can own them.
@@ -142,7 +152,7 @@ struct Work {
     pj: Buffer, small: Buffer, att: Buffer, ao: Buffer,
     /// The stream after attention; the expert input before and after the controller.
     finp: Buffer, fmix: Buffer, fx: Buffer,
-    selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
+    low: Buffer, router: Buffer, selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
     act: Buffer, moe: Buffer,
     hidden: Buffer, logits: Buffer,
     /// `[rows, first row]` for the multiplies: of the pass, and of the head.
@@ -157,7 +167,7 @@ impl Work {
             states: w(c.n_state * c.d), msg: w(4 * c.d), mixed: w(3 * c.d), ain: w(3 * c.d),
             pj: w(c.proj_rows()), small: w(c.small_rows()), att: w(c.n_head * c.head_dim), ao: w(c.d),
             finp: w(c.d), fmix: w(c.d), fx: w(c.d),
-            selw: w(2 * c.n_used), scores: w(c.n_expert), forced: w(c.n_used), route_par: ink2::uniform(ctx, &[0; 4]),
+            low: w(4 * c.gate_rank), router: w(c.n_expert), selw: w(2 * c.n_used), scores: w(c.n_expert), forced: w(c.n_used), route_par: ink2::uniform(ctx, &[0; 4]),
             act: w(c.n_used * c.ff), moe: w(c.d), hidden: w(c.d), logits: ink2::work(ctx, HEAD_ROWS * n_vocab),
             rows: ink2::uniform(ctx, &[0; 4]), head_rows: ink2::uniform(ctx, &[0; 4]),
         }
@@ -230,7 +240,14 @@ impl Dev {
         let dims = Dims {
             rows: ROWS, d: c.d, head_dim: c.head_dim, n_head: nh, n_head_kv: nkv, n_rel: c.n_rel, conv: c.conv_l,
             gate_rank: c.gate_rank, n_expert: c.n_expert, n_used: c.n_expert_used, ff: c.expert_ff,
-            n_state: n_pre + 2 * n_core + n_coda, n_swa: c.n_swa, extent: [c.n_swa, c.rel_extent], eps: c.eps, qk_clip: c.qk_clip,
+            n_state: n_pre + 2 * n_core + n_coda,
+            // Three queries of a full layer (or one of a window layer) over the blocks before it and the stream;
+            // four message queries over the bank and the last pass's output.
+            n_score: (0..c.n_layer).map(|ip| {
+                let blocks = if ip < c.loop_end { pushes(0, ip) } else { n_pre + n_core + pushes(c.loop_end, ip) };
+                if layers[ip].swa { blocks + 2 } else { (3 * (blocks + 1)).max(blocks + 2) }
+            }).max().unwrap_or(1).max(4 * n_core),
+            n_swa: c.n_swa, extent: [c.n_swa, c.rel_extent], eps: c.eps, qk_clip: c.qk_clip,
             rel_clip: c.rel_clip, log_scale_floor: c.log_scale_floor, log_scale_alpha: c.log_scale_alpha, situ_beta: c.situ_beta,
             situ_linear_beta: c.situ_linear_beta, expert_weights_scale: c.expert_weights_scale, softcap: c.softcap,
         };
@@ -324,8 +341,12 @@ impl Dev {
             let par = Mix { blocks: if raw { Vec::new() } else { blocks.clone() }, n_query: n_in, query: o.attn_query,
                             weight: if later.is_some() { None } else { Some(o.attn_norm) }, store: push, raw, stride: 3, residual: false };
             let mix_in = k.mix.bind(ctx, &[&w.states, s, if later.is_some() { &w.mixed } else { &w.ain }, &ink2::uniform(ctx, &par.words()), w.stream(from)]);
-            let ctrl_in = lw.map(|lw| k.ctrl.bind(ctx, &[&w.mixed, &w.msg, &lw.1, s, &w.ain,
-                &ink2::uniform(ctx, &[0, n_in as u32, 3, 3, (o.attn_norm / 4) as u32, 0, 0, 0])]));
+            let ctrl = |lw: &Buffer, x: &Buffer, out: &Buffer, n: usize, par: [u32; 5]| {
+                let par = ink2::uniform(ctx, &[par[0], par[1], par[2], par[3], par[4], 0, 0, 0]);
+                Ctrl { low: k.ctrl_low.bind(ctx, &[x, &w.msg, lw, &w.low, &par]), mix: k.ctrl_mix.bind(ctx, &[x, &w.msg, lw, &w.low, out, &par]),
+                       norm: k.norm.bind(ctx, &[out, s, &par]), n }
+            };
+            let ctrl_in = lw.map(|lw| ctrl(&lw.1, &w.mixed, &w.ain, 3, [0, n_in as u32, 3, 3, (o.attn_norm / 4) as u32]));
             let n_in = if later.is_some() { 3 } else { n_in };
 
             let kd = dims.kd();
@@ -336,15 +357,15 @@ impl Dev {
                 _ => Mul::Generic,
             };
             let (sw, small_rows) = &small_w[ip];
-            let small = k.small.bind(ctx, &[&w.ain, sw, &w.small, &ink2::uniform(ctx, &[*small_rows as u32, 3, n_in as u32, 0])]);
+            let small = k.dense.bind(ctx, &[&w.ain, sw, &w.small, &ink2::uniform(ctx, &[dims.small_rows() as u32, 3, n_in as u32, 0])]);
             let wo = if ink2::is_q8(&dl.wo) { Mul::Q8(k.q8(ctx, &dl.wo, &w.att, &w.ao, &w.rows, 1, [NONE as usize, NONE as usize])) } else { Mul::Generic };
 
             if let Some(b) = push { blocks.push(b); }
             let fin = Mix { blocks: blocks.clone(), n_query: 1, query: o.ffn_query, weight: if later.is_some() { None } else { Some(o.ffn_norm) },
                             store: None, raw: false, stride: 1, residual: push.is_none() };
-            let ctrl_ffn = lw.map(|lw| k.ctrl.bind(ctx, &[&w.fmix, &w.msg, &lw.1, s, &w.fx,
-                &ink2::uniform(ctx, &[3, 1, 1, 1, (o.ffn_norm / 4) as u32, 0, 0, 0])]));
-            let route = k.route.bind(ctx, &[&w.fx, &router_w[ip], s, &w.selw, &w.scores, &w.forced, &w.route_par]);
+            let ctrl_ffn = lw.map(|lw| ctrl(&lw.1, &w.fmix, &w.fx, 1, [3, 1, 1, 1, (o.ffn_norm / 4) as u32]));
+            let router = k.dense.bind(ctx, &[&w.fx, &router_w[ip], &w.router, &ink2::uniform(ctx, &[c.n_expert as u32, 1, 1, 0])]);
+            let pick = k.pick.bind(ctx, &[&w.router, s, &w.selw, &w.scores, &w.forced, &w.route_par]);
             let experts = dl.experts.as_ref().map(|e| {
                 use ink2_slab::{Bound, Which};
                 let a = k.situ(ctx, e.gate_up.as_ref(), &w.fx, &w.selw, &e.scale, &w.act).bg;
@@ -354,7 +375,7 @@ impl Dev {
             });
             debug_assert_eq!(vi, visits.len());
             visits.push(Visit { ip, il, kind, msg, mix_in, ctrl_in, n_in, proj, small, small_rows: *small_rows, wo,
-                                fin_par: ink2::uniform(ctx, &fin.words()), ctrl_ffn, route, experts, from, to });
+                                fin_par: ink2::uniform(ctx, &fin.words()), ctrl_ffn, router, pick, experts, from, to });
             at = to;
         }
         let out_static = ink2::weights(ctx, &[out_query, out_norm].concat());
@@ -484,12 +505,12 @@ impl Dev {
         for (vi, v) in self.visits.iter().enumerate() {
             if let Some(b) = &v.msg { self.stage("msg", || k.mix.go(ctx, b, (t, 1, 1))); }
             self.stage("mix_in", || k.mix.go(ctx, &v.mix_in, (t, 1, 1)));
-            if let Some(b) = &v.ctrl_in { self.stage("ctrl_in", || k.ctrl.go(ctx, b, (3, t, 1))); }
+            if let Some(b) = &v.ctrl_in { self.stage("ctrl_in", || b.go(ctx, k, t)); }
             self.stage("proj", || match &v.proj {
                 Mul::Q8(q) => q.go(ctx, t),
                 Mul::Generic => self.generic(&self.layers[v.ip].proj, if v.n_in == 1 { &[0; 5] } else { &[0, 0, 0, 1, 2] }, &w.ain, 3, &w.pj, t),
             });
-            self.stage("small", || k.small.go(ctx, &v.small, (v.small_rows.div_ceil(32), t, 1)));
+            self.stage("small", || k.dense.go(ctx, &v.small, (v.small_rows, t, 1)));
             let bound: Vec<&SlotBound> = caches.iter().map(|ch| {
                 let d = ch.dev.as_ref().expect("prepared");
                 d.slots[v.il].bound[d.flip].as_ref().expect("prepared")
@@ -501,13 +522,15 @@ impl Dev {
                 Mul::Generic => self.generic(std::slice::from_ref(&self.layers[v.ip].wo), &[0], &w.att, 1, &w.ao, t),
             });
             self.stage("fin", || for (b, n) in bound.iter().zip(lens) { k.fin.go(ctx, &b.fin, (*n, 1, 1)); });
-            if let Some(b) = &v.ctrl_ffn { self.stage("ctrl_ffn", || k.ctrl.go(ctx, b, (1, t, 1))); }
+            if let Some(b) = &v.ctrl_ffn { self.stage("ctrl_ffn", || b.go(ctx, k, t)); }
             if let Some(r) = routes.filter(|r| r.imposing()) { self.impose(r, w, vi, caches[0].pos, t, dims); }
-            self.stage("route", || k.route.go(ctx, &v.route, (t, 1, 1)));
+            self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
+            self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
             match &v.experts {
                 Some((a, b)) => {
-                    self.stage("situ", || a.kernel(k).go(ctx, &a.bg, (dims.ff.div_ceil(64), dims.n_used, t)));
-                    self.stage("down", || b.kernel(k).go(ctx, &b.bg, (dims.d.div_ceil(64), t, 1)));
+                    let g = self.layers[v.ip].experts.as_ref().expect("bound at load").gate_up.as_ref();
+                    self.stage("situ", || a.kernel(k).go(ctx, &a.bg, k.situ_groups(g, t)));
+                    self.stage("down", || b.kernel(k).go(ctx, &b.bg, k.down_groups(t)));
                 }
                 None => {
                     // No slab for this layer's blocks: the experts run on the host, two round trips.
