@@ -1544,7 +1544,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = grown_rows(self.cap, need);
+            let new_cap = grown_rows(self.cap, need, width * 4);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 // carry the existing rows into the bigger buffer (amortized — happens log(T) times)
@@ -1569,7 +1569,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = grown_rows(self.cap, need);
+            let new_cap = grown_rows(self.cap, need, width * 4);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 let old = Tensor::from_arc(ctx, self.buf.clone().unwrap(), &[self.len, width]);
@@ -1740,7 +1740,7 @@ use bound::{grown_rows, small_buffers};
 #[cfg(target_arch = "wasm32")]
 fn small_buffers() -> usize { 4096 }
 #[cfg(target_arch = "wasm32")]
-fn grown_rows(cap: usize, need: usize) -> usize { need.max(cap * 2).max(64) }
+fn grown_rows(cap: usize, need: usize, _row: usize) -> usize { need.max(cap * 2).max(64) }
 
 fn empty(ctx: &Context, n: usize) -> wgpu::Buffer {
     fresh_bytes(ctx, n.max(1) * 4);

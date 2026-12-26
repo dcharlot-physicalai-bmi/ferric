@@ -452,13 +452,14 @@ pub fn bounded() -> bool { room().is_some() }
 /// Bytes of weights the machine cannot take back at this moment: held, or named by commands in flight.
 pub(crate) fn in_memory_now() -> u64 { holding(|h| h.bytes) + crate::bound::let_go_in_flight() }
 
-/// Hold no more than there is room for beside `extra` bytes about to be allocated.
-pub(crate) fn shrink_to_room(extra: u64) {
-    let Some(room) = crate::bound::weights_room(extra) else { return };
-    let out = holding(|h| h.down_to(room, 0));
-    if out.is_empty() { return; }
-    crate::bound::let_go(out.iter().map(|v| v.bytes).sum());
+/// Hold no more than there is room for beside `extra` bytes about to be allocated. Returns how much of what was let
+/// go may still be in use beside what is held, `None` for no bound.
+pub(crate) fn shrink_to_room(extra: u64) -> Option<u64> {
+    let room = crate::bound::weights_room(extra)?;
+    let (out, held) = holding(|h| (h.down_to(room, 0), h.bytes));
+    if !out.is_empty() { crate::bound::let_go(out.iter().map(|v| v.bytes).sum()); }
     for v in &out { let_go(v); }
+    Some(room.saturating_sub(held))
 }
 
 /// Make room for `bytes` that span `using` is about to adopt. Returns how much there is in all, `None` for no bound.
