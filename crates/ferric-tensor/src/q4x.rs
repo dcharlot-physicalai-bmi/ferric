@@ -794,7 +794,7 @@ impl Kernels {
     pub fn experts(&self, ctx: &Context, gate: &Mat, up: &Mat, down: &Mat, b: &ExpertBufs) -> Result<Experts, String> {
         let c = &self.dims;
         let (gu_cut, dn_cut) = (cut(c.ff, c.d / 32), cut(c.d, c.ff / 32));
-        if gu_cut.lanes != 64 || dn_cut.runs * c.n_used > 64 || !dn_cut.lanes.is_multiple_of(dn_cut.runs) { return Err(format!("experts of {} x {}", c.ff, c.d)); }
+        if dn_cut.runs * c.n_used > 64 || !dn_cut.lanes.is_multiple_of(dn_cut.runs) { return Err(format!("experts of {} x {}", c.ff, c.d)); }
         let h = Self::header(c);
         let (na, nb) = (gate.fmt.n_bufs(), up.fmt.n_bufs());
         let two = |at: usize| format!("{W8}{}{}", decoder(gate.fmt, "A", at, c.d / 32, "0u"), decoder(up.fmt, "B", at + na, c.d / 32, "0u"));
@@ -843,7 +843,7 @@ impl Kernels {
     /// Routed sum into `out`, few rows.
     pub fn experts_few(&self, ctx: &Context, e: &Experts, t: usize) {
         let c = &self.dims;
-        e.few[0].0.go(ctx, &e.few[0].1, (c.ff / 2, c.n_used, t));
+        e.few[0].0.go(ctx, &e.few[0].1, ((c.ff / 2).div_ceil(64 / cut(c.ff, c.d / 32).lanes), c.n_used, t));
         e.few[1].0.go(ctx, &e.few[1].1, (c.d / 4, t, 1));
     }
     /// Every pick's output into `each`, after [`Kernels::group`]; [`Kernels::sum`] weighs them.

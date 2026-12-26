@@ -780,6 +780,11 @@ impl Qwen4Exp {
     /// As [`Self::load`]; with `draft`, also the next-N draft block (`blk.<n_layer>` and its
     /// `nextn.*` weights: another 512 expert buffers), for [`Self::draft_wide`].
     pub fn load_with(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool) -> Result<Qwen4Exp, String> {
+        Self::load_on(ctx, g, draft, Self::wants_device(ctx))
+    }
+
+    /// As [`Self::load_with`], on the device path or the host path whatever the fabric's default is.
+    pub fn load_on(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool, device: bool) -> Result<Qwen4Exp, String> {
         let cfg = Cfg::from_gguf(g)?;
         let (d, hcd) = (cfg.d, cfg.hc * cfg.d);
         if cfg.n_expert == 0 { return Err("qwen4exp: a file with no experts (dense feed-forward) is not handled".into()); }
@@ -802,7 +807,7 @@ impl Qwen4Exp {
         let head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         let ties_libcxx = std::env::var("FERRIC_QWEN4_TIES").as_deref() == Ok("libcxx");
 
-        let on_device = if Self::wants_device(ctx) && !ties_libcxx {
+        let on_device = if device && !ties_libcxx {
             match dev::Dev::load(ctx, g, &cfg, head) {
                 Ok(d) => Some(Box::new(d)),
                 Err(e) => { eprintln!("qwen4exp: the device kernels cannot run this file ({e}); it takes the host path"); None }
@@ -1918,8 +1923,6 @@ mod tests {
     }
 
     const D: usize = 32;
-    const HC: usize = 2;
-    const RANK: usize = 8;
     const V: usize = 64;
     const PIC: u32 = 63;
     const EOS: u32 = 62;
@@ -1933,23 +1936,34 @@ mod tests {
         ferric_gguf::TensorInfo { name: name.into(), dims: dims.iter().map(|&x| x as u64).collect(), ggml_type, offset: 0 }
     }
 
+    /// The shape of a synthetic model.
+    struct Sizes { d: usize, hc: usize, rank: usize, heads: usize, kv: usize, hd: usize, rot: usize, experts: usize, used: usize, ff: usize, sff: usize, dh: usize, nk: usize, nv: usize, idx: (usize, usize), ple: usize }
     fn tiny(tag: &str) -> Tiny {
+        made(tag, &Sizes { d: D, hc: 2, rank: 8, heads: 4, kv: 2, hd: 16, rot: 8, experts: 8, used: 2, ff: 16, sff: 16, dh: 8, nk: 2, nv: 2, idx: (2, 16), ple: 8 })
+    }
+    /// The smallest model the device kernels take.
+    fn small(tag: &str) -> Tiny {
+        made(tag, &Sizes { d: 512, hc: 4, rank: 32, heads: 4, kv: 2, hd: 64, rot: 16, experts: 16, used: 8, ff: 512, sff: 64, dh: 128, nk: 2, nv: 4, idx: (4, 128), ple: 8 })
+    }
+
+    fn made(tag: &str, z: &Sizes) -> Tiny {
+        let &Sizes { d, hc, rank, heads, kv, hd, rot, experts, used, ff, sff, dh, nk, nv, idx, ple } = z;
         use std::collections::HashMap;
         let mut md: HashMap<String, Meta> = HashMap::new();
         let mut u = |k: &str, v: u64| { md.insert(format!("qwen4exp.{k}"), Meta::U(v)); };
-        for (k, v) in [("block_count", 4), ("embedding_length", D as u64), ("attention.head_count", 4), ("attention.head_count_kv", 2),
-                       ("attention.key_length", 16), ("rope.dimension_count", 8), ("expert_count", 8), ("expert_used_count", 2),
-                       ("expert_feed_forward_length", 16), ("expert_shared_feed_forward_length", 16), ("ssm.conv_kernel", 4),
-                       ("ssm.state_size", 8), ("ssm.group_count", 2), ("ssm.time_step_rank", 2), ("ssm.inner_size", 16),
-                       ("full_attention_interval", 2), ("hyper_connection.count", HC as u64), ("hyper_connection.low_rank", RANK as u64),
-                       ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 16), ("attention.indexer.top_k", 8),
+        for (k, v) in [("block_count", 4), ("embedding_length", d), ("attention.head_count", heads), ("attention.head_count_kv", kv),
+                       ("attention.key_length", hd), ("rope.dimension_count", rot), ("expert_count", experts), ("expert_used_count", used),
+                       ("expert_feed_forward_length", ff), ("expert_shared_feed_forward_length", sff), ("ssm.conv_kernel", 4),
+                       ("ssm.state_size", dh), ("ssm.group_count", nk), ("ssm.time_step_rank", nv), ("ssm.inner_size", nv * dh),
+                       ("full_attention_interval", 2), ("hyper_connection.count", hc), ("hyper_connection.low_rank", rank),
+                       ("attention.indexer.head_count", idx.0), ("attention.indexer.key_length", idx.1), ("attention.indexer.top_k", 8),
                        ("attention.compress_ratios", 4), ("ple.ngram_size", 3), ("ple.heads_per_ngram", 2), ("ple.conv_kernel", 4),
-                       ("ple.eos_token_id", EOS as u64), ("ple.image_token_id", PIC as u64), ("embedding_length_per_layer_input", 8)] { u(k, v); }
+                       ("ple.eos_token_id", EOS as usize), ("ple.image_token_id", PIC as usize), ("embedding_length_per_layer_input", ple)] { u(k, v as u64); }
         let arr = |v: &[u64]| Meta::Arr(v.iter().map(|x| Meta::U(*x)).collect());
         md.insert("general.architecture".into(), Meta::Str("qwen4exp".into()));
         md.insert("qwen4exp.rope.freq_base".into(), Meta::F(10000.0));
         md.insert("qwen4exp.attention.layer_norm_rms_epsilon".into(), Meta::F(1e-6));
-        md.insert("qwen4exp.rope.dimension_sections".into(), arr(&[2, 1, 1, 0]));
+        md.insert("qwen4exp.rope.dimension_sections".into(), arr(&[rot as u64 / 2, rot as u64 / 4, rot as u64 / 4, 0]));
         md.insert("qwen4exp.ple.layers".into(), arr(&[0]));
         md.insert("qwen4exp.ple.layer_multipliers".into(), arr(&[23703573157769, 20109073645365, 8052911324071]));
         md.insert("qwen4exp.ple.head_offsets".into(), arr(&[0, 101, 204, 311]));
@@ -1964,50 +1978,50 @@ mod tests {
             if name.ends_with("attn_v.weight") || name.ends_with("attn_output.weight") { for x in v.iter_mut() { *x *= 8.0; } }
             t.insert(name.clone(), (info(&name, dims, ty), v));
         };
-        let hcd = HC * D;
-        put("token_embd.weight".into(), &[D, V], 0);
-        put("output.weight".into(), &[D, V], 0);
-        put("per_layer_token_embd.weight".into(), &[8, 420], 0);
-        for (n, dims) in [("norm", vec![hcd]), ("down", vec![hcd, RANK]), ("up", vec![RANK, hcd])] { put(format!("output_hc_{n}.weight"), &dims, 0); }
+        let hcd = hc * d;
+        put("token_embd.weight".into(), &[d, V], 0);
+        put("output.weight".into(), &[d, V], 0);
+        put("per_layer_token_embd.weight".into(), &[ple, 420], 0);
+        for (n, dims) in [("norm", vec![hcd]), ("down", vec![hcd, rank]), ("up", vec![rank, hcd])] { put(format!("output_hc_{n}.weight"), &dims, 0); }
         for il in 0..4 {
             let mut b = |n: &str, dims: &[usize], ty: u32| put(format!("blk.{il}.{n}"), dims, ty);
             for k in ["attn", "ffn"] {
                 b(&format!("hc_{k}_norm.weight"), &[hcd], 0);
-                b(&format!("hc_{k}_down_inject.weight"), &[hcd, RANK + HC], 0);
-                b(&format!("hc_{k}_up.weight"), &[RANK, hcd], 0);
+                b(&format!("hc_{k}_down_inject.weight"), &[hcd, rank + hc], 0);
+                b(&format!("hc_{k}_up.weight"), &[rank, hcd], 0);
             }
             if il % 2 == 0 {
-                b("attn_qkv_gate.weight", &[D, 48 + 16], 0);
-                b("ssm_beta_alpha.weight", &[D, 4], 0);
-                b("ssm_conv1d.weight", &[4, 48], 0);
-                b("ssm_dt.bias", &[2], 0);
-                b("ssm_a", &[2], 0);
-                b("ssm_norm.weight", &[8], 0);
-                b("ssm_out.weight", &[16, D], 0);
+                b("attn_qkv_gate.weight", &[d, (2 * nk + 2 * nv) * dh], 0);
+                b("ssm_beta_alpha.weight", &[d, 2 * nv], 0);
+                b("ssm_conv1d.weight", &[4, (2 * nk + nv) * dh], 0);
+                b("ssm_dt.bias", &[nv], 0);
+                b("ssm_a", &[nv], 0);
+                b("ssm_norm.weight", &[dh], 0);
+                b("ssm_out.weight", &[nv * dh, d], 0);
             } else {
-                b("attn_q.weight", &[D, 4 * 16 * 2], 0);
-                b("attn_k.weight", &[D, 32], 0);
-                b("attn_v.weight", &[D, 32], 0);
-                b("attn_output.weight", &[64, D], 0);
-                b("attn_q_norm.weight", &[16], 0);
-                b("attn_k_norm.weight", &[16], 0);
-                b("indexer.q_proj.weight", &[D, 32], 0);
-                b("indexer.k_proj.weight", &[D, 16], 0);
-                b("indexer.q_norm.weight", &[16], 0);
-                b("indexer.k_norm.weight", &[16], 0);
+                b("attn_q.weight", &[d, heads * hd * 2], 0);
+                b("attn_k.weight", &[d, kv * hd], 0);
+                b("attn_v.weight", &[d, kv * hd], 0);
+                b("attn_output.weight", &[heads * hd, d], 0);
+                b("attn_q_norm.weight", &[hd], 0);
+                b("attn_k_norm.weight", &[hd], 0);
+                b("indexer.q_proj.weight", &[d, idx.0 * idx.1], 0);
+                b("indexer.k_proj.weight", &[d, idx.1], 0);
+                b("indexer.q_norm.weight", &[idx.1], 0);
+                b("indexer.k_norm.weight", &[idx.1], 0);
             }
-            b("ffn_gate_inp.weight", &[D, 8], 0);
-            b("ffn_gate_exps.weight", &[D, 16, 8], 1);
-            b("ffn_up_exps.weight", &[D, 16, 8], 1);
-            b("ffn_down_exps.weight", &[16, D, 8], 1);
-            b("ffn_gate_shexp.weight", &[D, 16], 1);
-            b("ffn_up_shexp.weight", &[D, 16], 1);
-            b("ffn_down_shexp.weight", &[16, D], 1);
-            b("ffn_gate_inp_shexp.weight", &[D], 0);
+            b("ffn_gate_inp.weight", &[d, experts], 0);
+            b("ffn_gate_exps.weight", &[d, ff, experts], 1);
+            b("ffn_up_exps.weight", &[d, ff, experts], 1);
+            b("ffn_down_exps.weight", &[ff, d, experts], 1);
+            b("ffn_gate_shexp.weight", &[d, sff], 1);
+            b("ffn_up_shexp.weight", &[d, sff], 1);
+            b("ffn_down_shexp.weight", &[sff, d], 1);
+            b("ffn_gate_inp_shexp.weight", &[d], 0);
             if il == 0 {
                 b("ple_conv1d.weight", &[4, hcd], 0);
-                b("ple_key.weight", &[32, hcd], 0);
-                b("ple_value.weight", &[32, D], 0);
+                b("ple_key.weight", &[4 * ple, hcd], 0);
+                b("ple_value.weight", &[4 * ple, d], 0);
                 for k in ["key", "query", "conv"] { b(&format!("ple_norm_{k}.weight"), &[hcd], 0); }
             }
         }
@@ -2111,4 +2125,68 @@ mod tests {
         assert!(m.forward_pictures(&ids, &[Picture { start: 20, rows: &pic, lines, cols }], &mut c).is_err());
         assert!(m.forward_pictures(&ids, &[Picture { start, rows: &pic, lines, cols: 5 }], &mut c).is_err());
     }
+
+    /// The device path against the host path on a model small enough to make up, then against itself: a row's logits are
+    /// the same BITS whether its prompt is fed whole, in pieces or a token at a time, alone or beside other sequences, and
+    /// a copied cache goes its own way. The selector drops cells from the twelfth on.
+    #[test]
+    fn the_device_path_is_the_host_path_and_rows_never_meet() {
+        let Some(ctx) = device() else { return };
+        let src = small("dev");
+        let (slow, fast) = (Qwen4Exp::load_on(&ctx, &src, false, false).unwrap(), Qwen4Exp::load_on(&ctx, &src, false, true).unwrap());
+        assert!(!slow.on_device() && fast.on_device(), "the device path did not take this model");
+        let ids: Vec<u32> = (0..70u32).map(|i| (i * i * 7 + 3 * i + 1) % 61).collect();
+        let want = host(&slow.forward(&ids, &mut Cache::new(&slow.cfg)));
+        let all = host(&fast.forward(&ids, &mut Cache::new(&fast.cfg)));
+        let scale = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let d = worst(&all, &want) / scale;
+        eprintln!("device against host over {} rows: off by {d:.2e} of the scale", ids.len());
+        assert!(scale > 0.0 && d < 2e-5, "device against host: {d:.2e} of the scale");
+        let (a, b) = (slow.selector_stats(), fast.selector_stats());
+        assert!(a.dropped > 0 && (a.queries, a.scored, a.dropped) == (b.queries, b.scored, b.dropped), "{a:?} against {b:?}");
+
+        // NVIDIA's compiler does not promise the same instructions for the same expression in two kernels.
+        let nvidia = ctx.adapter_name.contains("NVIDIA");
+        let same = |what: &str, x: &[f32], y: &[f32]| {
+            let d = worst(x, y);
+            assert!(if nvidia { d <= 1e-6 * scale } else { x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()) }, "{what}: off by {d:.2e}");
+        };
+        let nv = fast.cfg.n_vocab;
+        for sizes in [vec![1; 70], vec![33, 37], vec![1, 9, 13, 2, 45]] {
+            let (mut c, mut at, mut out) = (Cache::new(&fast.cfg), 0, Vec::new());
+            for n in &sizes { out.extend(host(&fast.forward(&ids[at..at + n], &mut c))); at += n; }
+            same(&format!("fed as {sizes:?}"), &out, &all);
+        }
+        // the streams, then the output mixer, then the head: what the draft block's caller does
+        let wide = fast.forward_wide(&ids, &mut Cache::new(&fast.cfg));
+        same("streams, mixer and head apart", &host(&fast.logits(&fast.head(&wide))), &all);
+        let wide_host = host(&slow.forward_wide(&ids, &mut Cache::new(&slow.cfg)));
+        let top = wide_host.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(worst(&host(&wide), &wide_host) / top < 2e-5);
+
+        // three sequences of different lengths, alone and in one batch; the batch starts from copies
+        let starts = [(0usize, 11usize), (20, 3), (31, 26)];
+        let caches: Vec<Cache> = starts.iter().map(|(a, n)| { let mut c = Cache::new(&fast.cfg); fast.forward_last(&ids[*a..a + n], &mut c); c }).collect();
+        let solo: Vec<Vec<f32>> = starts.iter().zip(&caches).map(|((a, n), c)| { let mut c = c.clone(); (0..6).flat_map(|i| host(&fast.forward_last(&ids[a + n + i..a + n + i + 1], &mut c))).collect() }).collect();
+        let mut batch = caches.clone();
+        for i in 0..6 {
+            let toks: Vec<u32> = starts.iter().map(|(a, n)| ids[a + n + i]).collect();
+            let y = host(&fast.forward_batch(&toks, &mut batch.iter_mut().collect::<Vec<_>>()));
+            for (j, s) in solo.iter().enumerate() { same(&format!("step {i} of sequence {j} in a batch"), &y[j * nv..(j + 1) * nv], &s[i * nv..(i + 1) * nv]); }
+        }
+        // the originals were copied before either was fed on, and stand where they stood
+        for ((a, n), mut c) in starts.into_iter().zip(caches) { same("a cache whose copies went on", &host(&fast.forward_last(&ids[a + n..a + n + 1], &mut c)), &all_row(&fast, &ids[a..a + n + 1])); }
+
+        // a picture: its rows in place of the embeddings, three-part positions
+        let (start, lines, cols) = (5usize, 3usize, 4usize);
+        let mut with: Vec<u32> = ids[..start].to_vec();
+        with.extend(vec![PIC; lines * cols]);
+        with.extend(&ids[start..start + 20]);
+        let pic = Tensor::from_vec(&ctx, &noise(&mut 99, lines * cols * 512), &[lines * cols, 512]);
+        let shown = |m: &Qwen4Exp| { let mut c = Cache::new(&m.cfg); let h = host(&m.forward_pictures(&with, &[Picture { start, rows: &pic, lines, cols }], &mut c).unwrap()); let l = host(&m.forward_last(&[7], &mut c)); (h, l) };
+        let ((h0, l0), (h1, l1)) = (shown(&slow), shown(&fast));
+        let top = h0.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(worst(&h0, &h1) / top < 2e-5 && worst(&l0, &l1) / scale < 2e-5, "a picture: {:.2e}, the step after it {:.2e}", worst(&h0, &h1) / top, worst(&l0, &l1) / scale);
+    }
+    fn all_row(m: &Qwen4Exp, ids: &[u32]) -> Vec<f32> { host(&m.forward_last(ids, &mut Cache::new(&m.cfg))) }
 }
