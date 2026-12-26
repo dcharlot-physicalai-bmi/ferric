@@ -8,15 +8,12 @@
 # Without pictures it draws two (tests/fixtures/qwen4exp_mm/make.py: a red disc, 320x320; a page with
 # printed words, 500x220). Any P6 file may be named, a photograph for one.
 #
-# ⚠ STATUS, 26 December 2026. The tower half has passed (--tower-only). The language half has NOT: its first
-# run hung a Radeon 8060S (RADV) and was not repeated. Run it on a GPU this family is known to run on
-# (Metal), or run text alone on the card first, short prompts before long ones, watching the kernel log.
-# The limits in the last step are the text comparison's and have not met a real run of this one.
-#
 # Steps: build the reference with its picture code (out of the source tree, Vulkan on Linux, Metal on a
 # Mac) and refgen/qwen4exp_mm.cpp against it; run it in single precision (the run ferric is held to, with
 # its routing recorded) and as it ships (the size of the reference against itself); run the AUTHORS' tower
-# on the CPU when MM_PYTHON names a Python with torch and transformers >= 5.19; run ferric.
+# on the CPU when MM_PYTHON names a Python with torch and transformers >= 5.19; run ferric; compare every
+# routing decision (qwen4exp_router.py): ferric may part from the reference only at near-ties. Of the two halves
+# the tower's can run elsewhere: see --tower-only and "-" in the tools' headers.
 # MM_BUILD_ONLY=1 stops after building the reference (no GPU); MM_TOWER_ONLY=1 after the tower. GPU steps go through gpu-lock when it is installed.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +33,7 @@ if [ ! -x "$X" ]; then
   else LIBS="-lvulkan $(ls /usr/lib/*/libshaderc_shared.so /usr/lib/*/libshaderc.so 2>/dev/null | head -1) -lgomp -ldl"; fi
   A="$(find "$B" -name '*.a')"
   # shellcheck disable=SC2086
-  c++ -O2 -std=c++17 -I"$SRC/include" -I"$SRC/ggml/include" -I"$SRC/tools/mtmd" "$ROOT/crates/ferric-llama/examples/refgen/qwen4exp_mm.cpp" $A $A $A $LIBS -lpthread -o "$X"
+  c++ -O2 -std=c++17 -I"$SRC/include" -I"$SRC/ggml/include" -I"$SRC/tools/mtmd" -I"$SRC/ggml/src" -I"$SRC/ggml/src/ggml-metal" "$ROOT/crates/ferric-llama/examples/refgen/qwen4exp_mm.cpp" $A $A $A $LIBS -lpthread -o "$X"
 fi
 [ -z "${MM_BUILD_ONLY:-}" ] || { ls -l "$X"; exit 0; }
 python3 "$ROOT/crates/ferric-llama/tests/fixtures/qwen4exp_mm/make.py" "$T"
@@ -48,10 +45,17 @@ while [ $# -ge 2 ]; do
   REF+=("$1" "$T/q$k.txt" "$T/r$k"); REF2+=("$1" "$T/q$k.txt" "$T/r$k.half"); OURS+=("$1" "$T/r$k"); shift 2
 done
 MODE=(--gen 32); [ -n "${MM_TOWER_ONLY:-}" ] && MODE=(--tower-only)
-env GGML_VK_DISABLE_F16=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 GGML_VK_DISABLE_MMVQ=1 QWEN4_MM_NOFLASH=1 QWEN4_ROUTES=1 \
+env GGML_VK_DISABLE_F16=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 GGML_VK_DISABLE_MMVQ=1 QWEN4_FLOAT=1 QWEN4_MM_NOFLASH=1 QWEN4_ROUTES=1 \
   ${GPU[@]+"${GPU[@]}"} "$X" "$M" "$P" "${MODE[@]}" "${REF[@]}" 2> "$T/ref.err"
 ${GPU[@]+"${GPU[@]}"} "$X" "$M" "$P" "${MODE[@]}" "${REF2[@]}" 2> "$T/ref2.err"
 [ -z "${MM_PYTHON:-}" ] || HF_HUB_OFFLINE=1 "$MM_PYTHON" "$ROOT/crates/ferric-llama/examples/refgen/qwen4exp_vision_ref.py" "$P" "${OURS[@]}"
 # the page as a control is another picture for the disc; the blank one shows what the picture adds
-CTL=(--free --control "$T/blank.ppm" --control "$T/words.ppm"); [ -n "${MM_TOWER_ONLY:-}" ] && CTL=(--tower-only)
-${GPU[@]+"${GPU[@]}"} "$BIN" "$M" "$P" --other .half "${CTL[@]}" "${OURS[@]}"
+CTL=(--free --router --control "$T/blank.ppm" --control "$T/words.ppm"); [ -n "${MM_TOWER_ONLY:-}" ] && CTL=(--tower-only)
+fail=0; ${GPU[@]+"${GPU[@]}"} "$BIN" "$M" "$P" --other .half "${CTL[@]}" "${OURS[@]}" || fail=1
+[ -z "${MM_TOWER_ONLY:-}" ] || exit $fail
+for i in $(seq 1 $k); do
+  n=$(tr ',' '\n' < "$T/r$i.ids" | grep -c .)
+  python3 "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.imposed.rt" "$T/r$i.rt" --imposed --upto $((n+31)) --label "picture $i, what ferric would have picked on the reference's state" || fail=1
+  python3 "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.free.rt" "$T/r$i.rt" --upto $n --label "picture $i, ferric routing for itself" || fail=1
+done
+exit $fail

@@ -17,6 +17,8 @@
 //   <prefix>.gen    the greedy ids
 //   <prefix>.routes with QWEN4_ROUTES=1: the experts every block chose for every cell, in the format
 //                   of ferric's FERRIC_Q4_ROUTES
+//   <prefix>.rt     with it: every decision's router logits, in the layout of ferric's FERRIC_Q4_ROUTER, for
+//                   scripts/qwen4exp_router.py
 //
 // With "-" for the projector the triples become prefixes alone: ids, positions and rows are read from
 // <prefix>.ids, .pos and .rows, whoever wrote them, and only the language side runs. So the two halves
@@ -33,6 +35,10 @@
 // QWEN4_MM_TRACE=1 (sums of the tower's named tensors). Single precision everywhere on Vulkan:
 //   GGML_VK_DISABLE_F16=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 GGML_VK_DISABLE_MMVQ=1
 //
+// On Metal QWEN4_FLOAT=1 does the same: it tells the backend, at run time, that the GPU has no simdgroup
+// matrix multiply, and every matmul then goes through the matrix-vector kernels, whose activations are float
+// (the batched ones are half). What the backend then no longer takes, the fused attention, runs on the CPU.
+//
 // build and use: scripts/qwen4exp_mm_vs_reference.sh
 #include "llama.h"
 #include "llama-cpp.h"
@@ -40,6 +46,10 @@
 #include "ggml-backend.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#ifdef __APPLE__
+#include "ggml-backend-impl.h"
+#include "ggml-metal-device.h"
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +60,9 @@
 
 static std::string g_prefix;
 static FILE * g_routes = nullptr;
+static FILE * g_router = nullptr;
+static std::vector<float> g_logits;
+static int g_logits_il = -1;
 static int g_base = 0, g_t = 0, g_last_il = 1 << 30;
 static bool g_px_done = false;
 
@@ -60,6 +73,13 @@ static void put(const std::string & path, const void * p, size_t nb) {
 }
 
 static bool on_route(struct ggml_tensor * t, bool ask, void *) {
+    if (strncmp(t->name, "ffn_moe_logits-", 15) == 0 && t->type == GGML_TYPE_F32) {
+        if (ask) return true;
+        g_logits.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, g_logits.data(), 0, ggml_nbytes(t));
+        g_logits_il = atoi(t->name + 15);
+        return true;
+    }
     if (strncmp(t->name, "ffn_moe_topk-", 13) != 0 || t->type != GGML_TYPE_I32) return false;
     if (ask) return true;
     const int il = atoi(t->name + 13);
@@ -68,8 +88,14 @@ static bool on_route(struct ggml_tensor * t, bool ask, void *) {
     const int k = (int) t->ne[0], T = (int) t->ne[1];
     g_t = T;
     std::vector<int32_t> row(k);
+    const int ne = T > 0 ? (int) (g_logits.size() / T) : 0;
+    if (g_logits_il != il || (size_t) ne * T != g_logits.size() || ne < k) { fprintf(stderr, "no router logits for %s\n", t->name); exit(6); }
     for (int c = 0; c < T; c++) {
         ggml_backend_tensor_get(t, row.data(), (size_t) c * t->nb[1], (size_t) k * sizeof(int32_t));
+        const uint32_t head[2] = { (uint32_t) il, (uint32_t) (g_base + c) };
+        fwrite(head, sizeof(uint32_t), 2, g_router);
+        fwrite(row.data(), sizeof(int32_t), k, g_router);
+        fwrite(g_logits.data() + (size_t) c * ne, sizeof(float), ne, g_router);
         std::sort(row.begin(), row.end());
         fprintf(g_routes, "%d %d |", il, g_base + c);
         for (int32_t e : row) fprintf(g_routes, " %d", e);
@@ -193,6 +219,14 @@ int main(int argc, char ** argv) {
     const auto env = [](const char * k, int d) { const char * v = getenv(k); return v ? atoi(v) : d; };
 
     llama_backend_init();
+#ifdef __APPLE__
+    if (getenv("QWEN4_FLOAT")) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (!dev) { fprintf(stderr, "QWEN4_FLOAT: no GPU device\n"); return 2; }
+        const_cast<ggml_metal_device_props *>(ggml_metal_device_get_props((ggml_metal_device_t) dev->context))->has_simdgroup_mm = false;
+        fprintf(stderr, "QWEN4_FLOAT: %s without its simdgroup matrix multiply\n", ggml_backend_dev_name(dev));
+    }
+#endif
     auto mp = llama_model_default_params();
     // The tower needs the model only for its vocabulary and width.
     mp.n_gpu_layers = tower_only ? 0 : env("QWEN4_NGL", 99);
@@ -239,7 +273,7 @@ int main(int argc, char ** argv) {
     for (const Case & k : cases) {
         llama_memory_clear(llama_get_memory(ctx), true);
         g_base = 0; g_t = 0; g_last_il = 1 << 30;
-        if (routes) g_routes = fopen((k.prefix + ".routes").c_str(), "w");
+        if (routes) { g_routes = fopen((k.prefix + ".routes").c_str(), "w"); g_router = fopen((k.prefix + ".rt").c_str(), "wb"); }
         FILE * out = fopen((k.prefix + ".bin").c_str(), "wb");
         auto text_step = [&](llama_token t, llama_pos p) {
             llama_batch_ext_clear(b.get());
@@ -274,11 +308,14 @@ int main(int argc, char ** argv) {
         }
         fclose(out);
         { FILE * f = fopen((k.prefix + ".gen").c_str(), "w"); for (size_t i = 0; i < got.size(); i++) fprintf(f, "%s%d", i ? "," : "", got[i]); fclose(f); }
-        if (g_routes) { fclose(g_routes); g_routes = nullptr; }
+        if (g_routes) { fclose(g_routes); fclose(g_router); g_routes = g_router = nullptr; }
         printf("%s: ", k.prefix.c_str());
         for (llama_token t : got) { char s[256]; const int n = llama_token_to_piece(vocab, t, s, sizeof s, 0, true); fwrite(s, 1, n > 0 ? n : 0, stdout); }
         printf("\n");
         fflush(stdout);
     }
+    b.reset();
+    llama_free(ctx);
+    llama_model_free(model);
     return 0;
 }

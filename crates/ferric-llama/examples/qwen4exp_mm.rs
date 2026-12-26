@@ -11,10 +11,12 @@
 //!                       only a few megabytes of rows travel
 //!   --positions-only    compare the rotary positions and nothing else: reads the model's header, opens no device
 //!   --control <a.ppm>   after each case, the SAME prompt with this picture in place of its own (it is
-//!                       preprocessed to the case's grid): how far the last row moves, and the answer.
-//!                       Repeatable.
+//!                       preprocessed to the case's grid), ferric routing for itself: how far the last row
+//!                       moves from its own picture's routed the same way, and the answer. Repeatable.
 //!   --free              also let ferric route for itself (the reference's routing is imposed otherwise,
 //!                       when <prefix>.routes exists)
+//!   --router            write every routing decision of ferric's to <prefix>.imposed.rt (what it would have
+//!                       picked) and <prefix>.free.rt, for scripts/qwen4exp_router.py against <prefix>.rt
 //!   --other <suffix>    a second reference run of the same cases, at <prefix><suffix>.*: printed beside
 //!                       ferric's numbers, the size of "the reference against itself"
 //!
@@ -38,7 +40,7 @@ use ferric_core::Context;
 use ferric_gguf::GgufFile;
 use ferric_llama::qwen3vl_image::{patchify, preprocess, PreprocCfg, KEYS_DEFAULT};
 use ferric_llama::qwen3vl_vision::VisionTower;
-use ferric_llama::qwen4exp::{impose_routes, Cache, Cfg, Picture, Qwen4Exp};
+use ferric_llama::qwen4exp::{impose_routes, log_router, Cache, Cfg, Picture, Qwen4Exp};
 use ferric_tensor::image::{read_ppm, Rgb8};
 use ferric_tensor::Tensor;
 use std::sync::Arc;
@@ -162,7 +164,7 @@ fn finish(bad: &[String]) -> ! {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (mut pos, mut controls, mut tower_only, mut positions_only, mut free, mut other) = (Vec::new(), Vec::new(), false, false, false, None);
+    let (mut pos, mut controls, mut tower_only, mut positions_only, mut free, mut router, mut other) = (Vec::new(), Vec::new(), false, false, false, false, None);
     let mut bad: Vec<String> = Vec::new();
     let mut i = 0;
     while i < a.len() {
@@ -170,6 +172,7 @@ fn main() {
             "--tower-only" => tower_only = true,
             "--positions-only" => positions_only = true,
             "--free" => free = true,
+            "--router" => router = true,
             "--control" => { i += 1; controls.push(a[i].clone()); }
             "--other" => { i += 1; other = Some(a[i].clone()); }
             s => pos.push(s.to_string()),
@@ -253,30 +256,34 @@ fn main() {
             let keep = (prompt.len() + agree).min(rows.len());
             rows.into_iter().take(keep).collect()
         };
+        let log = |name: &str| if router { let f = format!("{pre}.{name}.rt"); std::fs::remove_file(&f).ok(); log_router(Some(&f)); };
+        log("imposed");
         let t = std::time::Instant::now();
         let (rows, g1) = run(&prompt, &refrows, start, (lines, cols), gen_ref.len());
         eprintln!("  prompt and {} steps in {:.1}s", gen_ref.len(), t.elapsed().as_secs_f64());
-        let last = rows[prompt.len() - 1].clone();
         let (median, apart) = logit_line(&format!("reference's rows, {how}"), &cut(rows, &g1), &want, nv, at);
         if median > 0.02 { bad.push(format!("{pre}: the median row differs by {median:.1e} logits")); }
         if !apart.is_empty() { bad.push(format!("{pre}: top tokens differ beyond the runs' difference at rows {apart:?}")); }
         if g1 != gen_ref { bad.push(format!("{pre}: greedy ids differ")); }
         println!("  answer: {:?}  ({})", say(&g1), same(&g1));
-        let base = if own == refrows { println!("  (both runtimes were given ferric's own rows)"); last } else {
+        log_router(None);
+        if own == refrows { println!("  (both runtimes were given ferric's own rows)"); } else {
             let (rows, g2) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
-            let base = rows[prompt.len() - 1].clone();
             logit_line(&format!("ferric's own rows, {how}"), &cut(rows, &g2), &want, nv, at);
             println!("  answer: {:?}  ({})", say(&g2), same(&g2));
-            base
-        };
+        }
         if let Some(o) = &other && std::path::Path::new(&format!("{pre}{o}.bin")).exists() {
             let (w, g) = (f32s(&format!("{pre}{o}.bin")), ids(&format!("{pre}{o}.gen")));
             logit_line("(second reference run vs reference)", &cut(w.chunks_exact(nv).map(|r| r.to_vec()).collect(), &g), &want, nv, at);
             println!("  (its answer: {:?}, {})", say(&g), same(&g));
         }
         impose_routes(None);
-        if free && have {
+        let mut base = Vec::new();
+        if have && (free || !controls.is_empty()) {
+            log("free");
             let (rows, g) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
+            log_router(None);
+            base = rows[prompt.len() - 1].clone();
             logit_line("ferric's own rows and routing", &cut(rows, &g), &want, nv, at);
             println!("  answer: {:?}  ({})", say(&g), same(&g));
         }
@@ -285,7 +292,8 @@ fn main() {
             let (rows, g) = run(&prompt, &r, start, (lines, cols), gen_ref.len());
             let by = max_diff(&rows[prompt.len() - 1], &base);
             println!("  CONTROL {q}: last prompt row moves by {by:.2}; answer: {:?}", say(&g));
-            // (the case's own picture as a control is allowed: it must then move nothing)
+            // the case's own picture as a control must move nothing
+            if q == &c[0] && by != 0.0 { bad.push(format!("{pre}: its own picture as a control moves the last row by {by:.2}")); }
             if by < 1.0 && q != &c[0] { bad.push(format!("{pre}: {q} in place of the picture moves the last row by only {by:.2}")); }
         }
     }

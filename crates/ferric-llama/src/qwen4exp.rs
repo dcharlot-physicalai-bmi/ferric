@@ -650,22 +650,31 @@ fn route_log(il: usize, pos: usize, sel: &[usize], gap: f32) {
 /// `scripts/qwen4exp_router.py` compares two such files.
 fn router_log(il: usize, pos: usize, own: &[usize], logits: &[f32]) {
     use std::io::Write;
-    static OUT: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var("FERRIC_Q4_ROUTER").ok()?;
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        Some(Mutex::new(std::io::BufWriter::new(f)))
-    }) else { return };
+    let mut out = ROUTER.lock().unwrap_or_else(|e| e.into_inner());
+    let out = out.get_or_insert_with(|| std::env::var("FERRIC_Q4_ROUTER").ok().map(|p| router_file(&p)));
+    let Some(w) = out else { return };
     let mut rec = Vec::with_capacity(4 * (2 + own.len() + logits.len()));
     rec.extend_from_slice(&(il as u32).to_le_bytes());
     rec.extend_from_slice(&(pos as u32).to_le_bytes());
     for &e in own { rec.extend_from_slice(&(e as u32).to_le_bytes()); }
     for &x in logits { rec.extend_from_slice(&x.to_le_bytes()); }
-    if let Ok(mut w) = out.lock() {
-        let _ = w.write_all(&rec);
-        // flushed per record: the writer lives in a static and is never dropped
-        let _ = w.flush();
-    }
+    let _ = w.write_all(&rec);
+    // flushed per record: the writer lives in a static and is never dropped
+    let _ = w.flush();
+}
+
+type RouterFile = std::io::BufWriter<std::fs::File>;
+/// Where [`router_log`] writes: not looked up yet, nowhere, or a file.
+static ROUTER: Mutex<Option<Option<RouterFile>>> = Mutex::new(None);
+
+fn router_file(path: &str) -> RouterFile {
+    std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap_or_else(|e| panic!("router file {path}: {e}")))
+}
+
+/// Record every routing decision to this file from now on, as `FERRIC_Q4_ROUTER` does for a whole run, or
+/// stop (`None`).
+pub fn log_router(path: Option<&str>) {
+    *ROUTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.map(router_file));
 }
 
 /// `FERRIC_Q4_ROUTES_FROM=<file>`: take each block's experts from a routing file (the format
