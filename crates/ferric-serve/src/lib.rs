@@ -331,6 +331,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+/// `developer` is OpenAI's newer name for the system role; most chat templates know only `system`.
+fn developer_is_system(messages: &mut [Value]) {
+    for m in messages { if m["role"] == "developer" { m["role"] = json!("system"); } }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn developer_becomes_system_and_nothing_else_changes() {
+        let mut m = vec![json!({"role": "developer", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                         json!({"role": "system", "content": "b"}), json!({"content": "no role"})];
+        developer_is_system(&mut m);
+        assert_eq!(m, vec![json!({"role": "system", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                           json!({"role": "system", "content": "b"}), json!({"content": "no role"})]);
+    }
+}
+
 /// `FERRIC_Q4_DRAFT=<K>`: Qwen4 loads its next-N draft block and drafts K tokens per trunk pass
 /// (K from 1 to 8; unset, empty or 0 is off).
 fn q4_draft_k() -> Option<usize> {
@@ -930,8 +949,13 @@ impl Engine {
         true
     }
 
+    /// Validates a conversation before it is answered, so it must read roles as the answering paths do:
+    /// this once passed `developer` through, and the serial path refused a request the batched one
+    /// answered, on every model whose template does not know that role.
     fn chat_ids(&self, messages: &[Value]) -> Result<Vec<u32>, String> {
-        self.chat_ids_with(messages, None, &Default::default())
+        let mut messages = messages.to_vec();
+        developer_is_system(&mut messages);
+        self.chat_ids_with(&messages, None, &Default::default())
     }
 
     /// Whether `tools` go to the model's own template (it reads them) rather than into a Hermes system
@@ -986,7 +1010,7 @@ impl Engine {
     pub(crate) fn chat_request_ids(&self, req: &Value) -> Result<Vec<u32>, String> {
         let empty = vec![];
         let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
-        for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+        developer_is_system(&mut messages);
         self.chat_prompt(&messages, None, &template_kwargs(req)).map(|(p, _)| p)
     }
 
@@ -2227,7 +2251,7 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
     let empty = vec![];
     let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
     // `developer` is OpenAI's newer name for the system role (Cursor sends it).
-    for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+    developer_is_system(&mut messages);
     let mut opts = eng.gen_opts(req, true)?;
     opts.with_specials = eng.reasoning_markers.is_some();
     // A thinking model's reasoning is split from its answer; the block may already be open in the prompt.
