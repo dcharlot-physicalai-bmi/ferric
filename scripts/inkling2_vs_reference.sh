@@ -3,61 +3,63 @@
 #
 #   scripts/inkling2_vs_reference.sh <Inkling-2-*.gguf> [phase ...]
 #
-# Phases (default: all four, in this order):
-#   ref      the reference tool `dumplogits --ngl 0` on four prompts (12, ~60, ~400 and ~1150 ids; the
-#            last is longer than the 1024 sliding window), each with a 32-token greedy continuation,
-#            once with its flash attention kernel and once with `--noflash`
-#   ferric   the same ids through `examples/inkling2_logits`: one prefill + 32 greedy steps, and the
-#            prompt again one id at a time (decode-by-one) through one cache
-#   report   per prompt: ferric vs the reference, the reference's two kernels against each other,
-#            and decode-by-one vs prefill. Per-row tables go to $OUT/<prompt>.rows.tsv
-#   blocks   the block-by-block check, if INKLING2_TRACE names a built
+# Phases (default: ref ferric report):
+#   ref      the reference tool `dumplogits` on four prompts (12, 54, 443 and 1255 ids; the last is
+#            longer than the 1024 sliding window), each with a 32-token greedy continuation, with
+#            REF_ARGS (default `--ngl 99 --ubatch 16`), once as is and once with `--noflash`
+#   ferric   the same ids through `examples/inkling2_logits`: one prefill + 32 greedy steps, the
+#            prompt again one id at a time (decode-by-one), and again in chunks of 37
+#   report   THE GATE, per prompt: ferric vs the reference on every row (max |d| <= 1e-3, the same
+#            argmax on every row, the same 32 greedy ids), and decode-by-one and chunked vs prefill
+#            (<= 1e-6). Exits 1 if any fails. Per-row tables go to $OUT/<prompt>.rows.tsv
+#   blocks   (on request) the block-by-block check, if INKLING2_TRACE names a built
 #            crates/ferric-llama/examples/refgen/inkling2_trace: every one of the 48 layer visits
 #            measured on the REFERENCE'S input to that visit (FERRIC_INKLING2_RESYNC), with the
-#            reference's activation rounding imitated (FERRIC_INKLING2_REF_EMU=1)
+#            host kernels' activation rounding imitated (FERRIC_INKLING2_REF_EMU=1)
 #
-# ⚠ How to read the numbers. The reference's host kernels round every activation to 8-bit blocks
-# (Q8_0, or Q8_K for the K-quant experts) before a matmul with a quantized weight, to BF16 before a
-# BF16 weight, and its flash attention kernel does the K.Q dot products in half precision. ferric
-# does none of that: it multiplies the same dequantized weights by f32 activations. This model
-# amplifies such rounding (48 layer visits, each routing 8 of 128 experts), so two runs that differ
-# only in rounding end up 1-17 apart at the worst logit (of ~29.9) and pick a different argmax on
-# up to 5% of rows. The reference shows this by itself: its flash and no-flash kernels disagree by
-# that much. So the gate is NOT "max |d| < 1e-3, argmax and greedy identical"; no two runs of this
-# file meet that, the reference against itself included. It is:
-#   1. ferric is no further from the reference than the reference's two kernels are from each
-#      other (max |d|, the mean over rows, and how often the argmax agrees);
-#   2. where a greedy continuation parts, the top two logits are a near tie (margin printed);
-#   3. decode-by-one, and uneven chunks, equal one prefill exactly (same arithmetic, other chunking);
-#   4. block by block, with the rounding imitated and each visit fed the reference's input, a visit
-#      agrees to 1e-7 until an 8-bit code flips inside it, and to ~1e-3 after.
+# ⚠ WHICH reference path, and why it matters. ferric multiplies the dequantized weights by f32
+# activations. The reference does the same only in its GPU kernels at small micro-batches, which is
+# what REF_ARGS selects. Its other paths round the activations first:
+#   - host kernels (`--ngl 0`): to 8-bit blocks (Q8_0, Q8_K for the K-quant experts) before every
+#     matmul with a quantized weight, to BF16 before a BF16 weight; and the flash attention kernel
+#     does the K.Q dot products in half precision;
+#   - GPU kernels at micro-batches of ~32 and more: the large-batch kernels.
+# This model amplifies such rounding (48 layer visits, each routing 8 of 128 experts): two reference
+# runs that differ only in it end up 2-17 apart at the worst logit (of ~29.9) and pick a different
+# argmax on up to 5% of rows. So against those paths no implementation can meet the gate, the
+# reference against itself included; `REF_ARGS="--ngl 0"` or REF_HOST_ONLY=1 show it (run report
+# to see the numbers; it will say FAIL).
 #
-# Measured 2026-12-25 on Inkling-2-Mini-UD-Q4_K_M (M3 Ultra; REF_HOST_ONLY=1, i.e. the reference
-# entirely in ggml's host kernels). max |d| / mean of row max |d| / argmax equal:
-#   ids    ferric vs ref           ferric vs ref --noflash   ref vs its --noflash     greedy (f/r, f/nf, r/nf)
-#   12     1.88 / 0.74 / 22 of 23  2.57 / 0.78 / 43 of 43    1.84 / 0.70 / 22 of 23   11, 32, 11 of 32
-#   54     1.70 / 0.74 / 77 of 80  1.86 / 0.73 / 77 of 80    2.28 / 0.85 / 83 of 85   26, 26, 32 of 32
-#   443    5.33 / 1.18 / 425/443   5.32 / 1.34 / 438/462     5.03 / 1.30 / 420/443    0, 19, 0 of 32
-#   1255   17.0 / 1.88 / 1258/1286 16.4 / 1.96 / 1253/1286   15.1 / 2.09 / 1252/1286  32, 32, 32 of 32
-#   decode-by-one and chunks of 37 vs prefill: 0.000e+00 on all four.
-#   blocks (rounding imitated), relative error of a layer visit, median / worst of 48:
-#     12 ids 3.7e-4 / 2.8e-3   54 ids 9.3e-4 / 4.7e-3   443 ids 1.3e-3 / 5.9e-3   1255 ids 1.8e-3 / 7.6e-3
-#     (one id: 1.1e-7 / 1.7e-4); not imitated: 4.0e-3 .. 8.0e-3 / 1.5e-2 .. 2.9e-2
-#   Each visit's Q, K, V, bias directions and attention output: ~2e-7 (per token, on both sides of
-#   the 1024 window). Positions 20000.. (the log-scaled q and r): full-attention visits 1.4e-3,
-#   against 1.4e-2 .. 2.5e-2 when the reference is left at position 0.
+# Measured 2026-12-25 on Inkling-2-Mini-UD-Q4_K_M (M3 Ultra), all rows (prompt + 31 greedy steps):
+#   ferric vs reference `--ngl 99 --ubatch 16`  max |d| / mean of row max |d| / argmax / greedy
+#     12 ids    2.5e-5 / 1.3e-5 / 43 of 43     / 32 of 32
+#     54 ids    2.1e-5 / 1.3e-5 / 85 of 85     / 32 of 32
+#     443 ids   9.3e-5 / 1.6e-5 / 474 of 474   / 32 of 32      (`--ubatch 1`: 8.9e-5)
+#     1255 ids  3.8e-4 / 2.3e-5 / 1286 of 1286 / 32 of 32
+#   decode-by-one and chunks of 37 vs one prefill: 0.000e+00 on all four.
+#   The reference against itself, same file, same ids (max |d| / mean / argmax):
+#     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
+#     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286
+#   ferric vs the host kernels is the same size as those (1.9 / 1.7 / 5.3 / 17.0).
+#   blocks (host rounding imitated), relative error of a layer visit, median / worst of 48:
+#     1 id 1.1e-7 / 1.7e-4   12 ids 3.7e-4 / 2.8e-3   54 ids 9.3e-4 / 4.7e-3   443 ids 1.3e-3 / 5.9e-3
+#     1255 ids 1.8e-3 / 7.6e-3 (a visit agrees to 1e-7 until an 8-bit code flips inside it); not
+#     imitated: 4.0e-3 .. 8.0e-3 / 1.5e-2 .. 2.9e-2. Each visit's Q, K, V, bias directions and
+#     attention output: ~2e-7 per token, on both sides of the 1024 window. Positions 20000.. (the
+#     log-scaled q and r): full-attention visits 1.4e-3, against 1.4e-2 .. 2.5e-2 when the reference
+#     is left at position 0.
 #
-# Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize), OUT (default
-# a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from INKLING2_TRACE with no
-# device instead of from dumplogits), GPU_LOCK (default ~/.local/bin/gpu-lock when it exists; the
-# reference tool initialises the GPU even with --ngl 0, so the ref phase runs under it),
-# GPU_LANE (default kiln-intelligence), INKLING2_TRACE, FERRIC_BIN (a built inkling2_logits).
-set -u
+# Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize), REF_ARGS,
+# OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from
+# INKLING2_TRACE with no device, host kernels only), GPU_LOCK (default ~/.local/bin/gpu-lock when
+# it exists: the ref phase runs under it), GPU_LANE (default kiln-intelligence), INKLING2_TRACE,
+# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3).
+set -u -o pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 M="${1:-}"
 [ -f "$M" ] || { echo "usage: $0 <Inkling-2-*.gguf> [ref|ferric|report|blocks ...]"; exit 2; }
 shift
-PHASES="${*:-ref ferric report blocks}"
+PHASES="${*:-ref ferric report}"
 REF_DIR="${REF_DIR:-$HOME/kiln-engines/llama-ref}"
 OUT="${OUT:-$(mktemp -d)}"; mkdir -p "$OUT"
 GEN="${GEN:-32}"
@@ -98,7 +100,7 @@ ref)
     REFTOOL="${INKLING2_TRACE:-}"; REFARGS="--nooffload"; GPU_LOCK=""
     [ -x "$REFTOOL" ] || { echo "REF_HOST_ONLY=1 needs INKLING2_TRACE"; exit 2; }
   else
-    REFTOOL="$REF_DIR/dumplogits"; REFARGS="--ngl 0"
+    REFTOOL="$REF_DIR/dumplogits"; REFARGS="${REF_ARGS:---ngl 99 --ubatch 16}"
     [ -x "$REFTOOL" ] || { echo "no $REFTOOL"; exit 2; }
   fi
   cat > "$OUT/ref.sh" <<EOS
@@ -130,21 +132,24 @@ ferric)
   done
   ;;
 report)
+  FAILED=0; TOL="${TOL:-1e-3}"
   for p in $PROMPTS; do
     n="$(tr ',' '\n' < "$OUT/$p.ids" | wc -l | tr -d ' ')"
     nv="$(grep -o 'n_vocab=[0-9]*' "$OUT/$p.fer.out" | cut -d= -f2)"
     echo "== $p: $n ids"
     gf="$(genline "$OUT/$p.fer.out")"; gr="$(genline "$OUT/$p.ref.out")"; gn="$(genline "$OUT/$p.refnf.out")"
     if [ -s "$OUT/$p.ref.bin" ]; then
-      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gf" --gen-b "$gr" --rows "$OUT/$p.rows.tsv"
-      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.refnf.bin" "$nv" "  ferric vs reference --noflash" --prompt "$n" --gen-a "$gf" --gen-b "$gn"
+      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gf" --gen-b "$gr" --rows "$OUT/$p.rows.tsv" --tol "$TOL" || FAILED=1
+      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.refnf.bin" "$nv" "  ferric vs reference --noflash" --prompt "$n" --gen-a "$gf" --gen-b "$gn" --tol "$TOL" || FAILED=1
       python3 "$CMP" "$OUT/$p.ref.bin" "$OUT/$p.refnf.bin" "$nv" "  reference vs its --noflash   " --prompt "$n" --gen-a "$gr" --gen-b "$gn"
     else
-      echo "  (no reference output for $p: run the ref phase)"
+      echo "  FAIL: no reference output for $p (run the ref phase)"; FAILED=1
     fi
-    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --prompt "$n" | sed "s/rows [0-9]*/prompt rows/"
-    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --prompt "$n" | sed "s/rows [0-9]*/prompt rows/"
+    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol 1e-6 | sed "s/ (row counts differ[^)]*)//" || FAILED=1
   done
+  if [ "$FAILED" = 0 ]; then echo "PASS: ferric matches the reference within $TOL on every row, argmax and greedy ids identical; decode-by-one equals prefill"
+  else echo "FAIL (see above)"; exit 1; fi
   ;;
 blocks)
   T="${INKLING2_TRACE:-}"

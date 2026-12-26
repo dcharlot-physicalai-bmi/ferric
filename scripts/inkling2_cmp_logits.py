@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Compare two logit dumps (float32, n_vocab per row): prompt rows, then greedy-step rows.
 
-  inkling2_cmp_logits.py A.bin B.bin n_vocab [label] [--prompt N --gen-a ids --gen-b ids] [--rows out.tsv] [-v]
+  inkling2_cmp_logits.py A.bin B.bin n_vocab [label] [--prompt N --gen-a ids --gen-b ids] [--rows out.tsv] [--tol X] [-v]
 
 Per row: max |A - B|, max |A|, argmax equal. With --prompt and the two greedy id lists, rows after the
 first step where the continuations differ are left out (they belong to different texts), and the
 top-2 margin of both sides at that step is printed, to show whether it was a near tie.
+--tol X exits 1 if max |A - B| exceeds X, an argmax differs, or the greedy lists differ.
 """
 import sys
 import numpy as np
@@ -53,6 +54,15 @@ if rows:
         f.write("row\tmax_abs_diff\tmax_abs_logit\targmax_a\targmax_b\n")
         for i in range(n):
             f.write(f"{i}\t{d[i]:.6e}\t{m[i]:.4f}\t{a[i].argmax()}\t{b[i].argmax()}\n")
+tol = opt("--tol")
+if tol is not None:
+    bad = []
+    if d.max() > float(tol): bad.append(f"max|d| {d.max():.3e} > {tol}")
+    if am.sum() != n: bad.append(f"argmax differs on {n - am.sum()} rows")
+    if (ga or gb) and not (same == len(ga) == len(gb)): bad.append("greedy continuations differ")
+    if bad:
+        print(f"{lab} FAIL: " + "; ".join(bad))
+        sys.exit(1)
 if "-v" in sys.argv:
     for i in range(n):
         print(f"  row {i}: {d[i]:.3e} {m[i]:.2f} {'=' if am[i] else 'X'}")

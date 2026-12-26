@@ -1,8 +1,13 @@
 //! **Inkling 2 (`inkling2_loop`)**: a looped MoE transformer with relative-position attention.
 //!
 //! Written from llama.cpp snapshot `4530d1c836d8` (`src/models/inkling2.cpp`, `inkling2-loop.cpp` and
-//! what they call in `llama-graph.cpp` and ggml's CPU kernels). That snapshot is the only reference
-//! this was checked against; it is not the model authors' own code.
+//! what they call in `llama-graph.cpp` and ggml's kernels). That snapshot is the only reference
+//! this was checked against; it is not the model authors' own code. Against its GPU kernels at
+//! small micro-batches (which keep activations in f32, as this does) every logit of four prompts
+//! and their greedy continuations agrees to 4e-4 or better and every argmax is the same; against
+//! its host kernels, which round activations to 8 bits before each quantized matmul, nothing can
+//! agree that closely, the reference with itself included. `scripts/inkling2_vs_reference.sh` has
+//! the numbers and the block-by-block check that separates the two cases.
 //!
 //! **This runtime computes on the host (threads), not on the GPU.** Nothing else in ferric has this
 //! family's operators (attention biased by a learned function of distance, a per-query sink, short
