@@ -2,6 +2,7 @@
 """Where two runs of Qwen4 sent a position to different experts, and how close each call was.
 
   qwen4exp_router.py <run.bin> <reference.bin> [--upto POS] [--imposed] [--limit X] [--label S]
+                     [--k 8] [--experts 256] [--what "router logit"] [--list N]
 
 Each file holds one record per block and position (written by `FERRIC_Q4_ROUTER=<file>
 qwen4exp_logits ...` or `QWEN4_ROUTER=<file> qwen4exp_layers ...`): block, position, the 8
@@ -26,6 +27,10 @@ state is small everywhere. Decisions that differ after one upstream already did 
 difference being inherited; their margins are printed for size only.
 
 Exit 1 when a decision on matching state differs at a margin above X (default 0.02 router logits).
+
+Inkling 2 uses this too (scripts/inkling2_vs_reference.sh): there a "block" is a layer VISIT, in the
+order visits run, and the number per expert is the selection score its top-k ranks (sigmoid + bias),
+which --what names. --list N prints the first N decisions that differ on matching state one by one.
 """
 import sys
 import numpy as np
@@ -39,6 +44,7 @@ def opt(name, default=None, flag=False):
 upto = opt('--upto'); imposed = opt('--imposed', False, True)
 limit = float(opt('--limit', '0.02')); label = opt('--label', '')
 K = int(opt('--k', '8')); NE = int(opt('--experts', '256'))
+what = opt('--what', 'router logit'); n_list = int(opt('--list', '0'))
 rec = np.dtype([('il', '<u4'), ('pos', '<u4'), ('ids', '<u4', (K,)), ('lg', '<f4', (NE,))])
 
 def load(p):
@@ -94,23 +100,27 @@ print(f"{head}{n} routing decisions ({npos} positions x {L} blocks), {int(differ
       + (f"; first at position {pos_of(idx[0])[0]}, block {pos_of(idx[0])[1]}" if len(idx) else ""))
 c = dl[clean]
 worst = int(np.flatnonzero(clean)[c.argmax()])
-print(f"   on matching state, {int(clean.sum())} decisions: router logit difference median {q(c, .5):.1e}, 99.9% {q(c, .999):.1e}, max {float(c.max()):.1e} at position {pos_of(worst)[0]} block {pos_of(worst)[1]} "
-      f"(logits span {float(lb.min()):.1f}..{float(lb.max()):.1f}; the reference's 8th expert leads its 9th by median {q(gap, .5):.1e})")
+print(f"   on matching state, {int(clean.sum())} decisions: {what} difference median {q(c, .5):.1e}, 99.9% {q(c, .999):.1e}, max {float(c.max()):.1e} at position {pos_of(worst)[0]} block {pos_of(worst)[1]} "
+      f"({what}s span {float(lb.min()):.1f}..{float(lb.max()):.1f}; the reference's 8th expert leads its 9th by median {q(gap, .5):.1e})")
 if root.any():
     r = mar[root]
     at = int(np.flatnonzero(root)[r.argmax()])
-    print(f"   on matching state, {int(root.sum())} differ: margin median {q(r, .5):.1e}, max {float(r.max()):.1e} at position {pos_of(at)[0]} block {pos_of(at)[1]} (router logit difference there {dl[at]:.1e}); "
+    print(f"   on matching state, {int(root.sum())} differ: margin median {q(r, .5):.1e}, max {float(r.max()):.1e} at position {pos_of(at)[0]} block {pos_of(at)[1]} ({what} difference there {dl[at]:.1e}); "
           f"{100.0 * float((gap <= r.max()).mean()):.2f}% of all decisions are that close or closer")
 else:
     print("   on matching state, none differ")
 if late.any():
     r = mar[late]
     print(f"   after a difference upstream, {int(late.sum())} differ: margin median {q(r, .5):.1e}, max {float(r.max()):.1e}; "
-          f"router logit difference there median {q(dl[late], .5):.1e}, max {float(dl[late].max()):.1e}")
+          f"{what} difference there median {q(dl[late], .5):.1e}, max {float(dl[late].max()):.1e}")
+for i in np.flatnonzero(root)[:n_list]:
+    p, il = pos_of(i)
+    print(f"      position {p}, block {il}: margin {mar[i]:.1e}, largest {what} difference of that decision {dl[i]:.1e}, "
+          f"the reference's 8th over its 9th {gap[i]:.1e}; experts {sorted(set(a['ids'][i].tolist()) - set(b['ids'][i].tolist()))} vs {sorted(set(b['ids'][i].tolist()) - set(a['ids'][i].tolist()))}")
 bad = np.flatnonzero(root & (mar > limit))
 for i in bad[:8]:
     p, il = pos_of(i)
-    print(f"   NOT A NEAR-TIE: position {p}, block {il}: margin {mar[i]:.3e}, router logit difference {dl[i]:.3e}; "
+    print(f"   NOT A NEAR-TIE: position {p}, block {il}: margin {mar[i]:.3e}, {what} difference {dl[i]:.3e}; "
           f"experts {sorted(set(a['ids'][i].tolist()) - set(b['ids'][i].tolist()))} vs {sorted(set(b['ids'][i].tolist()) - set(a['ids'][i].tolist()))}")
 if len(bad) > 8: print(f"   ... and {len(bad) - 8} more")
 sys.exit(1 if len(bad) else 0)

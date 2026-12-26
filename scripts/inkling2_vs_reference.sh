@@ -7,16 +7,29 @@
 #   ref      the reference tool `dumplogits` on four prompts (12, 54, 443 and 1255 ids; the last is
 #            longer than the 1024 sliding window), each with a 32-token greedy continuation, with
 #            REF_ARGS (default `--ngl 99 --ubatch 16`), once as is and once with `--noflash`
+#            and, when INKLING2_TRACE names a built refgen/inkling2_trace, once more with every
+#            routing decision recorded
 #   ferric   the same ids through `examples/inkling2_logits`: one prefill + 32 greedy steps, the
-#            prompt again one id at a time (decode-by-one), and again in chunks of 37. The weight
-#            multiplies run on the device (under gpu-lock); FERRIC_INKLING2_HOST=1 keeps this phase
-#            on the host
-#   host     (on request) the same ids with every multiply on the host, for `device vs host` in
-#            the report
-#   report   THE GATE, per prompt: ferric vs the reference on every row (max |d| <= 1e-3, the same
-#            argmax on every row, the same 32 greedy ids), device vs host the same way when the
-#            host phase ran, and decode-by-one and chunked vs prefill (<= DEC_TOL, default 1e-6).
-#            Exits 1 if any fails. Per-row tables go to $OUT/<prompt>.rows.tsv
+#            prompt again one id at a time (decode-by-one), and again in chunks of 37; then with the
+#            routing recorded, and with the reference's (or the host path's) routing imposed. The
+#            forward pass runs on the device (under gpu-lock); FERRIC_INKLING2_HOST=1 keeps this
+#            phase on the host
+#   host     (on request) the same ids on the host, for `device vs host` in the report and as the
+#            routing to impose when the reference's was not recorded
+#   report   THE GATE, per prompt. Two separate questions, each held to max |d| <= 1e-3, the same
+#            argmax on every row and the same 32 greedy ids:
+#              routing imposed   ferric takes the reference's experts (its weights stay its own
+#                                scores), so what is compared is arithmetic; and every choice it WOULD
+#                                have made differently must be a near-tie (margin <= SCORE_TOL)
+#              free-running      ferric takes its own experts, as it does in use
+#            and decode-by-one and chunked vs prefill (<= DEC_TOL, default 1e-6). Exits 0 only if all
+#            hold, 1 if the first (or decode-by-one) fails, 3 if only the free-running comparison
+#            does. Per-row tables go to $OUT/<prompt>.rows.tsv
+#
+# WHY BOTH. Every layer visit sends every position to the 8 best of 128 experts. Two runs that agree to
+# seven digits take different experts wherever two scores are closer than that; the row then differs in
+# the second digit, and through the convolutions and the cache later rows do too. Which way such a tie
+# falls says nothing about the arithmetic, so the two are measured apart, and both are reported.
 #   blocks   (on request) the block-by-block check, if INKLING2_TRACE names a built
 #            crates/ferric-llama/examples/refgen/inkling2_trace: every one of the 48 layer visits
 #            measured on the REFERENCE'S input to that visit (FERRIC_INKLING2_RESYNC), with the
@@ -44,29 +57,42 @@
 #   decode-by-one and chunks of 37 vs one prefill: 0.000e+00 on all four.
 #   (Those are the HOST path, `FERRIC_INKLING2_HOST=1 ... ferric report`, which passes the gate.)
 #
-# Measured 2026-12-26, same file and machine, the DEVICE path (the default):
+# Measured 2026-12-26, same file and machine, the DEVICE path (the default), exit status 0:
 #   device vs reference `--ngl 99 --ubatch 16`  max |d| / mean of row max |d| / argmax / greedy
-#     12 ids    7.7e-5 / 2.8e-5 / 43 of 43     / 32 of 32
-#     54 ids    3.2e-5 / 2.4e-5 / 85 of 85     / 32 of 32
-#     443 ids   1.3e-4 / 2.8e-5 / 474 of 474   / 32 of 32
-#     1255 ids  6.6e-1 / 7.4e-4 / 1286 of 1286 / 32 of 32   <- FAILS the 1e-3 bound on 31 rows
-#   device vs host: 6.9e-5 / 3.1e-5 / 1.5e-4 / 6.6e-1 (33 rows over 1e-3), argmax and greedy identical.
-#   decode-by-one and chunks of 37 vs one prefill, on the device: 0.000e+00 on all four.
-#   ⚠ The 1255-id prompt on the device: rows 0..506 agree to 5e-5, row 507 is 0.66 off, rows 508-510
-#   2e-2 .. 5e-3 (the four-tap convolutions), and 29 later rows up to 5e-2; the median row stays at
-#   2.9e-5. At row 507, layer visit 22, the router's 8th and 9th experts are 1.9e-7 apart (host
-#   trace, `FERRIC_INKLING2_TRACE=1`, line `ffn_moe_gap`; the next smallest gap of that row is 3.7e-4,
-#   and a row picked for comparison, 399, has none under 3.3e-4): the device's projections add in
-#   another order than the host's, the tie falls the other way, and that token takes another expert.
-#   The same mechanism as the reference against itself above, once instead of everywhere. Not a
-#   pass: the gate says FAIL on this prompt for the device path, and that is left as it is.
-#   Speed on that run (a shared machine at load 27-40 of 32 cores; prompt figures include logits for
-#   every row), host -> device: prompt 5.9 / 9.0 / 12.5 / 11.6 -> 16.1 / 36.8 / 46.4 / 46.9 ids/s;
-#   greedy decode 2.1-3.1 -> 3.4-5.2 tokens/s (a quieter run the same day: host 2.6-3.2). A decoded
-#   token on the device (FERRIC_INKLING2_PROF=1): projections 31-50 ms and output projection 24-41 ms
-#   (48 round trips each), experts 102-119 ms (48 round trips), head 6 ms, host 16-78 ms. It is bound
-#   by 144 round trips to the device per token, not by arithmetic: the same experts cost 8 ms per id
-#   in a 443-id prefill.
+#     12 ids    2.2e-5 / 1.4e-5 / 43 of 43     / 32 of 32
+#     54 ids    1.8e-5 / 1.2e-5 / 85 of 85     / 32 of 32
+#     443 ids   1.1e-4 / 1.6e-5 / 474 of 474   / 32 of 32
+#     1255 ids  9.9e-4 / 2.0e-5 / 1286 of 1286 / 32 of 32
+#   Those are the free-running figures AND the ones with the reference's routing imposed: none of the
+#   90,624 routing decisions differs, and then the two runs are the same bytes (which the gate checks).
+#   Selection scores: median difference 1.6e-7 .. 2.4e-7, 99.9% 8.0e-7 .. 2.2e-5, largest 1.3e-4.
+#   device vs host: 2.9e-5 / 1.7e-5 / 6.3e-5 / 9.1e-4. Decode-by-one and chunks of 37 vs one prefill: 0.
+#
+#   ⚠ 9.9e-4 AGAINST A BOUND OF 1e-3 IS NOT A MARGIN. It is row 989. The model magnifies rounding from
+#   ~1e-7 in the first visits to 1e-4 in the scores at a handful of positions of that prompt (989, 1062,
+#   880, 1084), the same ones for any two implementations (rank correlation 0.84 between the noise of
+#   device vs reference and of host vs reference). The host path rebuilt with every sum and function in
+#   f64 says how far each run is from exact over the first 1000 rows, mean row / row 989:
+#     device 1.27e-5 / 5.6e-4    reference 1.38e-5 / 4.3e-4 (2.4e-4 with its routing recorded)
+#     host 1.53e-5 / 3.7e-4      and the reference differs from its own recorded run by 3.8e-4 at row 880.
+#   The device's error at 989 is an ordinary error in every single visit (2.0e-7 on the f64 run's
+#   inputs; the host's is 2.5e-7) and it has the other sign than the reference's. So a rebuild that adds
+#   in another order can land on either side of the bound there, and two did on the same day:
+#     - one missed by 1.07e-3 on two rows, no routing decision different (exit 1);
+#     - one sent position 932, visit 43 to expert 34 instead of 76: margin 1.3e-7, with 3.0e-7 of noise in
+#       that decision's scores. Free-running 151 of 1286 rows were over the bound (1.0 at worst); with the
+#       routing imposed the worst was 3.5e-4 (exit 3).
+#   What moved the first of them was accuracy, not the bound: the GPU's own exp and tanh are off by up to
+#   dozens of units in the last place (tanh near 0 by thousands), and the kernels now carry their own.
+#
+#   Speed, one GPU hold on a shared machine, the commit before this work -> after:
+#     (load 6 of 32 cores; prompt figures include logits for every row)
+#                        12 ids         54 ids         443 ids        1255 ids
+#     prompt, ids/s      24.8 -> 71.7   44.7 -> 298    56.5 -> 373    57.3 -> 352
+#     decode, tokens/s   6.9 -> 63.2    6.7 -> 62.1    6.2 -> 59.6    5.8 -> 57.4
+#     8 sequences together, tokens/s over all: 26.7 -> 116 (examples/inkling2_batched_decode.rs)
+#   A decoded token is one round trip (144 before) and 685 to 733 dispatches: 16 ms of device time, of which
+#   the experts take 6, the projections 2.5, attention 1.3 and the head 0.8 (FERRIC_INKLING2_PROF=2).
 #   The reference against itself, same file, same ids (max |d| / mean / argmax):
 #     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
 #     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286
@@ -83,7 +109,8 @@
 # OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from
 # INKLING2_TRACE with no device, host kernels only), GPU_LOCK (default ~/.local/bin/gpu-lock when
 # it exists: the ref phase runs under it), GPU_LANE (default kiln-intelligence), INKLING2_TRACE,
-# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3), DEC_TOL (default 1e-6), PROMPTS (default
+# FERRIC_BIN (a built inkling2_logits), TOL (default 1e-3), DEC_TOL (default 1e-6), SCORE_TOL (default
+# 1e-5, in selection scores: sigmoid + bias), PROMPTS (default
 # all four), FERRIC_INKLING2_HOST (1 = the ferric phase on the host), FERRIC_INKLING2_PROF (1 = where
 # the time went, in <prompt>.fer.err).
 set -u -o pipefail
@@ -121,6 +148,8 @@ ids_of() { # reference tokenization, cached
     | tail -1 | tr -d '[] ' > "$OUT/$1.ids"
   cat "$OUT/$1.ids"
 }
+# The routing imposed on ferric: the reference's when it was recorded, else the host path's, else none.
+routes_of() { if [ -s "$OUT/$1.ref.rt" ]; then echo "$OUT/$1.ref.rt"; elif [ -s "$OUT/$1.host.rt" ]; then echo "$OUT/$1.host.rt"; fi; }
 genline() { grep '^gen=' "$1" 2>/dev/null | tail -1 | cut -d= -f2; }
 
 for ph in $PHASES; do case "$ph" in
@@ -142,6 +171,16 @@ for p in $PROMPTS; do
   "$REFTOOL" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.refnf.bin" --gen $GEN $REFARGS --noflash > "$OUT/\$p.refnf.out" 2> "$OUT/\$p.refnf.err" || echo "reference (noflash) failed on \$p"
 done
 EOS
+  # The same run once more with every routing decision recorded: what the arithmetic comparison imposes on
+  # ferric. Reading the scores back splits the reference's graph, so fewer of its operations are fused and
+  # its logits move a little (the report prints how much); this run's own logits go with its routing.
+  if [ "${REF_HOST_ONLY:-0}" != 1 ] && [ -x "${INKLING2_TRACE:-}" ]; then
+    cat >> "$OUT/ref.sh" <<EOS
+for p in $PROMPTS; do
+  "$INKLING2_TRACE" "$M" "\$(cat "$OUT/\$p.ids")" "$OUT/\$p.refrt.bin" --gen $GEN $REFARGS --router "$OUT/\$p.ref.rt" > "$OUT/\$p.refrt.out" 2> "$OUT/\$p.refrt.err" || echo "reference (routing recorded) failed on \$p"
+done
+EOS
+  fi
   if [ -n "$GPU_LOCK" ] && [ -x "$GPU_LOCK" ]; then
     "$GPU_LOCK" run --lane "${GPU_LANE:-kiln-intelligence}" --job inkling2-ref -- bash "$OUT/ref.sh"
   else
@@ -156,53 +195,86 @@ ferric|host)
   fi
   for p in $PROMPTS; do ids_of "$p" > /dev/null; done
   if [ "$ph" = host ]; then
-    # The same ids with every multiply on the host: what the device path is measured against.
-    for p in $PROMPTS; do
-      FERRIC_INKLING2_HOST=1 "$BIN" "$M" "$(cat "$OUT/$p.ids")" "$OUT/$p.host.bin" --gen "$GEN" > "$OUT/$p.host.out" 2> "$OUT/$p.host.err" || { echo "ferric (host) failed on $p"; tail -3 "$OUT/$p.host.err"; }
-      echo "host   $p: $(grep -E '^(loaded|prompt|decode)' "$OUT/$p.host.err" | tr '\n' ' ')"
-    done
+    # The same ids with the whole forward pass on the host, its routing recorded.
+    for p in $PROMPTS; do echo "$OUT/$p.host $OUT/$p.ids --gen $GEN --record $OUT/$p.host.rt"; done > "$OUT/host.jobs"
+    FERRIC_INKLING2_HOST=1 "$BIN" "$M" --jobs "$OUT/host.jobs" 2> "$OUT/host.log" || { echo "ferric (host) failed"; tail -3 "$OUT/host.log"; }
+    for p in $PROMPTS; do echo "host   $p: $(grep -E '^(loaded|prompt:|decode:)' "$OUT/$p.host.err" | tr '\n' ' ')"; done
     continue
   fi
-  cat > "$OUT/fer.sh" <<EOS
-set -u
-for p in $PROMPTS; do
-  ids="\$(cat "$OUT/\$p.ids")"
-  "$BIN" "$M" "\$ids" "$OUT/\$p.fer.bin" --gen $GEN > "$OUT/\$p.fer.out" 2> "$OUT/\$p.fer.err" || { echo "ferric failed on \$p"; tail -3 "$OUT/\$p.fer.err"; }
-  "$BIN" "$M" "\$ids" "$OUT/\$p.dec.bin" --chunk 1 > "$OUT/\$p.dec.out" 2> "$OUT/\$p.dec.err" || echo "ferric decode-by-one failed on \$p"
-  # and in uneven chunks, so a chunk boundary falls inside the conv history and the window
-  "$BIN" "$M" "\$ids" "$OUT/\$p.chk.bin" --chunk 37 > "$OUT/\$p.chk.out" 2> "$OUT/\$p.chk.err" || echo "ferric chunked failed on \$p"
-  echo "ferric \$p: \$(grep -E '^(loaded|prompt|decode)' "$OUT/\$p.fer.err" | tr '\n' ' ') | by one: \$(grep '^prompt' "$OUT/\$p.dec.err")"
-done
-EOS
+  # One load of the model for every case.
+  for p in $PROMPTS; do
+    rm -f "${OUT:?}/${p:?}.imp.bin"
+    echo "$OUT/$p.fer $OUT/$p.ids --gen $GEN"
+    echo "$OUT/$p.dec $OUT/$p.ids --chunk 1"
+    # and in uneven chunks, so a chunk boundary falls inside the conv history and the window
+    echo "$OUT/$p.chk $OUT/$p.ids --chunk 37"
+    # once more with the routing recorded (which reads back every layer visit, so it is not the timed run)
+    echo "$OUT/$p.rec $OUT/$p.ids --gen $GEN --record $OUT/$p.fer.rt"
+    from="$(routes_of "$p")"
+    [ -z "$from" ] || echo "$OUT/$p.imp $OUT/$p.ids --gen $GEN --impose $from --record $OUT/$p.imp.rt"
+  done > "$OUT/fer.jobs"
   # The device path opens the GPU; FERRIC_INKLING2_HOST=1 does not.
   if [ "${FERRIC_INKLING2_HOST:-0}" != 1 ] && [ -n "$GPU_LOCK" ] && [ -x "$GPU_LOCK" ]; then
-    "$GPU_LOCK" run --lane "${GPU_LANE:-kiln-intelligence}" --job inkling2-ferric -- bash "$OUT/fer.sh"
+    "$GPU_LOCK" run --lane "${GPU_LANE:-kiln-intelligence}" --job inkling2-ferric -- "$BIN" "$M" --jobs "$OUT/fer.jobs" 2> "$OUT/fer.log"
   else
-    bash "$OUT/fer.sh"
-  fi
+    "$BIN" "$M" --jobs "$OUT/fer.jobs" 2> "$OUT/fer.log"
+  fi || { echo "ferric failed"; tail -3 "$OUT/fer.log"; }
+  for p in $PROMPTS; do echo "ferric $p: $(grep -E '^(loaded|prompt|decode)' "$OUT/$p.fer.err" | tr '\n' ' ') | by one: $(grep '^prompt:' "$OUT/$p.dec.err")"; done
   ;;
 report)
-  FAILED=0; TOL="${TOL:-1e-3}"; DEC_TOL="${DEC_TOL:-1e-6}"
+  FAILED=0; FREE=""; TOL="${TOL:-1e-3}"; DEC_TOL="${DEC_TOL:-1e-6}"; SCORE_TOL="${SCORE_TOL:-1e-5}"
+  cmpl() { python3 "$CMP" "$@"; }
+  # positions both runs fed the same token at: the prompt, then the greedy ids while they agree
+  upto() { python3 -c 'import sys
+a,b=sys.argv[1].split(","),sys.argv[2].split(",")
+print(int(sys.argv[3])+next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b))-1))' "$1" "$2" "$3"; }
+  RT() { python3 "$ROOT/scripts/qwen4exp_router.py" "$@" --k 8 --experts 128 --what "selection score" --limit "$SCORE_TOL" --list 12; }
   for p in $PROMPTS; do
     n="$(tr ',' '\n' < "$OUT/$p.ids" | wc -l | tr -d ' ')"
     nv="$(grep -o 'n_vocab=[0-9]*' "$OUT/$p.fer.out" | cut -d= -f2)"
     echo "== $p: $n ids"
     gf="$(genline "$OUT/$p.fer.out")"; gr="$(genline "$OUT/$p.ref.out")"; gn="$(genline "$OUT/$p.refnf.out")"
-    if [ -s "$OUT/$p.ref.bin" ]; then
-      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gf" --gen-b "$gr" --rows "$OUT/$p.rows.tsv" --tol "$TOL" || FAILED=1
-      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.refnf.bin" "$nv" "  ferric vs reference --noflash" --prompt "$n" --gen-a "$gf" --gen-b "$gn" --tol "$TOL" || FAILED=1
-      python3 "$CMP" "$OUT/$p.ref.bin" "$OUT/$p.refnf.bin" "$nv" "  reference vs its --noflash   " --prompt "$n" --gen-a "$gr" --gen-b "$gn"
-    else
-      echo "  FAIL: no reference output for $p (run the ref phase)"; FAILED=1
-    fi
+    if [ ! -s "$OUT/$p.ref.bin" ]; then echo "  FAIL: no reference output for $p (run the ref phase)"; FAILED=1; continue; fi
+    echo " ferric routing for itself:"
+    cmpl "$OUT/$p.fer.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gf" --gen-b "$gr" --rows "$OUT/$p.rows.tsv" --tol "$TOL" || FREE="$FREE $p"
+    cmpl "$OUT/$p.fer.bin" "$OUT/$p.refnf.bin" "$nv" "  ferric vs reference --noflash" --prompt "$n" --gen-a "$gf" --gen-b "$gn" --tol "$TOL" || FREE="$FREE $p"
     if [ -s "$OUT/$p.host.bin" ]; then
-      python3 "$CMP" "$OUT/$p.fer.bin" "$OUT/$p.host.bin" "$nv" "  device vs host               " --prompt "$n" --gen-a "$gf" --gen-b "$(genline "$OUT/$p.host.out")" --tol "$TOL" || FAILED=1
+      cmpl "$OUT/$p.fer.bin" "$OUT/$p.host.bin" "$nv" "  device vs host               " --prompt "$n" --gen-a "$gf" --gen-b "$(genline "$OUT/$p.host.out")" --tol "$TOL" || FREE="$FREE $p"
     fi
-    python3 "$CMP" "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol "$DEC_TOL" | sed "s/ (row counts differ[^)]*)//" || FAILED=1
-    python3 "$CMP" "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol "$DEC_TOL" | sed "s/ (row counts differ[^)]*)//" || FAILED=1
+    cmpl "$OUT/$p.dec.bin" "$OUT/$p.fer.bin" "$nv" "  decode-by-one vs prefill     " --tol "$DEC_TOL" > "$OUT/$p.a" || FAILED=1; sed "s/ (row counts differ[^)]*)//" "$OUT/$p.a"
+    cmpl "$OUT/$p.chk.bin" "$OUT/$p.fer.bin" "$nv" "  chunks of 37 vs prefill      " --tol "$DEC_TOL" > "$OUT/$p.a" || FAILED=1; sed "s/ (row counts differ[^)]*)//" "$OUT/$p.a"
+    cmp "$OUT/$p.rec.bin" "$OUT/$p.fer.bin" || { echo "  FAIL: recording the routing changed ferric's logits"; FAILED=1; }
+    from="$(routes_of "$p")"
+    if [ -z "$from" ] || [ ! -s "$OUT/$p.imp.bin" ]; then
+      echo "  FAIL: no routing was recorded to impose (INKLING2_TRACE in the ref phase, or the host phase)"; FAILED=1
+    else
+      case "$from" in *.ref.rt) who=reference; gw="$gr" ;; *) who="host path"; gw="$(genline "$OUT/$p.host.out")" ;; esac
+      gi="$(genline "$OUT/$p.imp.out")"
+      echo " the $who's routing imposed on ferric:"
+      cmpl "$OUT/$p.imp.bin" "$OUT/$p.ref.bin" "$nv" "  ferric vs reference          " --prompt "$n" --gen-a "$gi" --gen-b "$gr" --tol "$TOL" || FAILED=1
+      if [ -s "$OUT/$p.refrt.bin" ]; then
+        gq="$(genline "$OUT/$p.refrt.out")"
+        cmpl "$OUT/$p.imp.bin" "$OUT/$p.refrt.bin" "$nv" "  ferric vs the recorded run   " --prompt "$n" --gen-a "$gi" --gen-b "$gq" --tol "$TOL" || FAILED=1
+      fi
+      RT "$OUT/$p.imp.rt" "$from" --imposed --upto "$(upto "$gi" "$gw" "$n")" --label "  what ferric would have chosen on the $who's state" > "$OUT/$p.a" || FAILED=1; cat "$OUT/$p.a"
+      # A choice ferric makes anyway is not touched by imposing it, so without a difference the two runs are one.
+      if grep -q ' 0 differ ' "$OUT/$p.a"; then
+        cmp "$OUT/$p.imp.bin" "$OUT/$p.fer.bin" && echo "  no choice differs, and the run with the routing imposed is the free-running one byte for byte" || { echo "  FAIL: imposing choices ferric makes anyway changed its logits"; FAILED=1; }
+      fi
+      echo " ferric's own routing against the $who's:"
+      RT "$OUT/$p.fer.rt" "$from" --upto "$(upto "$gf" "$gw" "$n")" --label "  free-running" || FAILED=1
+    fi
+    echo " the reference against itself:"
+    [ ! -s "$OUT/$p.refrt.bin" ] || cmpl "$OUT/$p.ref.bin" "$OUT/$p.refrt.bin" "$nv" "  reference vs its recorded run" --prompt "$n" --gen-a "$gr" --gen-b "$(genline "$OUT/$p.refrt.out")"
+    cmpl "$OUT/$p.ref.bin" "$OUT/$p.refnf.bin" "$nv" "  reference vs its --noflash   " --prompt "$n" --gen-a "$gr" --gen-b "$gn"
   done
-  if [ "$FAILED" = 0 ]; then echo "PASS: ferric matches the reference within $TOL on every row, argmax and greedy ids identical; decode-by-one equals prefill"
-  else echo "FAIL (see above)"; exit 1; fi
+  FREE="$(printf '%s\n' $FREE | sort -u | tr '\n' ' ')"
+  if [ "$FAILED" != 0 ]; then echo "FAIL (see above)"; exit 1; fi
+  echo "PASS with the routing imposed: every row within $TOL of the reference, argmax and greedy ids identical; every expert choice ferric makes differently is a near-tie (margin <= $SCORE_TOL); decode-by-one equals prefill"
+  if [ -n "${FREE// /}" ]; then
+    echo "NOT A PASS free-running: routing for itself, ferric is NOT within $TOL of the reference on: $FREE(the rows are counted above; a near-tie went the other way there)"; exit 3
+  fi
+  echo "PASS free-running: the same bound holds on every prompt with ferric choosing its own experts"
   ;;
 blocks)
   T="${INKLING2_TRACE:-}"

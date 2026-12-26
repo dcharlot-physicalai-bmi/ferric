@@ -7,6 +7,7 @@
 //
 //   inkling2_trace model ids out.bin [--gen N] [--ngl N] [--nooffload] [--noflash] [--threads N]
 //                  [--trace prefix,prefix,...] [--dump] [--whole] [--traceall N] [--pos P]
+//                  [--ubatch N] [--router FILE]
 //
 //   --nooffload   no device at all: every op runs in ggml's host kernels (nothing is created on a GPU)
 //   --noflash     the mul_mat + soft_max attention path instead of the flash kernel (whose K.Q dot
@@ -17,6 +18,14 @@
 //   --traceall N  print the first N nodes with their op and sources (to read the graph)
 //   --pos P       feed the ids at positions P.. instead of 0.. (an empty cache; reaches the
 //                 log-scaled positions past attention.log_scale_floor without a long prompt)
+//   --ubatch N    the micro-batch (default: the whole prompt); 16 keeps the GPU kernels on f32
+//                 activations, see scripts/inkling2_vs_reference.sh
+//   --router FILE record every routing decision instead of tracing: one binary record per layer
+//                 visit and position, all little-endian: visit (u32, in the order the visits run,
+//                 not the cache slot), position (u32), the experts taken (u32 each) and the
+//                 selection score of every expert (f32 each: sigmoid(logit) + bias, what the top-k
+//                 ranks). The layout of ferric's FERRIC_INKLING2_ROUTER; scripts/qwen4exp_router.py
+//                 compares two such files and FERRIC_INKLING2_ROUTES_FROM imposes one
 //
 // Build (macOS, next to a llama.cpp build tree B of source tree S):
 //   c++ -O2 -std=c++17 -I$S/include -I$S/ggml/include inkling2_trace.cpp $(find $B -name '*.a') $(find $B -name '*.a') \
@@ -33,7 +42,42 @@
 
 static std::vector<std::string> g_pref;
 static int g_all = 0, g_seen = 0; static bool g_whole = false, g_dump = false;
+// --router: the visit a decision belongs to is counted, because the cache slots do not run in order
+// (the core's later passes own the slots past the physical layers, the coda runs last). Slot 0 opens
+// an evaluation, and an evaluation holds consecutive positions of one sequence.
+static FILE * g_router = nullptr;
+static int g_visit = -1, g_base = 0, g_t = 0;
+static std::vector<float> g_scores;
+static std::string g_scores_of;
+static bool on_router(struct ggml_tensor * t, bool ask) {
+    if (!strncmp(t->name, "ffn_moe_probs_biased-", 21) && t->type == GGML_TYPE_F32) {
+        if (ask) return true;
+        g_scores.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, g_scores.data(), 0, ggml_nbytes(t));
+        g_scores_of = t->name + 21;
+        return true;
+    }
+    if (strncmp(t->name, "ffn_moe_topk-", 13) || t->type != GGML_TYPE_I32) return false;
+    if (ask) return true;
+    const int slot = atoi(t->name + 13), k = (int) t->ne[0], T = (int) t->ne[1];
+    if (slot == 0) { g_base += g_t; g_visit = -1; }
+    g_visit++;
+    g_t = T;
+    const int ne = T > 0 ? (int) (g_scores.size() / T) : 0;
+    if (g_scores_of != t->name + 13 || (size_t) ne * T != g_scores.size() || ne < k) { fprintf(stderr, "--router: no selection scores for %s\n", t->name); exit(6); }
+    std::vector<int32_t> ids(k);
+    for (int c = 0; c < T; c++) {
+        // the top-k is a view of the full argsort: k ids at the head of each column of n_expert
+        ggml_backend_tensor_get(t, ids.data(), (size_t) c * t->nb[1], (size_t) k * sizeof(int32_t));
+        const uint32_t head[2] = { (uint32_t) g_visit, (uint32_t) (g_base + c) };
+        fwrite(head, sizeof(uint32_t), 2, g_router);
+        fwrite(ids.data(), sizeof(int32_t), k, g_router);
+        fwrite(g_scores.data() + (size_t) c * ne, sizeof(float), ne, g_router);
+    }
+    return true;
+}
 static bool cb(struct ggml_tensor * t, bool ask, void *) {
+    if (g_router) return on_router(t, ask);
     bool hit = false;
     for (auto & p : g_pref) if (!strncmp(t->name, p.c_str(), p.size())) { hit = true; break; }
     if (g_all > 0) { if (ask) { hit = g_seen < g_all; g_seen++; return hit; } hit = true; }
@@ -68,12 +112,14 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> ids;
     { std::string s = argv[2]; size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); ids.push_back(atoi(s.substr(p, q - p).c_str())); p = q + 1; } }
     const char * out = argv[3];
-    int gen = 0, ngl = 0, threads = 0, pos0 = 0; bool offload = true, noflash = false;
+    int gen = 0, ngl = 0, threads = 0, pos0 = 0, ub = 0; bool offload = true, noflash = false;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--gen")) gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ngl")) ngl = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pos")) pos0 = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ubatch")) ub = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--router")) { g_router = fopen(argv[++i], "wb"); if (!g_router) return 7; }
         else if (!strcmp(argv[i], "--nooffload")) offload = false;
         else if (!strcmp(argv[i], "--whole")) g_whole = true;
         else if (!strcmp(argv[i], "--dump")) g_dump = true;
@@ -94,12 +140,14 @@ int main(int argc, char ** argv) {
     const int n = (int) ids.size();
     cp.n_ctx = 4096;
     cp.n_batch = cp.n_ubatch = n < 512 ? 512 : n;
+    if (ub > 0) cp.n_ubatch = ub;
     cp.n_seq_max = 1;
     cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32;
     cp.op_offload = offload;
     if (noflash) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     if (threads > 0) { cp.n_threads = threads; cp.n_threads_batch = threads; }
-    if (!g_pref.empty() || g_all > 0) { cp.cb_eval = cb; cp.cb_eval_user_data = nullptr; }
+    g_base = pos0;
+    if (!g_pref.empty() || g_all > 0 || g_router) { cp.cb_eval = cb; cp.cb_eval_user_data = nullptr; }
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) return 3;
     llama_batch b = llama_batch_init(n, 0, 1);
@@ -122,7 +170,12 @@ int main(int argc, char ** argv) {
         llama_batch_free(one);
     }
     fclose(f);
+    if (g_router) fclose(g_router);
     printf("n_vocab=%d n=%d\n", nv, n);
     if (gen) { printf("gen="); for (size_t i = 0; i < outids.size(); i++) printf("%s%d", i ? "," : "", outids[i]); printf("\n"); }
+    // the Metal device refuses to be torn down at exit while a context still holds buffers on it
+    llama_batch_free(b);
+    llama_free(ctx);
+    llama_model_free(model);
     return 0;
 }

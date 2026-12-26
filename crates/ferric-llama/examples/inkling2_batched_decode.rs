@@ -16,10 +16,12 @@
 //!   two sequences have the SAME length and different text, so only their own state tells them apart;
 //! - the logits row, not only its argmax.
 //!
-//! The weight multiplies run on the device unless `FERRIC_INKLING2_HOST=1`. On the host a row's
-//! arithmetic does not depend on the rows beside it, so the difference must be exactly 0; on the
-//! device a `[N, d]` multiply may add in another order than a `[1, d]` one, so the bound is 1e-3 on
-//! logits of magnitude ~30 (the bound the reference comparison uses), with the measured value printed.
+//! The forward pass runs on the device unless `FERRIC_INKLING2_HOST=1`. On the host a row's arithmetic does
+//! not depend on the rows beside it, so the difference must be exactly 0. The device's kernels keep the same
+//! rule, and 0 is what they give for a file whose projections are Q8_0; other types go through the generic
+//! packed multiplies, where a `[N, d]` multiply may add in another order than a `[1, d]` one, so the bound
+//! there is 1e-3 on logits of magnitude ~30 (the bound the reference comparison uses). The measured value is
+//! printed.
 use ferric_gguf::{GgufFile, Meta};
 use ferric_llama::inkling2::{Cache, Inkling2};
 use std::sync::Arc;

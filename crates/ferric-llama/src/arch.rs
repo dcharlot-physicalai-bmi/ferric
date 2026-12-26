@@ -585,29 +585,33 @@ pub const REGISTRY: &[Arch] = &[
                   loop controllers, so 48 layer visits each with its own KV and conv state): \
                   relative-position attention with a per-query sink, short convolutions on K, V and \
                   both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale. \
-                  THE WEIGHT MULTIPLIES RUN ON THE DEVICE (packed Q8_0 projections and head; the \
-                  experts as NVFP4, Q5_K and Q8_0 slabs, two dispatches per layer visit); the \
-                  attention, convolutions, depth mixing, loop controllers and router stay on the \
-                  host, so a layer visit is three round trips. FERRIC_INKLING2_HOST=1 computes \
-                  everything on the host (the path first verified). Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own \
-                  code) on Inkling-2-Mini-UD-Q4_K_M, 2026-12-25, scripts/inkling2_vs_reference.sh. \
-                  Against its GPU kernels at micro-batch 16 (the reference path that keeps \
-                  activations in f32, as ferric does), every row of 12 / 54 / 443 / 1255 ids plus 31 \
-                  greedy steps each (1255 is past the 1024 window): max |logit difference| 2.5e-5 / \
-                  2.1e-5 / 9.3e-5 / 3.8e-4 of ~29.9, the same argmax on all 1888 rows, all four \
-                  32-id greedy continuations identical. Decode-by-one and chunked feeding equal one \
-                  prefill bit for bit. Those figures are the HOST path. THE DEVICE PATH, 2026-12-26, \
-                  same prompts: 7.7e-5 / 3.2e-5 / 1.3e-4 against the reference on the first three, \
-                  the same argmax on all 1888 rows and all four greedy continuations identical, \
-                  decode-by-one and chunked equal to one prefill bit for bit; but on the 1255-id \
-                  prompt 31 rows exceed the 1e-3 bound (row 507: 0.66, then its neighbours; median \
-                  row 2.9e-5), because at that token one layer visit's 8th and 9th experts are \
-                  1.9e-7 apart and the device's order of additions takes the other one. So the \
-                  device path does NOT pass the gate on that prompt; the host path does. Speed, a \
-                  shared M3 Ultra under load, host -> device: prompt 12 -> 46 ids/s, greedy decode \
-                  2-3 -> 3.4-5.2 tokens/s; decode is bound by 144 device round trips per token. \
+                  THE WHOLE FORWARD PASS RUNS ON THE DEVICE since 2026-12-26 (inkling2_dev.rs, kernels \
+                  in ferric-tensor ink2.rs): a decoded token is one readback, its logits. \
+                  FERRIC_INKLING2_HOST=1 computes everything on the host (the path first verified). \
+                  Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own code) on \
+                  Inkling-2-Mini-UD-Q4_K_M, scripts/inkling2_vs_reference.sh, against its GPU kernels at \
+                  micro-batch 16 (the reference path that keeps activations in f32, as ferric does), \
+                  every row of 12 / 54 / 443 / 1255 ids plus 31 greedy steps each (1255 is past the 1024 \
+                  window). DEVICE PATH, choosing its own experts: max |logit difference| 2.2e-5 / 1.8e-5 \
+                  / 1.1e-4 / 9.9e-4 of ~29.9, the same argmax on all 1888 rows, all four 32-id greedy \
+                  continuations identical, none of 90,624 routing decisions different, decode-by-one \
+                  and pieces of 37 equal to one prefill bit for bit. HOST PATH: 2.5e-5 / 2.1e-5 / 9.3e-5 \
+                  / 3.8e-4. ⚠ THE LAST FIGURE IS WITHIN 1% OF THE 1e-3 BOUND AND THAT IS LUCK EITHER WAY: \
+                  at a few positions of the long prompt (989, 1062, 880) the model magnifies rounding \
+                  thousands of times; at 989 every implementation is 2e-4 to 6e-4 from an f64 run (the \
+                  device 5.6e-4, the reference 4.3e-4 the other way), and two builds of the device path \
+                  the same day, right in every other respect, missed: one by 1.07e-3 there, one by \
+                  sending position 932 to another expert on a 1.3e-7 tie (151 rows over the bound; \
+                  within 3.5e-4 with the reference's routing imposed). So the gate asks both questions \
+                  apart, arithmetic with the routing imposed and the free-running pass, and says which \
+                  one fails. Against the f64 run the device is the closest of the three (mean row \
+                  1.27e-5; reference 1.38e-5, host path 1.53e-5). Speed, a shared M3 Ultra, before -> \
+                  after in one GPU hold at load 6: greedy decode 6.9 / 6.7 / 6.2 / 5.8 -> 63 / 62 / 60 / 57 \
+                  tokens/s after 12 / 54 / 443 / 1255 ids (144 round trips a token -> 1), prompts 25 / \
+                  45 / 57 / 57 -> 72 / 298 / 373 / 352 ids/s with logits for every row, 8 sequences \
+                  together 27 -> 116 tokens/s. \
                   Batched decode (forward_batch): token ids and logits identical to each sequence \
-                  alone at n = 2/3/4/8, 22.7 tokens/s over 8 sequences \
+                  alone, bit for bit, at n = 2/3/4/8 \
                   (examples/inkling2_batched_decode.rs). ⚠ Do NOT expect that against the reference's other paths: its \
                   host kernels round activations to 8-bit blocks and its large-batch GPU kernels \
                   round too, and this model amplifies it; the reference then differs from ITSELF by \
@@ -617,10 +621,7 @@ pub const REGISTRY: &[Arch] = &[
                   the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
                   pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
                   22/22 multi-script strings; ferric-serve renders the file's template and answers \
-                  \"Paris\" with the thinking block split off. Not done: the family's own operators \
-                  on the device (attention, convolutions, mixing: what would end the round trips), \
-                  batched decode switched on in ferric-serve, tool-call parsing of the block \
-                  format, the vision projector, DSpark draft heads, loop.varying, positions past \
+                  \"Paris\" with the thinking block split off. Not done here: DSpark draft heads, loop.varying, positions past \
                   8192 free-running (checked block by block only)" },
 
     // ---- safetensors-only ----------------------------------------------------------------

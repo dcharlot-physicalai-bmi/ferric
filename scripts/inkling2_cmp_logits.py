@@ -57,7 +57,7 @@ if rows:
 tol = opt("--tol")
 if tol is not None:
     bad = []
-    if d.max() > float(tol): bad.append(f"max|d| {d.max():.3e} > {tol}")
+    if d.max() > float(tol): bad.append(f"max|d| {d.max():.3e} > {tol} ({(d > float(tol)).sum()} of {n} rows are over it; the median row is at {np.median(d):.1e})")
     if am.sum() != n: bad.append(f"argmax differs on {n - am.sum()} rows")
     if (ga or gb) and not (same == len(ga) == len(gb)): bad.append("greedy continuations differ")
     if bad:
