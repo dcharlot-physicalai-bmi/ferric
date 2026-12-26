@@ -294,10 +294,10 @@ fn f(v: f32) -> String {
 fn split(n: usize, want: usize) -> usize {
     (1..=n.min(64)).filter(|p| n.is_multiple_of(*p)).min_by_key(|p| (p.abs_diff(want), n - p)).unwrap_or(1)
 }
-/// Tuning: `FERRIC_INK2_LANES=situ,down,proj,wo,flat_from,group_from`.
-fn lanes(i: usize, default: usize) -> usize {
-    std::env::var("FERRIC_INK2_LANES").ok().and_then(|v| v.split(',').nth(i).and_then(|x| x.parse().ok())).unwrap_or(default)
-}
+/// Lanes a gate|up and a down row are split over, before [`split`] fits them to the block count. Measured on an
+/// M3 Ultra at one row: 4 to 18 lanes are within 15% of each other, one lane is three to five times slower.
+const SITU_LANES: usize = 9;
+const DOWN_LANES: usize = 6;
 
 impl Kernels {
     /// The constants every kernel shares.
@@ -354,13 +354,13 @@ impl Kernels {
         let q8 = ("vec4<f32>", ROWDOT_Q8.to_string(), 32);
         let q5k = ("vec4<f32>", format!("{Q4_K_HELPERS}{}", ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER)), 256);
         let situ = |(x, dot, blk): &(&str, String, usize)| {
-            let parts = split(c.d / blk, lanes(0, 9));
+            let parts = split(c.d / blk, SITU_LANES);
             format!("{h}{}", SITU_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__BETA__", &f(c.situ_beta))
                 .replace("__LB__", &f(c.situ_linear_beta)).replace("__PARTS__", &parts.to_string()).replace("__OPW__", &(64 / parts).to_string())
                 .replace("__LANES__", &(64 / parts * parts).to_string()))
         };
         let down = |(x, dot, blk): &(&str, String, usize)| {
-            let parts = split(c.ff / blk, lanes(1, 6)).min(256 / c.n_used);
+            let parts = split(c.ff / blk, DOWN_LANES).min(256 / c.n_used);
             format!("{h}{}", DOWN_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__PARTS__", &parts.to_string())
                 .replace("__LANES__", &(parts * c.n_used).to_string()))
         };
@@ -376,7 +376,7 @@ impl Kernels {
             ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(ATT_WGSL, false)), ("ink2.att_f", att(ATT_WGSL, true)),
             ("ink2.join_w", att(ATT_JOIN_WGSL, false)), ("ink2.join_f", att(ATT_JOIN_WGSL, true)),
             ("ink2.pick", pick), ("ink2.group", format!("{h}{}", GROUP_WGSL.replace("__NEN__", &c.n_expert.to_string()))),
-            ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, lanes(0, 9))), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, lanes(1, 6))),
+            ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, SITU_LANES)), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, DOWN_LANES)),
             ("ink2.sum", format!("{h}{SUM_WGSL}")),
             ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
             ("ink2.cap", format!("{ACCURATE_WGSL}{CAP_WGSL}").replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
@@ -429,12 +429,6 @@ impl Kernels {
         self.k_cap.go(ctx, bg, (wg.min(CAP_ROW), wg.div_ceil(CAP_ROW), 1));
     }
 
-    /// Workgroups of a gate|up dispatch over `t` rows, and of a down dispatch.
-    pub fn situ_groups(&self, w: SlabRef, t: usize) -> (usize, usize, usize) {
-        let blk = match w { SlabRef::Nvfp4(_) => 64, SlabRef::Q5K(_) => 256, SlabRef::Q8(_) => 32 };
-        (self.dims.ff.div_ceil(64 / split(self.dims.d / blk, lanes(0, 9))), self.dims.n_used, t)
-    }
-    pub fn down_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.d, t, 1) }
     /// Bind the grouped form of an expert layer, if both its slabs are NVFP4: gate|up, down.
     #[allow(clippy::too_many_arguments)]
     pub fn grouped(&self, ctx: &Context, up: SlabRef, down: SlabRef, x: &Buffer, scale: &Buffer, act: &Buffer, each: &Buffer, order: &Buffer, tiles: &Buffer)
@@ -443,32 +437,55 @@ impl Kernels {
         Some((self.situ_grouped.bind(ctx, &[x, &u.codes, &u.aux, act, order, tiles, scale]),
               self.down_grouped.bind(ctx, &[act, &d.codes, &d.aux, each, order, tiles])))
     }
-    /// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
-    pub fn group_from(&self) -> usize { lanes(5, 16) }
     /// The most groups of 8 rows of one expert that `t` rows can make.
     pub fn tiles(&self, t: usize) -> usize { let n = t * self.dims.n_used; n.min(n / 8 + self.dims.n_expert) }
     pub fn situ_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.ff.div_ceil(64), self.tiles(t), 1) }
     pub fn down_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.d.div_ceil(64), self.tiles(t), 1) }
 
     /// Bind the gate|up slab: activations of the picked experts, `[T][k][ff]`.
-    pub fn situ(&self, ctx: &Context, w: SlabRef, x: &Buffer, selw: &Buffer, scale: &Buffer, out: &Buffer) -> Slab<'_> {
-        let (k, a, b) = match w {
-            SlabRef::Nvfp4(w) => (&self.situ_nvfp4, &w.codes, &w.aux),
-            SlabRef::Q5K(w) => (&self.situ_q5k, &w.codes, &w.aux),
+    pub fn situ(&self, ctx: &Context, w: SlabRef, x: &Buffer, selw: &Buffer, scale: &Buffer, out: &Buffer) -> Slab {
+        let (form, a, b) = match w {
+            SlabRef::Nvfp4(w) => (SlabKernel::SituNvfp4, &w.codes, &w.aux),
+            SlabRef::Q5K(w) => (SlabKernel::SituQ5K, &w.codes, &w.aux),
             SlabRef::Q8(_) => unreachable!("no gate|up kernel for Q8_0 slabs"),
         };
-        Slab { k, bg: k.bind(ctx, &[x, a, b, out, selw, scale]) }
+        Slab { bg: self.slab(form).bind(ctx, &[x, a, b, out, selw, scale]), form }
     }
     /// Bind the down slab: the weighted sum over the picked experts, `[T][d]`.
-    pub fn down(&self, ctx: &Context, w: SlabRef, act: &Buffer, selw: &Buffer, out: &Buffer) -> Slab<'_> {
-        let (k, a, b) = match w {
-            SlabRef::Nvfp4(w) => (&self.down_nvfp4, &w.codes, &w.aux),
-            SlabRef::Q8(w) => (&self.down_q8, &w.codes, &w.scales),
+    pub fn down(&self, ctx: &Context, w: SlabRef, act: &Buffer, selw: &Buffer, out: &Buffer) -> Slab {
+        let (form, a, b) = match w {
+            SlabRef::Nvfp4(w) => (SlabKernel::DownNvfp4, &w.codes, &w.aux),
+            SlabRef::Q8(w) => (SlabKernel::DownQ8, &w.codes, &w.scales),
             SlabRef::Q5K(_) => unreachable!("no down kernel for Q5_K slabs"),
         };
-        Slab { k, bg: k.bind(ctx, &[act, a, b, out, selw]) }
+        Slab { bg: self.slab(form).bind(ctx, &[act, a, b, out, selw]), form }
+    }
+    fn slab(&self, form: SlabKernel) -> &Kernel {
+        match form {
+            SlabKernel::SituNvfp4 => &self.situ_nvfp4, SlabKernel::SituQ5K => &self.situ_q5k,
+            SlabKernel::DownNvfp4 => &self.down_nvfp4, SlabKernel::DownQ8 => &self.down_q8,
+        }
+    }
+    /// Run a bound slab over `t` rows.
+    pub fn slab_go(&self, ctx: &Context, s: &Slab, t: usize) {
+        let c = &self.dims;
+        let g = match s.form {
+            SlabKernel::SituNvfp4 => (c.ff.div_ceil(64 / split(c.d / 64, SITU_LANES)), c.n_used, t),
+            SlabKernel::SituQ5K => (c.ff.div_ceil(64 / split(c.d / 256, SITU_LANES)), c.n_used, t),
+            SlabKernel::DownNvfp4 | SlabKernel::DownQ8 => (c.d, t, 1),
+        };
+        self.slab(s.form).go(ctx, &s.bg, g);
     }
 }
+
+/// An expert slab in one of the block formats the slab kernels read.
+#[derive(Clone, Copy)]
+pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights) }
+
+#[derive(Clone, Copy)]
+enum SlabKernel { SituNvfp4, SituQ5K, DownNvfp4, DownQ8 }
+/// A bound expert slab.
+pub struct Slab { form: SlabKernel, bg: BindGroup }
 
 // exp, tanh and the sigmoid to about one unit in the last place. The built-in ones of a GPU may be off by four or
 // five, and this model feeds each visit's output to the next 47: with them a visit was three times as far from the
@@ -495,17 +512,11 @@ fn xsig(x: f32) -> f32 { return 1.0 / (1.0 + xexp(-x)); }
 fn xsig4(v: vec4<f32>) -> vec4<f32> { return vec4<f32>(xsig(v.x), xsig(v.y), xsig(v.z), xsig(v.w)); }
 "#;
 
-/// An expert slab in one of the block formats the slab kernels read.
-#[derive(Clone, Copy)]
-pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights) }
-
-pub struct Slab<'a> { pub k: &'a Kernel, pub bg: BindGroup }
-
 /// A bound Q8_0 multiply; see [`Kernels::q8`].
 pub struct Q8Mul { k: Q8Kernels, bg: [BindGroup; 2], groups: [usize; 2] }
 impl Q8Mul {
     pub fn go(&self, ctx: &Context, rows: usize) {
-        let f = (rows >= q8_flat_from()) as usize;
+        let f = (rows >= Q8_FLAT_FROM) as usize;
         self.k[f].go(ctx, &self.bg[f], (self.groups[f], rows.div_ceil(Q8_RB), 1));
     }
 }
@@ -1354,12 +1365,10 @@ const Q8_RB: usize = 8;
 /// device; one with many (the vocabulary head) does not. Fixed by the matrix alone, so that a row's sum is the same
 /// however many rows are computed: for many rows one thread adds up the same shares one after the other.
 fn q8_parts(rows: usize) -> usize {
-    let want = lanes(if rows > 4096 { 2 } else { 3 }, 0);
-    if want > 0 && rows < 65536 { return want; }
     (32768 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
 }
 /// Rows of x from which the flat form is used.
-fn q8_flat_from() -> usize { lanes(4, 16) }
+const Q8_FLAT_FROM: usize = 16;
 fn q8_source(rows: usize, cols: usize, flat: bool) -> String {
     let parts = q8_parts(rows);
     Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32)).replace("__PARTS__", &format!("{parts}u"))

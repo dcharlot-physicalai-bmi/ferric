@@ -57,29 +57,36 @@
 #   decode-by-one and chunks of 37 vs one prefill: 0.000e+00 on all four.
 #   (Those are the HOST path, `FERRIC_INKLING2_HOST=1 ... ferric report`, which passes the gate.)
 #
-# Measured 2026-12-26, same file and machine, the DEVICE path (the default):
+# Measured 2026-12-26, same file and machine, the DEVICE path (the default), exit status 0:
 #   device vs reference `--ngl 99 --ubatch 16`  max |d| / mean of row max |d| / argmax / greedy
-#     12 ids    7.7e-5 / 2.8e-5 / 43 of 43     / 32 of 32
-#     54 ids    3.2e-5 / 2.4e-5 / 85 of 85     / 32 of 32
-#     443 ids   1.3e-4 / 2.8e-5 / 474 of 474   / 32 of 32
-#     1255 ids  6.6e-1 / 7.4e-4 / 1286 of 1286 / 32 of 32   <- FAILS the 1e-3 bound on 31 rows
-#   device vs host: 6.9e-5 / 3.1e-5 / 1.5e-4 / 6.6e-1 (33 rows over 1e-3), argmax and greedy identical.
-#   decode-by-one and chunks of 37 vs one prefill, on the device: 0.000e+00 on all four.
-#   ⚠ The 1255-id prompt on the device: rows 0..506 agree to 5e-5, row 507 is 0.66 off, rows 508-510
-#   2e-2 .. 5e-3 (the four-tap convolutions), and 29 later rows up to 5e-2; the median row stays at
-#   2.9e-5. At row 507, layer visit 22, the router's 8th and 9th experts are 1.9e-7 apart (host
-#   trace, `FERRIC_INKLING2_TRACE=1`, line `ffn_moe_gap`; the next smallest gap of that row is 3.7e-4,
-#   and a row picked for comparison, 399, has none under 3.3e-4): the device's projections add in
-#   another order than the host's, the tie falls the other way, and that token takes another expert.
-#   The same mechanism as the reference against itself above, once instead of everywhere. Not a
-#   pass: the gate says FAIL on this prompt for the device path, and that is left as it is.
-#   Speed on that run (a shared machine at load 27-40 of 32 cores; prompt figures include logits for
-#   every row), host -> device: prompt 5.9 / 9.0 / 12.5 / 11.6 -> 16.1 / 36.8 / 46.4 / 46.9 ids/s;
-#   greedy decode 2.1-3.1 -> 3.4-5.2 tokens/s (a quieter run the same day: host 2.6-3.2). A decoded
-#   token on the device (FERRIC_INKLING2_PROF=1): projections 31-50 ms and output projection 24-41 ms
-#   (48 round trips each), experts 102-119 ms (48 round trips), head 6 ms, host 16-78 ms. It is bound
-#   by 144 round trips to the device per token, not by arithmetic: the same experts cost 8 ms per id
-#   in a 443-id prefill.
+#     12 ids    2.2e-5 / 1.4e-5 / 43 of 43     / 32 of 32
+#     54 ids    1.8e-5 / 1.2e-5 / 85 of 85     / 32 of 32
+#     443 ids   1.1e-4 / 1.6e-5 / 474 of 474   / 32 of 32
+#     1255 ids  9.9e-4 / 2.0e-5 / 1286 of 1286 / 32 of 32
+#   Those are the free-running figures AND the ones with the reference's routing imposed: none of the
+#   90,624 routing decisions differs, and then the two runs are the same bytes (which the gate checks).
+#   Selection scores: median difference 1.6e-7 .. 2.4e-7, 99.9% 8.0e-7 .. 2.2e-5, largest 1.3e-4.
+#   device vs host: 2.9e-5 / 1.7e-5 / 6.3e-5 / 9.1e-4. Decode-by-one and chunks of 37 vs one prefill: 0.
+#
+#   ⚠ 9.9e-4 AGAINST A BOUND OF 1e-3 IS NOT A MARGIN. It is row 989. The model magnifies rounding from
+#   ~1e-7 in the first visits to 1e-4 in the scores at a handful of positions of that prompt (989, 1062,
+#   880, 1084), the same ones for any two implementations (rank correlation 0.84 between the noise of
+#   device vs reference and of host vs reference). The host path rebuilt with every sum and function in
+#   f64 says how far each run is from exact over the first 1000 rows, mean row / row 989:
+#     device 1.27e-5 / 5.6e-4    reference 1.38e-5 / 4.3e-4 (2.4e-4 with its routing recorded)
+#     host 1.53e-5 / 3.7e-4      and the reference differs from its own recorded run by 3.8e-4 at row 880.
+#   The device's error at 989 is an ordinary error in every single visit (2.0e-7 on the f64 run's
+#   inputs; the host's is 2.5e-7) and it has the other sign than the reference's. So a rebuild that adds
+#   in another order can land on either side of the bound there, and two did on the same day:
+#     - one missed by 1.07e-3 on two rows, no routing decision different (exit 1);
+#     - one sent position 932, visit 43 to expert 34 instead of 76: margin 1.3e-7, with 3.0e-7 of noise in
+#       that decision's scores. Free-running 151 of 1286 rows were over the bound (1.0 at worst); with the
+#       routing imposed the worst was 3.5e-4 (exit 3).
+#   What moved the first of them was accuracy, not the bound: the GPU's own exp and tanh are off by up to
+#   dozens of units in the last place (tanh near 0 by thousands), and the kernels now carry their own.
+#
+#   Speed, one GPU hold on a shared machine, the commit before this work -> after:
+@SPEEDBLOCK@
 #   The reference against itself, same file, same ids (max |d| / mean / argmax):
 #     GPU one batch vs GPU micro-batch 16:   0 (12 ids) | 1.95 / 0.48 / 85 of 85 | 3.47 / 0.75 / 452 of 462 | 15.8 / 1.50 / 1266 of 1286
 #     host flash vs host --noflash:          1.84 / 0.70 / 22 of 23 | 2.28 / 0.85 / 83 of 85 | 5.03 / 1.30 / 420 of 443 | 15.1 / 2.09 / 1252 of 1286

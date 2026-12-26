@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
 const ROWS: usize = 256;
+/// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
+const GROUP_FROM: usize = 16;
 /// Rows apart the messages of a pass's visits are kept when all are mixed at once: the most rows for which they are.
 const MSG_ROWS: usize = 16;
 /// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`), for a step of a few rows and for a long one.
@@ -114,7 +116,7 @@ struct Visit {
     fin_par: Buffer,
     ctrl_ffn: Option<[Ctrl; 2]>,
     router: BindGroup, pick: BindGroup,
-    experts: Option<(ink2_slab::Bound, ink2_slab::Bound)>,
+    experts: Option<(ink2::Slab, ink2::Slab)>,
     /// The same for rows gathered by expert.
     grouped: Option<(BindGroup, BindGroup)>,
     /// The stream this visit reads and the one it writes.
@@ -128,19 +130,6 @@ impl Ctrl {
         k.ctrl_low.go(ctx, &self.low, (k.dims.gate_rank, self.n, t));
         k.ctrl_mix.go(ctx, &self.mix, (k.dims.d.div_ceil(64), self.n, t));
         k.norm.go(ctx, &self.norm, (self.n, t, 1));
-    }
-}
-
-/// Slab bind groups name their kernel by which field of [`Kernels`] it is, so a visit can own them.
-mod ink2_slab {
-    use super::*;
-    pub struct Bound { pub bg: BindGroup, pub which: Which }
-    #[derive(Clone, Copy)]
-    pub enum Which { SituNvfp4, SituQ5K, DownNvfp4, DownQ8 }
-    impl Bound {
-        pub fn kernel<'a>(&self, k: &'a Kernels) -> &'a ink2::Kernel {
-            match self.which { Which::SituNvfp4 => &k.situ_nvfp4, Which::SituQ5K => &k.situ_q5k, Which::DownNvfp4 => &k.down_nvfp4, Which::DownQ8 => &k.down_q8 }
-        }
     }
 }
 
@@ -376,13 +365,8 @@ impl Dev {
             let ctrl_ffn = lw.map(|lw| ctrl(lw, &w.fmix, &w.fx, 1, [3, 1, 1, 1, (o.ffn_norm / 4) as u32]));
             let router = k.dense.bind(ctx, &[&w.fx, &router_w[ip], &w.router, &ink2::uniform(ctx, &[c.n_expert as u32, 1, 1, 0])]);
             let pick = k.pick.bind(ctx, &[&w.router, s, &w.selw, &w.scores, &w.forced, &w.route_par]);
-            let experts = dl.experts.as_ref().map(|e| {
-                use ink2_slab::{Bound, Which};
-                let a = k.situ(ctx, e.gate_up.as_ref(), &w.fx, &w.selw, &e.scale, &w.act).bg;
-                let b = k.down(ctx, e.down.as_ref(), &w.act, &w.selw, &w.moe).bg;
-                (Bound { bg: a, which: if matches!(e.gate_up, Slab::Nvfp4(_)) { Which::SituNvfp4 } else { Which::SituQ5K } },
-                 Bound { bg: b, which: if matches!(e.down, Slab::Nvfp4(_)) { Which::DownNvfp4 } else { Which::DownQ8 } })
-            });
+            let experts = dl.experts.as_ref().map(|e| (k.situ(ctx, e.gate_up.as_ref(), &w.fx, &w.selw, &e.scale, &w.act),
+                                                       k.down(ctx, e.down.as_ref(), &w.act, &w.selw, &w.moe)));
             let grouped = dl.experts.as_ref().and_then(|e| k.grouped(ctx, e.gate_up.as_ref(), e.down.as_ref(), &w.fx, &e.scale, &w.act, &w.each, &w.order, &w.tiles));
             debug_assert_eq!(vi, visits.len());
             visits.push(Visit { ip, il, kind, msg, mix_in, ctrl_in, n_in, proj, taps, wo,
@@ -558,16 +542,15 @@ impl Dev {
             self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
             self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
             match (&v.experts, &v.grouped) {
-                (_, Some((a, b))) if t >= k.group_from() => {
+                (_, Some((a, b))) if t >= GROUP_FROM => {
                     self.stage("group", || k.group.go(ctx, &self.group, (1, 1, 1)));
                     self.stage("situ/8", || k.situ_grouped.go(ctx, a, k.situ_grouped_groups(t)));
                     self.stage("down/8", || k.down_grouped.go(ctx, b, k.down_grouped_groups(t)));
                     self.stage("sum", || k.sum.go(ctx, &self.sum, (dims.d.div_ceil(64), t, 1)));
                 }
                 (Some((a, b)), _) => {
-                    let g = self.layers[v.ip].experts.as_ref().expect("bound at load").gate_up.as_ref();
-                    self.stage("situ", || a.kernel(k).go(ctx, &a.bg, k.situ_groups(g, t)));
-                    self.stage("down", || b.kernel(k).go(ctx, &b.bg, k.down_groups(t)));
+                    self.stage("situ", || k.slab_go(ctx, a, t));
+                    self.stage("down", || k.slab_go(ctx, b, t));
                 }
                 (None, _) => {
                     // No slab for this layer's blocks: the experts run on the host, two round trips.
