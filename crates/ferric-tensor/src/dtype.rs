@@ -1162,6 +1162,20 @@ impl QMatrix {
         let (rows, cols) = (w.rows, w.cols);
         QMatrix { shards: vec![QShard::File(w)], rows, cols }
     }
+    /// One matrix whose rows lie in several spans of the file, in order: a fused weight (`[gate | up]`)
+    /// that the file stores as separate tensors. `None` when their widths differ.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file_parts(parts: Vec<crate::filew::QFile>) -> Option<QMatrix> {
+        let cols = parts.first()?.cols;
+        if parts.iter().any(|p| p.cols != cols) { return None; }
+        let rows = parts.iter().map(|p| p.rows).sum();
+        Some(QMatrix { shards: parts.into_iter().map(QShard::File).collect(), rows, cols })
+    }
+    /// The spans of the model file this matrix is made of (none for a packed one).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_spans(&self) -> impl Iterator<Item = &crate::filew::QFile> {
+        self.shards.iter().filter_map(|s| match s { QShard::File(w) => Some(w), _ => None })
+    }
     /// NVIDIA-tier Q5_K GEMV on a single-shard matrix, bypassing wgpu entirely — the seam the
     /// driver test uses so it needs no env var. `None` off-tier, off-format, or if the kernel fails.
     #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
@@ -1279,6 +1293,9 @@ impl Tensor {
     /// y = x·Wᵀ for a packed weight of any supported format (dispatches to the format's kernel).
     pub fn matmul_q(&self, w: &QMatrix) -> Tensor {
         if w.shards.len() == 1 { return self.matmul_qshard(&w.shards[0]); }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let [QShard::File(a), QShard::File(b)] = &w.shards[..]
+            && let Some(y) = self.matmul_q_file_pair(a, b, None) { return y; }
         // Sharded weight: each shard produces [rows, shard_out]; concatenate along the output dim.
         let mut acc: Option<Tensor> = None;
         for sh in &w.shards {
@@ -1286,6 +1303,33 @@ impl Tensor {
             acc = Some(match acc { None => o, Some(prev) => prev.cat(&o, 1) });
         }
         acc.unwrap()
+    }
+    /// [`Self::matmul_q`] on a file-backed weight with every output summed by one thread from its first
+    /// block to its last, which is how the selected-expert kernels (`matmul_*_swiglu_id`,
+    /// `matmul_*_id_wsum`) sum: the same bits as they give. `None` for a packed weight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn matmul_q_file_in_order(&self, w: &QMatrix) -> Option<Tensor> {
+        match &w.shards[..] {
+            [QShard::File(a)] => Some(self.matmul_q_file_as(a, Some(false))),
+            [QShard::File(a), QShard::File(b)] => self.matmul_q_file_pair(a, b, Some(false)),
+            _ => None,
+        }
+    }
+    /// The weighted sum that ends a mixture: `self` is `[n, d]`, one row per (row, chosen expert) in any
+    /// order; `at[t * k + s]` says which of them is row `t`'s expert slot `s`; `selw` is `moe_topk`'s
+    /// `[T, 2k]`. Returns `[T, d]`, summed slot by slot as `matmul_*_id_wsum` sums it.
+    pub fn moe_wsum(&self, selw: &Tensor, at: &[u32], k: usize) -> Tensor {
+        let (y, sw) = (self.contiguous(), selw.contiguous());
+        let (d, t) = (y.shape[1], at.len() / k);
+        assert_eq!((at.len(), sw.shape[0], sw.shape[1]), (t * k, t, 2 * k), "moe_wsum: one place per row and slot");
+        let out = empty(&self.ctx, t * d);
+        let n = t * d;
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        run(&self.ctx, MOE_WSUM_WGSL, "moe_wsum",
+            &[y.buf.as_ref(), sw.buf.as_ref(), &u32buf(&self.ctx, at), &out,
+              &unibuf(&self.ctx, &[k as u32, d as u32, n as u32, (gw * 64) as u32])],
+            (gw as u32, wg.div_ceil(gw) as u32, 1));
+        Tensor::from_parts(&self.ctx, out, vec![t, d])
     }
     /// Fused FFN gate/up + SwiGLU when the gate_up weight is a single Q4_K shard (the common case
     /// for Q4_K_M models). Returns `Some(silu(gate)·up)` — `[t, cols/2]` — computed in one kernel with
@@ -3576,6 +3620,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // MoE router top-k on the GPU: scores (softmax/sigmoid), biased SELECTION (bias never in weights),
 // renormalized scaled weights → out = [w_0..w_{k-1} | idx_0..idx_{k-1}]. One thread scans ≤1024
 // experts serially — nanoseconds of ALU against a saved CPU round-trip per layer per token.
+const MOE_WSUM_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>       y:    array<f32>;   // [n, d]
+@group(0) @binding(1) var<storage,read>       selw: array<f32>;   // [T, w_0..w_{k-1} | idx_0..idx_{k-1}]
+@group(0) @binding(2) var<storage,read>       at:   array<u32>;   // [T * k] row of y
+@group(0) @binding(3) var<storage,read_write> out:  array<f32>;   // [T, d]
+@group(0) @binding(4) var<uniform>            info: vec4<u32>;    // k, d, T*d, row stride of the grid
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * info.w; let k = info.x; let d = info.y;
+    if (idx >= info.z) { return; }
+    let ti = idx / d; let o = idx % d;
+    var total = 0.0;
+    for (var s = 0u; s < k; s = s + 1u) { total = total + selw[ti * 2u * k + s] * y[at[ti * k + s] * d + o]; }
+    out[idx] = total;
+}
+"#;
+
 const MOE_TOPK_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       logits: array<f32>;
 @group(0) @binding(1) var<storage,read>       bias:   array<f32>;
@@ -7364,6 +7425,23 @@ mod shader_valid {
         check("stq1_0 vec4+table", MATMUL_STQ1_0_V4T_WGSL);
         check("iq2_xxs", &matmul_iq2_xxs_wgsl());
         check("iq3_xxs", &matmul_iq3_xxs_wgsl());
+        check("moe_wsum", MOE_WSUM_WGSL);
+    }
+
+    /// The file-backed kernels are derived text, so they are checked as text too: every format, one
+    /// span and two, in both shells and at both row shapes.
+    #[test]
+    fn every_file_kernel_validates_without_a_gpu() {
+        for ty in [1u32, 30, 8, 12, 13, 14, 23, 42, 2042] {
+            if q_file_block(ty).is_none() { continue; }
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    let (_, _, src, label) = q_file_plan_text(false, split, ty, rows, 1024, 2048);
+                    check(label, &src);
+                    if let Some((_, _, src, label)) = q_file_pair_text(false, split, ty, rows, 1024, 2048) { check(label, &src); }
+                }
+            }
+        }
     }
 }
 
@@ -7407,6 +7485,7 @@ pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
         12 => Some((256, 144)), // Q4_K
         13 => Some((256, 176)), // Q5_K
         14 => Some((256, 210)), // Q6_K
+        23 => Some((256, 136)), // IQ4_XS
         42 => Some((128, 34)),  // Q2_0 (ternary), one scale per 128
         2042 => Some((128, 36)), // mainline Q2_0: two 18-byte blocks of 64, each with its own scale
         _ => None,
@@ -7436,23 +7515,43 @@ fn ab8(p: u32) -> u32 { return (aux[p >> 2u] >> (8u * (p & 3u))) & 0xffu; }
 fn scb(ab: u32, i: u32) -> f32 { let b = ab8(ab + 192u + i); return f32(i32(b << 24u) >> 24u); }
 "#;
 
+/// Workgroup grid, row stride of that grid, kernel text, label.
+type FilePlan = ((u32, u32, u32), u32, String, &'static str);
+
 /// Kernel plan for a **file-backed** weight: the same shell choice, lane layout and arithmetic as the
 /// format's portable `matmul_q*`, with the weight indices pointed into the file's own block at an
-/// offset carried in `info[1].x` (words for Q4_K and Q5_K, whose blocks are whole words; bytes for
-/// Q6_K and Q8_0, whose blocks are not).
+/// offset carried in `info[1].x` (words for Q4_K, Q5_K and IQ4_XS, whose blocks are whole words; bytes
+/// for Q6_K and Q8_0, whose blocks are not).
 ///
 /// Derived from the existing kernel text by replacement, and every replacement is asserted to have
 /// happened: a kernel edit that renames an index must fail here, not silently read the wrong words.
 /// Sums are formed in the same order as the copying kernel, so results are bit-identical to it.
-pub(crate) fn q_file_plan(ctx: &Context, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
-    -> ((u32, u32, u32), u32, String, &'static str) {
-    q_file_plan_text(use_subgroup(ctx), q2_0_split_k(rows, w_rows, inn), ggml_type, rows, w_rows, inn, base)
+///
+/// `split`: the shell to run, `None` for the one the packed multiply would pick at this shape.
+pub(crate) fn q_file_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
+    -> FilePlan {
+    let split = split.unwrap_or_else(|| q2_0_split_k(rows, w_rows, inn));
+    let (grid, rs, src, label) = q_file_plan_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn);
+    // Measurement arms for the cost of the file layout (`FERRIC_FILE_VARIANT`, read per call so one
+    // process can time them in turn). Same arithmetic in every arm.
+    //   hoist  read the offset once at the top of the kernel instead of once per block
+    //   const  write the offset into the kernel text (one pipeline per distinct offset)
+    let src = match std::env::var("FERRIC_FILE_VARIANT").as_deref() {
+        Ok("hoist") => {
+            if src.contains("let in_dim = info[0].z;") {
+                src.replace("info[1].x", "fbase").replace("let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
+            } else { src }
+        }
+        Ok("const") => src.replace("info[1].x", &format!("{base}u")),
+        _ => src,
+    };
+    (grid, rs, src, label)
 }
 
 /// [`q_file_plan`] with the two choices it reads from the device and the environment passed in, so
 /// the derivation can be checked with no device at all.
-fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
-    -> ((u32, u32, u32), u32, String, &'static str) {
+fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> FilePlan {
     let n = rows * w_rows;
     let swap = |s: String, from: &str, to: &str| -> String {
         assert!(s.contains(from), "file-backed kernel (ggml type {ggml_type}): `{from}` is no longer in the kernel text");
@@ -7501,6 +7600,23 @@ fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_
             let body = swap(body, "let d = unpack2x16float(aux[ab]).x;", "let d = unpack2x16float((aux[(ab + 208u) >> 2u] >> (8u * ((ab + 208u) & 3u))) & 0xffffu).x;");
             let helpers = format!("{FILE_BYTES}{Q6_K_FILE_HELPERS}");
             let src = src.replace("__HELPERS__", &helpers).replace("__BODY__", &body)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        23 => {
+            // The packed IQ4_XS multiply runs the Q6_K shells with `splitk_lanes`, not the `wide` choice.
+            let (lanes, opw) = splitk_lanes(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q6_K_SPLITK_WGSL, "matmul_iq4_xs_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q6_K_FLAT_WGSL, "matmul_iq4_xs_flat_file") };
+            let src = two(wgsl.to_string());
+            // An IQ4_XS block in the file: 34 whole words. Word 0 is the f16 scale and, above it, the
+            // 16-bit `scales_h`; word 1 is `scales_l`; then 32 words of codes.
+            let body = swap(IQ4_XS_BODY.to_string(), "let cb = bi * 32u; let ab = bi * 3u;", "let ab = info[1].x + bi * 34u; let cb = ab + 2u;");
+            let body = swap(body, "let scales_h = aux[ab + 1u];", "let scales_h = aux[ab] >> 16u;");
+            let body = swap(body, "let scales_l = aux[ab + 2u];", "let scales_l = aux[ab + 1u];");
+            // Of the packed helpers only the codebook is used; `qsb` belongs to IQ4_NL.
+            let src = src.replace("__HELPERS__", IQ4_XS_HELPERS).replace("__BODY__", &body)
                 .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
                 .replace("__LH__", &(lanes / 2).to_string());
             (grid, rs, src, label)
@@ -7589,21 +7705,73 @@ fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_
         }
         other => panic!("no file-backed kernel for ggml type {other}"),
     };
-    // Measurement arms for the cost of the file layout (`FERRIC_FILE_VARIANT`, read per call so one
-    // process can time them in turn). Same arithmetic in every arm.
-    //   hoist  read the offset once at the top of the kernel instead of once per block
-    //   const  write the offset into the kernel text (one pipeline per distinct offset)
-    let src = match std::env::var("FERRIC_FILE_VARIANT").as_deref() {
-        Ok("hoist") => {
-            if src.contains("let in_dim = info[0].z;") {
-                src.replace("info[1].x", "fbase").replace("let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
-            } else { src }
-        }
-        Ok("const") => src.replace("info[1].x", &format!("{base}u")),
-        _ => src,
-    };
-    let src = if subgroup { sg_reduce(&src) } else { src };
+    // The packed IQ4_XS multiply never takes the subgroup reduction, so neither does this one: the
+    // two must add their lanes in the same order.
+    let src = if subgroup && ggml_type != 23 { sg_reduce(&src) } else { src };
     (grid, rs, src, label)
+}
+
+/// Kernel plan for **two file spans that are one weight**: rows `0..half` in the first span, the rest
+/// in the second, one multiply over both. A mixture's gate and up experts lie in two tensors of the
+/// file (142 MB apart in Qwen4) and the packed path fuses them into one weight before it multiplies;
+/// this is that multiply with nothing fused.
+///
+/// The packed fused weight is `[half + rest, in]`, so the shell and lanes are chosen for that shape
+/// and every sum is formed as there: the result is the same bits. The two spans take the two weight
+/// slots the kernel already has. `info[1]` holds the first span's offset, the second's, and `half`.
+/// `None` for the 16-bit formats, whose kernels have one weight slot.
+pub(crate) fn q_file_pair_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> Option<FilePlan> {
+    let split = split.unwrap_or_else(|| q2_0_split_k(rows, w_rows, inn));
+    q_file_pair_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn)
+}
+
+fn q_file_pair_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> Option<FilePlan> {
+    let label = match ggml_type {
+        8 => "matmul_q8_0_file_pair", 12 => "matmul_q4_k_file_pair", 13 => "matmul_q5_k_file_pair",
+        14 => "matmul_q6_k_file_pair", 23 => "matmul_iq4_xs_file_pair",
+        42 => "matmul_q2_0_file_pair", 2042 => "matmul_q2_0_g64_file_pair",
+        _ => return None,
+    };
+    let (grid, rs, src, _) = q_file_plan_text(subgroup, split, ggml_type, rows, w_rows, inn);
+    let second = if src.contains("scales:") { "scales" } else { "aux" };
+    // Every read of either weight slot becomes a read of whichever span holds this output's row. In
+    // the one-span kernel both slots are the same buffer, so which name a read used says nothing.
+    let src = reads_through(&reads_through(&src, "codes", "pw"), second, "pw");
+    assert!(src.contains("info[1].x"), "{label}: the offset is never read");
+    let src = src.replace("info[1].x", "pbase");
+    let row = "let o = idx % o_dim;";
+    assert_eq!(src.matches(row).count(), 1, "{label}: `{row}` is no longer in the kernel text once");
+    let src = src.replace(row, "var o = idx % o_dim; pbase = info[1].x; if (o >= info[1].z) { o = o - info[1].z; pbase = info[1].y; pside = true; }");
+    let entry = "@compute @workgroup_size(64)";
+    assert_eq!(src.matches(entry).count(), 1, "{label}: one entry point expected");
+    let src = src.replace(entry, &format!(
+        "var<private> pbase: u32;\nvar<private> pside: bool;\nfn pw(i: u32) -> u32 {{ if (pside) {{ return {second}[i]; }} return codes[i]; }}\n{entry}"));
+    Some((grid, rs, src, label))
+}
+
+/// `name[expr]` → `f(expr)` everywhere in a kernel's text, by matching the brackets.
+fn reads_through(src: &str, name: &str, f: &str) -> String {
+    let open = format!("{name}[");
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut rest = src;
+    while let Some(at) = rest.find(&open) {
+        // `name` must be the whole identifier, not the end of a longer one.
+        let whole = !rest[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        assert!(whole, "`{open}` appears inside a longer name");
+        out.push_str(&rest[..at]);
+        let body = &rest[at + open.len()..];
+        let mut depth = 1usize;
+        let end = body.char_indices().find_map(|(i, c)| {
+            match c { '[' => depth += 1, ']' => depth -= 1, _ => {} }
+            (depth == 0).then_some(i)
+        }).expect("unbalanced brackets in a kernel's text");
+        out.push_str(f); out.push('('); out.push_str(&reads_through(&body[..end], name, f)); out.push(')');
+        rest = &body[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -7619,14 +7787,14 @@ mod file_plan_tests {
     #[test]
     fn every_file_kernel_derives_and_keeps_its_bindings() {
         let half_ok = std::env::var("FERRIC_HALF_DENSE").is_err();
-        for ty in [1u32, 30, 8, 12, 13, 14, 42, 2042] {
+        for ty in [1u32, 30, 8, 12, 13, 14, 23, 42, 2042] {
             if matches!(ty, 1 | 30) && !half_ok { continue; }
             let (per, _) = q_file_block(ty).expect("listed as file-backed");
             let inn = per.max(256) * 4;
             for rows in [1usize, 16] {
                 for split in [false, true] {
                     for subgroup in [false, true] {
-                        let (grid, _rs, src, label) = q_file_plan_text(subgroup, split, ty, rows, 512, inn, 96);
+                        let (grid, _rs, src, label) = q_file_plan_text(subgroup, split, ty, rows, 512, inn);
                         assert!(grid.0 > 0 && grid.1 > 0, "{label}: empty grid");
                         assert!(src.contains("info[1].x"), "{label}: the offset is never read");
                         assert!(!src.contains("info."), "{label}: a use of the one-word uniform survived");
@@ -7640,10 +7808,83 @@ mod file_plan_tests {
         }
     }
 
+    /// The IQ4_XS file kernel reads the block where the file keeps each part of it: the scale, the
+    /// 6-bit sub-scales and every code byte. The index expressions are the kernel's own (asserted to
+    /// be in its text), followed here on the host over block bytes laid out as the format says.
+    #[test]
+    fn the_iq4_xs_file_block_is_read_where_the_format_puts_it() {
+        let (_, _, src, _) = q_file_plan_text(false, true, 23, 1, 512, 2048);
+        for want in ["let ab = info[1].x + bi * 34u; let cb = ab + 2u;", "let d = unpack2x16float(aux[ab]).x;",
+                     "let scales_h = aux[ab] >> 16u;", "let scales_l = aux[ab + 1u];", "let w0 = cb + ib * 4u;", "let word = codes[w0 + w];"] {
+            assert!(src.contains(want), "the kernel no longer reads `{want}`");
+        }
+        // Three blocks at a word offset, every byte different from its neighbours.
+        let (off, nblk) = (5usize, 3usize);
+        let mut bytes = vec![0xEEu8; off * 4];
+        let mut s = 0x1234_5678u32;
+        for _ in 0..nblk * 136 { s = s.wrapping_mul(1664525).wrapping_add(1013904223); bytes.push((s >> 24) as u8); }
+        for b in 0..nblk { let at = off * 4 + b * 136; bytes[at..at + 2].copy_from_slice(&(0x3800u16 + b as u16 * 77).to_le_bytes()); }
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        for bi in 0..nblk {
+            let ab = off + bi * 34; let cb = ab + 2;
+            let d = f16_bits_to_f32((word(ab) & 0xffff) as u16);
+            let (scales_h, scales_l) = (word(ab) >> 16, word(ab + 1));
+            // the format, from its bytes: f16 d, u16 scales_h, u8 scales_l[4], u8 qs[128]
+            let blk = &bytes[off * 4 + bi * 136..off * 4 + (bi + 1) * 136];
+            assert_eq!(d.to_bits(), f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]])).to_bits());
+            for ib in 0..8usize {
+                let sl = (scales_l >> (8 * (ib >> 1))) & 0xff;
+                let ls = (((sl >> (4 * (ib & 1))) & 15) | (((scales_h >> (2 * ib)) & 3) << 4)) as i32 - 32;
+                let want_sh = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+                let want_ls = (((blk[4 + ib / 2] as u32 >> (4 * (ib & 1))) & 15) | (((want_sh >> (2 * ib)) & 3) << 4)) as i32 - 32;
+                assert_eq!(ls, want_ls, "block {bi} sub-block {ib}: scale");
+                for w in 0..4usize {
+                    let v = word(cb + ib * 4 + w);
+                    for t in 0..4usize {
+                        let b = (v >> (8 * t)) & 0xff; let j = w * 4 + t;
+                        assert_eq!(b as u8, blk[8 + ib * 16 + j], "block {bi} sub-block {ib} byte {j}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two-span kernel is the one-span kernel with every weight read sent through `pw`. Derived
+    /// for every format that has it, in every shell: both spans are read, nothing still reads a
+    /// weight slot directly, and the row index is folded into the second span exactly once.
+    #[test]
+    fn every_two_span_kernel_derives() {
+        for ty in [8u32, 12, 13, 14, 23, 42, 2042] {
+            let inn = 2048;
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    for subgroup in [false, true] {
+                        let one = q_file_plan_text(subgroup, split, ty, rows, 1024, inn);
+                        let (grid, rs, src, label) = q_file_pair_text(subgroup, split, ty, rows, 1024, inn).expect("listed as having a pair kernel");
+                        assert_eq!((grid, rs), (one.0, one.1), "{label}: the grid is not the fused weight's");
+                        let second = if src.contains("scales:") { "scales" } else { "aux" };
+                        assert_eq!(src.matches("codes[").count(), 1, "{label}: a read went round `pw`");
+                        assert_eq!(src.matches(&format!("{second}[")).count(), 1, "{label}: a read went round `pw`");
+                        assert!(src.matches("pw(").count() >= 3, "{label}: the weight is hardly read");
+                        for x in ["info[1].x", "info[1].y"] { assert_eq!(src.matches(x).count(), 1, "{label}: `{x}`"); }
+                        assert_eq!(src.matches("info[1].z").count(), 2, "{label}: the fold of the row index");
+                        assert!(!src.contains("__") && !src.contains("info."), "{label}: a placeholder survived");
+                    }
+                }
+            }
+        }
+        for ty in [1u32, 30, 2, 20, 40] { assert!(q_file_pair_text(false, true, ty, 1, 1024, 2048).is_none(), "type {ty} must take two multiplies"); }
+    }
+
+    #[test]
+    fn reads_are_rewritten_by_bracket_not_by_line() {
+        assert_eq!(reads_through("a = codes[b[i] + codes[j]] + 1u; codes: x", "codes", "pw"), "a = pw(b[i] + pw(j)) + 1u; codes: x");
+    }
+
     /// Only these formats are file-backed; anything else must say so and take the packed path.
     #[test]
     fn unsupported_formats_are_refused_not_guessed() {
-        for ty in [0u32, 2, 3, 6, 7, 10, 11, 16, 20, 23, 39, 40, 43, 143] {
+        for ty in [0u32, 2, 3, 6, 7, 10, 11, 16, 20, 39, 40, 43, 143] {
             assert!(q_file_block(ty).is_none(), "ggml type {ty} has no file-backed kernel and must not claim one");
         }
     }

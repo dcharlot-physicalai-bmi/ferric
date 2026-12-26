@@ -34,7 +34,9 @@ ask() { # $1 label, rest: extra server args
 import json,sys
 raw=open(sys.argv[1]).read().rstrip('\n').rsplit('\n',1)
 try:
-    j=json.loads(raw[0]); text=j['choices'][0]['message']['content']; n=j.get('usage',{}).get('completion_tokens','?')
+    j=json.loads(raw[0]); m=j['choices'][0]['message']; n=j.get('usage',{}).get('completion_tokens','?')
+    # a model that thinks first may spend all 48 tokens there: that text counts too
+    text=(m.get('reasoning_content') or '')+(m.get('content') or '')
 except Exception as e: text='<<no answer: %s>> %s' % (e, raw[0][:300]); n='?'
 open(sys.argv[2],'w').write(text)
 print('  first answer in', raw[-1], 's,', n, 'tokens')
@@ -53,6 +55,8 @@ ask packed --file-weights off || exit 2
 ask file --file-weights on || exit 2
 if [ -n "$BUDGET" ]; then ask "bound-${BUDGET}MB" --file-weights on --file-budget-mb "$BUDGET" || exit 2; fi
 st=0
+# Two empty answers are the same file and no comparison.
+[ -s "$T/packed.txt" ] || { echo "  NOTHING TO COMPARE: the packed answer is empty"; exit 1; }
 cmp -s "$T/packed.txt" "$T/file.txt" && echo "  SAME TEXT: packed and file-backed" || { echo "  DIFFERENT TEXT: packed and file-backed"; st=1; }
 if [ -n "$BUDGET" ]; then cmp -s "$T/packed.txt" "$T/bound-${BUDGET}MB.txt" && echo "  SAME TEXT: packed and bounded" || { echo "  DIFFERENT TEXT: packed and bounded"; st=1; }; fi
 exit $st

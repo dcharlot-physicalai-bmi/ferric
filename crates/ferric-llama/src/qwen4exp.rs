@@ -72,6 +72,11 @@
 //! (down), which the slab kernels do not take, so each expert is its own packed weight (both
 //! formats have packed kernels) and the router's choice is read back once per block per call.
 //!
+//! **Experts left in the model file** (`--file-weights`): since the choice is on the host before any
+//! expert runs, each expert can be its own span of the mapped file, adopted when it is chosen
+//! (`qwen35::file_experts`, `ferric_tensor::filew`). Same kernels' arithmetic, same bits; nothing is
+//! read at load, and what is held can be bounded far below the model's size (docs/FILE-WEIGHTS.md).
+//!
 //! **What it was compared with, and how.** The reference's GPU backend fed one token per
 //! micro-batch: its matrix-vector kernels keep float activations, as this file does. Its other two
 //! paths are further from that one than this runtime is: the batched GPU matmuls work in half
@@ -85,7 +90,7 @@
 //! of 8.5e-9). So the arithmetic is checked with the reference's routing imposed
 //! (`FERRIC_Q4_ROUTES_FROM`), which keeps two runs comparable to the last row;
 //! `scripts/qwen4exp_vs_reference.sh` does that and also prints what happens without it.
-use crate::qwen35::{f32t, qm, qm_cat, Expert, MoeExperts, MoeFfn};
+use crate::qwen35::{f32t, qm, qm_cat, qm_pair, Expert, MoeExperts, MoeFfn};
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::{nn, QMatrix, Tensor};
@@ -416,7 +421,7 @@ impl Cache {
 pub struct Qwen4Exp {
     pub cfg: Cfg,
     ctx: Arc<Context>,
-    tok_embd: Vec<u8>,
+    tok_embd: TokTable,
     emb_type: u32,
     emb_row_bytes: usize,
     layers: Vec<Layer>,
@@ -428,6 +433,22 @@ pub struct Qwen4Exp {
     /// Break selector ties as the reference's CPU backend does instead of its GPU backend.
     ties_libcxx: bool,
     sel_stats: Mutex<SelectorStats>,
+}
+
+/// The token embedding's stored rows: read once into memory, or left in the mapped model file.
+enum TokTable {
+    Owned(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
+    File(Arc<ferric_tensor::filew::FileMap>, u64),
+}
+impl TokTable {
+    fn row(&self, i: usize, row_bytes: usize) -> &[u8] {
+        match self {
+            TokTable::Owned(v) => &v[i * row_bytes..(i + 1) * row_bytes],
+            #[cfg(not(target_arch = "wasm32"))]
+            TokTable::File(m, off) => m.bytes(off + (i * row_bytes) as u64, row_bytes),
+        }
+    }
 }
 
 /// What the block selector has done since the model was loaded (all attention blocks together).
@@ -709,8 +730,16 @@ impl Qwen4Exp {
         let head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         let emb = g.tensor("token_embd.weight").ok_or("no token_embd")?;
         let emb_type = emb.ggml_type;
-        let tok_embd = g.raw("token_embd.weight")?;
-        let emb_row_bytes = tok_embd.len() / cfg.n_vocab;
+        let emb_row_bytes = ferric_gguf::type_size(emb_type, d)?;
+        if emb.dims != [d as u64, cfg.n_vocab as u64] { return Err(format!("token_embd is {:?}, expected [{d}, {}]", emb.dims, cfg.n_vocab)); }
+        // Rows are read one at a time on the host, so with file-backed weights the table stays where it is.
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_file = if crate::qwen35::file_weights() {
+            g.tensor_file_range("token_embd.weight").and_then(|(p, off, _)| Some(TokTable::File(crate::qwen35::file_map(p)?, off)))
+        } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let in_file = None;
+        let tok_embd = match in_file { Some(t) => t, None => TokTable::Owned(g.raw("token_embd.weight")?) };
         Ok(Qwen4Exp {
             ones_d: Tensor::from_vec(ctx, &vec![1f32; d], &[d]),
             ties_libcxx: std::env::var("FERRIC_QWEN4_TIES").as_deref() == Ok("libcxx"),
@@ -801,10 +830,32 @@ impl Qwen4Exp {
         Ok(Layer { hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, mixer, ffn: Self::load_ffn(ctx, g, il, cfg)?, ple })
     }
 
-    /// Router, the routed experts (one packed weight pair each), the shared expert and its gate.
+    /// Router, the routed experts ([`Self::load_experts`]), the shared expert and its gate.
     fn load_ffn(ctx: &Arc<Context>, g: &impl GgufSource, il: usize, cfg: &Cfg) -> Result<MoeFfn, String> {
         let b = |s: &str| format!("blk.{il}.{s}");
+        Ok(MoeFfn {
+            router: f32t(ctx, g, &b("ffn_gate_inp.weight"), &[cfg.n_expert, cfg.d])?,
+            experts: MoeExperts::PerExpert(Self::load_experts(ctx, g, il, cfg)?),
+            shared: Some(Expert {
+                gate_up: qm_pair(ctx, g, &b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight"))?,
+                down: qm(ctx, g, &b("ffn_down_shexp.weight"))?,
+            }),
+            sh_gate: Some(f32t(ctx, g, &b("ffn_gate_inp_shexp.weight"), &[cfg.d])?),
+            n_used: cfg.n_expert_used,
+            sigmoid: false,
+            sel_bias: None,
+            gpu_bias: None,
+            scale: 1.0,
+        })
+    }
+
+    /// One block's routed experts: spans of the model file when file-backed weights are on
+    /// ([`crate::qwen35::file_experts`]: nothing is read here), else read, repacked and uploaded.
+    pub fn load_experts(ctx: &Arc<Context>, g: &impl GgufSource, il: usize, cfg: &Cfg) -> Result<Vec<Expert>, String> {
+        let b = |s: &str| format!("blk.{il}.{s}");
         let (ne, eff, d) = (cfg.n_expert, cfg.expert_ff, cfg.d);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(experts) = crate::qwen35::file_experts(ctx, g, il, ne, eff, d) { return Ok(experts); }
         let ty = |n: &str| g.tensor(n).map(|t| t.ggml_type).ok_or_else(|| format!("no tensor '{n}'"));
         let (gt, ut, dt) = (ty(&b("ffn_gate_exps.weight"))?, ty(&b("ffn_up_exps.weight"))?, ty(&b("ffn_down_exps.weight"))?);
         if gt != ut { return Err(format!("blk.{il}: gate/up expert formats differ ({gt} vs {ut})")); }
@@ -831,20 +882,7 @@ impl Qwen4Exp {
                 down: QMatrix::from_bytes(ctx, &df[e * dn_per..(e + 1) * dn_per], dt, d, eff)?,
             });
         }
-        Ok(MoeFfn {
-            router: f32t(ctx, g, &b("ffn_gate_inp.weight"), &[ne, d])?,
-            experts: MoeExperts::PerExpert(experts),
-            shared: Some(Expert {
-                gate_up: qm_cat(ctx, g, &[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?,
-                down: qm(ctx, g, &b("ffn_down_shexp.weight"))?,
-            }),
-            sh_gate: Some(f32t(ctx, g, &b("ffn_gate_inp_shexp.weight"), &[d])?),
-            n_used: cfg.n_expert_used,
-            sigmoid: false,
-            sel_bias: None,
-            gpu_bias: None,
-            scale: 1.0,
-        })
+        Ok(experts)
     }
 
     fn embed(&self, tokens: &[u32]) -> Tensor {
@@ -852,8 +890,7 @@ impl Qwen4Exp {
         let mut v = Vec::with_capacity(tokens.len() * d);
         for &t in tokens {
             assert!((t as usize) < self.cfg.n_vocab, "token id {t} is outside the vocabulary of {}", self.cfg.n_vocab);
-            let off = t as usize * rb;
-            v.extend(ferric_gguf::deq_raw(&self.tok_embd[off..off + rb], d, self.emb_type).expect("embed row"));
+            v.extend(ferric_gguf::deq_raw(self.tok_embd.row(t as usize, rb), d, self.emb_type).expect("embed row"));
         }
         Tensor::from_vec(&self.ctx, &v, &[tokens.len(), d])
     }
@@ -930,6 +967,20 @@ impl Qwen4Exp {
                 router_log(il, pos + row, &order[..k], lg);
             }
         }
+        // The choice is known and nothing that reads these experts has been recorded yet: have the
+        // missing ones read together (file-backed experts only; packed ones have no spans).
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::bring_in(experts.iter().zip(&chosen).filter(|(_, r)| !r.is_empty()).flat_map(|(e, _)| e.file_spans()));
+        // Nothing is read back from here to the end of the block's feed-forward, so all of it goes to
+        // the device as one submit: eight experts are some thirty dispatches.
+        ferric_tensor::batch(&self.ctx, || self.moe_run(h, m, experts, &chosen))
+    }
+
+    /// The experts named in `chosen` (per expert: row, slot within that row's top-k, weight), each
+    /// once over its rows, summed back in row order, plus the shared expert.
+    fn moe_run(&self, h: &Tensor, m: &MoeFfn, experts: &[Expert], chosen: &[Vec<(u32, usize, f32)>]) -> Tensor {
+        let c = &self.cfg;
+        let (t, d, k) = (h.shape[0], c.d, c.n_expert_used);
         let mut parts: Vec<Tensor> = Vec::new();
         let mut back = vec![0u32; t * k];
         let mut weights: Vec<f32> = Vec::with_capacity(t * k);
@@ -1327,6 +1378,8 @@ impl Qwen4Exp {
         }
         // After the blocks: attention reads `pos` as the position of the token being fed.
         for c in caches.iter_mut() { c.pos += 1; }
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(n);
         self.logits(&self.head(&x))
     }
 
@@ -1359,6 +1412,8 @@ impl Qwen4Exp {
             trace("l_last", il, &x);
         }
         cache.pos += t;
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(t);
         x
     }
 
