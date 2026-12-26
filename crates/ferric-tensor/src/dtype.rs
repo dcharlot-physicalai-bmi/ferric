@@ -6057,10 +6057,12 @@ mod format_reachability {
 ///
 /// These kernels lay their outputs on a 2-D grid of 64-wide workgroups, 32,768 to a row, and turn
 /// `gid` back into an index with the row's width in INVOCATIONS. They were handed its width in
-/// WORKGROUPS, 64 times too small, so from the 2,097,153rd output on, results landed on top of
-/// earlier ones and the tail kept whatever the buffer held. Nothing failed: a prompt of more than 512
-/// rows at 8 experts of width 512 came out finite and wrong. Every other test of theirs is one grid
-/// row high, where the width is never used. The two pieces here are each under that size.
+/// WORKGROUPS, 64 times too small, so the grid's second row began 32,768 outputs in instead of
+/// 2,097,152: it did most of the first row over again, and every output past 2,129,920 was never
+/// written and read as zero. Nothing failed. At 8 experts of width 512 that is every prompt row from
+/// the 521st on. Other tests of these kernels are one grid row high, where the width is never used; a
+/// size between the two numbers above does not show the fault either (the first form of this test had
+/// 520 rows and passed with the fault in place).
 #[cfg(test)]
 mod expert_grid_tests {
     use super::*;
@@ -6077,7 +6079,7 @@ mod expert_grid_tests {
         let host = |x: &Tensor| pollster::block_on(x.contiguous().to_vec());
         let part = |x: &Tensor, a: usize, n: usize| x.narrow(0, a, n).contiguous();
         let whole = host(&f(x, selw));
-        assert!(whole.len() > 32768 * 64, "{name}: {} outputs fit one grid row and test nothing", whole.len());
+        assert!(whole.len() > 32768 * 65, "{name}: {} outputs are too few to show the fault", whole.len());
         let cut = t / 2;
         let mut pieces = host(&f(&part(x, 0, cut), &part(selw, 0, cut)));
         pieces.extend(host(&f(&part(x, cut, t - cut), &part(selw, cut, t - cut))));
@@ -6102,7 +6104,7 @@ mod expert_grid_tests {
         };
 
         // gate|up: [T, in] -> [T, k, eff]
-        let (t, k, eff) = (520usize, 8usize, 512usize);
+        let (t, k, eff) = (600usize, 8usize, 512usize);
         let (x, sw, rows) = (input(&[t, inn]), chosen(t, k), n_exp * 2 * eff);
         let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 1), rows, inn);
         check("q4_k_swiglu_id", t, &x, &sw, |x, s| x.matmul_q4_k_swiglu_id(&w, s, k, eff));
@@ -6112,7 +6114,7 @@ mod expert_grid_tests {
         check("q5_0_relu2_id", t, &x, &sw, |x, s| x.matmul_q5_0_relu2_id(&w, s, k, eff));
 
         // down with the weighted sum: [T, k, in] -> [T, out]
-        let (t, k, out) = (1030usize, 2usize, 2048usize);
+        let (t, k, out) = (1200usize, 2usize, 2048usize);
         let (x, sw, rows) = (input(&[t, k, inn]), chosen(t, k), n_exp * out);
         let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 4), rows, inn);
         check("q4_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q4_k_id_wsum(&w, s, out));
