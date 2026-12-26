@@ -7,10 +7,11 @@
 //   c++ -O2 -std=c++17 -Iinclude -Iggml/include qwen4exp_layers.cpp $(find $B -name '*.a') $(find $B -name '*.a') \
 //     -framework Accelerate -framework Metal -framework MetalKit -framework Foundation -lpthread -o qwen4exp_layers
 // usage: qwen4exp_layers <model.gguf> <id,id,...> [name-substring ...]
-//   QWEN4_NGL=99 QWEN4_UBATCH=1 QWEN4_ROUTES=routes.txt qwen4exp_layers <model.gguf> <id,id,...> [--out logits.bin --gen N]
+//   QWEN4_NGL=99 [QWEN4_UBATCH=1] [QWEN4_ROUTES=routes.txt] [QWEN4_ROUTER=router.bin] qwen4exp_layers <model.gguf> <id,id,...> [--out logits.bin --gen N]
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,30 +24,61 @@ static std::vector<char> g_buf;
 
 // QWEN4_ROUTES=<file>: instead of the sums, write the experts each block's router chose, one line
 // per block and position in the format of ferric's FERRIC_Q4_ROUTES (`block position | ids,
-// ascending | 0`), to be diffed with scripts/qwen4exp_routes.py. Needs one token per micro-batch
-// (QWEN4_UBATCH=1) so that every evaluation is one position.
+// ascending | 0`), to be diffed with scripts/qwen4exp_routes.py.
+// QWEN4_ROUTER=<file>: the same decisions as binary records in the layout of ferric's
+// FERRIC_Q4_ROUTER (block, position, the chosen experts best first, the router's logits for every
+// expert), for scripts/qwen4exp_router.py. Either may be given without the other.
+// Positions are counted from the evaluations: every evaluation holds consecutive positions of one
+// sequence, and the blocks run in order, so a block index that does not grow starts the next one.
 static FILE * g_routes = nullptr;
-static int g_pos = -1, g_last_il = 1 << 30;
+static FILE * g_router = nullptr;
+static int g_base = 0, g_t = 0, g_last_il = 1 << 30;
+static std::vector<float> g_logits;
+static int g_logits_il = -1;
 
 static bool on_route(struct ggml_tensor * t, bool ask) {
+    if (g_router && strncmp(t->name, "ffn_moe_logits-", 15) == 0 && t->type == GGML_TYPE_F32) {
+        if (ask) return true;
+        g_logits.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, g_logits.data(), 0, ggml_nbytes(t));
+        g_logits_il = atoi(t->name + 15);
+        return true;
+    }
     if (strncmp(t->name, "ffn_moe_topk-", 13) != 0 || t->type != GGML_TYPE_I32) return false;
     if (ask) return true;
     const int il = atoi(t->name + 13);
-    if (il <= g_last_il) g_pos++; // the blocks run in order, so a block index that does not grow starts a position
+    if (il <= g_last_il) g_base += g_t;
     g_last_il = il;
-    std::vector<int32_t> ids(ggml_nelements(t));
-    ggml_backend_tensor_get(t, ids.data(), 0, ggml_nbytes(t));
-    if (t->ne[1] != 1) { fprintf(stderr, "QWEN4_ROUTES needs QWEN4_UBATCH=1: %s holds %lld positions\n", t->name, (long long) t->ne[1]); exit(6); }
-    std::sort(ids.begin(), ids.end());
-    fprintf(g_routes, "%d %d |", il, g_pos);
-    for (int32_t e : ids) fprintf(g_routes, " %d", e);
-    fprintf(g_routes, " | 0\n");
+    const int k = (int) t->ne[0], T = (int) t->ne[1];
+    g_t = T;
+    // the top-k is a view of the full argsort: k ids at the head of each column of n_expert
+    std::vector<int32_t> ids((size_t) k * T);
+    for (int c = 0; c < T; c++) ggml_backend_tensor_get(t, ids.data() + (size_t) c * k, (size_t) c * t->nb[1], (size_t) k * sizeof(int32_t));
+    if (g_router) {
+        const int ne = T > 0 ? (int) (g_logits.size() / T) : 0;
+        if (g_logits_il != il || (size_t) ne * T != g_logits.size() || ne < k) { fprintf(stderr, "QWEN4_ROUTER: no router logits for %s\n", t->name); exit(6); }
+        for (int c = 0; c < T; c++) {
+            const uint32_t head[2] = { (uint32_t) il, (uint32_t) (g_base + c) };
+            fwrite(head, sizeof(uint32_t), 2, g_router);
+            fwrite(ids.data() + (size_t) c * k, sizeof(int32_t), k, g_router);
+            fwrite(g_logits.data() + (size_t) c * ne, sizeof(float), ne, g_router);
+        }
+    }
+    if (g_routes) {
+        for (int c = 0; c < T; c++) {
+            std::vector<int32_t> row(ids.begin() + (size_t) c * k, ids.begin() + (size_t) (c + 1) * k);
+            std::sort(row.begin(), row.end());
+            fprintf(g_routes, "%d %d |", il, g_base + c);
+            for (int32_t e : row) fprintf(g_routes, " %d", e);
+            fprintf(g_routes, " | 0\n");
+        }
+    }
     return true;
 }
 
 static bool on_eval(struct ggml_tensor * t, bool ask, void *) {
     if (t->name[0] == 0) return false;
-    if (g_routes) return on_route(t, ask);
+    if (g_routes || g_router) return on_route(t, ask);
     if (!g_filters.empty()) {
         bool hit = false;
         for (const auto & f : g_filters) if (strstr(t->name, f.c_str())) { hit = true; break; }
@@ -92,6 +124,7 @@ int main(int argc, char ** argv) {
     cp.n_batch = cp.n_ubatch = n < 512 ? 512 : n;
     if (getenv("QWEN4_UBATCH")) cp.n_ubatch = atoi(getenv("QWEN4_UBATCH"));
     if (getenv("QWEN4_ROUTES")) g_routes = fopen(getenv("QWEN4_ROUTES"), "w");
+    if (getenv("QWEN4_ROUTER")) g_router = fopen(getenv("QWEN4_ROUTER"), "wb");
     cp.n_seq_max = 1;
     cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32;
     cp.cb_eval = on_eval;
@@ -127,6 +160,7 @@ int main(int argc, char ** argv) {
         if (gen) { printf("gen="); for (size_t i = 0; i < outids.size(); i++) printf("%s%d", i ? "," : "", outids[i]); printf("\n"); }
     }
     if (g_routes) fclose(g_routes);
+    if (g_router) fclose(g_router);
     llama_batch_free(b);
     llama_free(ctx);
     llama_model_free(model);

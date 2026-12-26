@@ -51,9 +51,24 @@
 //! of the model, 11.5 GB). The rows are read from the file one at a time; the table is never
 //! loaded.
 //!
-//! **Left out, on purpose:** the next-N draft block (`blk.40`, `nextn.*`) is not loaded and
-//! nothing drafts with it; image inputs (the file has no vision tower); sequence edits other than
-//! appending; batched decode of several sequences. Expert weights are IQ4_XS (gate/up) and Q5_K
+//! **Batched decode** (`forward_batch`): several sequences advance one token each in one pass.
+//! The stream mixers, the projections, the experts and the output head run once over all rows;
+//! the delta-net state and conv window, the attention cells with their position and selector
+//! keys, and the per-layer embedding's token history stay with their own sequence.
+//! `examples/batched_decode_qwen4exp.rs` checks every sequence of a batch against the same
+//! sequence decoded alone.
+//!
+//! **The next-N draft block** (`blk.40`, `nextn.*`; the reference calls it MTP) is loaded only
+//! by `load_with(.., true)`. `draft_wide` runs it on pairs (a token, the wide residual of the
+//! position before it) with its own cache, and `draft_logits` reads its guess at the token after.
+//! A draft is only a guess: the caller (`examples/qwen4exp_draft.rs`, ferric-serve's
+//! `generate_q4_draft`) feeds the guesses to the trunk together with the tokens it still owes,
+//! and keeps only what the trunk itself picks. `scripts/qwen4exp_draft_vs_reference.sh` compares
+//! the block with the reference's draft context.
+//!
+//! **Left out, on purpose:** image inputs (the vision tower is a separate projector file, which
+//! this runtime does not read for this family); sequence edits other than appending. Expert
+//! weights are IQ4_XS (gate/up) and Q5_K
 //! (down), which the slab kernels do not take, so each expert is its own packed weight (both
 //! formats have packed kernels) and the router's choice is read back once per block per call.
 //!
@@ -150,6 +165,10 @@ pub struct Cfg {
     pub compress: Vec<usize>,
     /// Per block: gated delta net (true) or attention (false).
     pub recurrent: Vec<bool>,
+    /// The first next-N draft block (`blk.<n_layer>`), when the file has one: whether its mixer is
+    /// a gated delta net, and its selector's cells per block.
+    pub nextn_recurrent: bool,
+    pub nextn_compress: usize,
     pub ple: Option<PleCfg>,
 }
 
@@ -189,9 +208,20 @@ impl Cfg {
 
         // Linear attention everywhere except every `full_attention_interval`-th block, unless the
         // file lists the kinds itself.
+        let truthy = |m: &Meta| matches!(m, Meta::Bool(true)) || num(m).is_some_and(|v| v != 0);
+        // The arrays cover the draft blocks too; a file without the arrays has attention there.
+        let nextn_recurrent = match md.get(&key("attention.recurrent_layers")) {
+            Some(Meta::Arr(a)) => a.get(n_layer).is_some_and(truthy),
+            _ => false,
+        };
+        let nextn_compress = match md.get(&key("attention.compress_ratios")) {
+            Some(Meta::Arr(a)) => a.get(n_layer).and_then(num).unwrap_or(0) as usize,
+            Some(m) => num(m).unwrap_or(0) as usize,
+            None => 0,
+        };
         let recurrent: Vec<bool> = match md.get(&key("attention.recurrent_layers")) {
             Some(Meta::Arr(a)) if a.len() >= n_layer =>
-                a.iter().take(n_layer).map(|m| matches!(m, Meta::Bool(true)) || num(m).is_some_and(|v| v != 0)).collect(),
+                a.iter().take(n_layer).map(truthy).collect(),
             Some(_) => return Err(format!("{} does not cover {n_layer} blocks", key("attention.recurrent_layers"))),
             None => {
                 let iv = match uo("full_attention_interval") { 0 => 4, v => v };
@@ -206,7 +236,7 @@ impl Cfg {
         };
         let idx_top_k = nz("attention.indexer.top_k")?;
         let mut kpool = 0usize;
-        for &r in compress.iter().filter(|&&r| r != 0) {
+        for &r in compress.iter().chain(std::iter::once(&nextn_compress).filter(|_| n_nextn > 0)).filter(|&&r| r != 0) {
             if kpool != 0 && r != kpool { return Err(format!("{p}: selector blocks must share one compress ratio, got {kpool} and {r}")); }
             kpool = r;
         }
@@ -264,7 +294,7 @@ impl Cfg {
             shared_ff: uo("expert_shared_feed_forward_length"),
             idx_heads: nz("attention.indexer.head_count")?,
             idx_dim: nz("attention.indexer.key_length")?,
-            idx_top_k, compress, recurrent, ple,
+            idx_top_k, compress, recurrent, nextn_recurrent, nextn_compress, ple,
         })
     }
     pub fn head_v_dim(&self) -> usize { self.d_inner / self.n_v_heads }
@@ -310,6 +340,31 @@ struct PleW {
 enum Mixer { Gdn(GdnW), Attn(AttnW) }
 
 struct Layer { hc_attn: HcW, hc_ffn: HcW, mixer: Mixer, ffn: MoeFfn, ple: Option<PleW> }
+
+/// The next-N draft block (the reference calls it MTP): one more block, `blk.<n_layer>`, with its
+/// own input projection and its own output mixer. It reads the trunk's wide residual of a
+/// position together with the token that position chose, and guesses the token after.
+struct NextN {
+    layer: Layer,
+    /// `[d, 2d]`: per stream, `[enorm(token embedding) | hnorm(trunk residual) stream]` to `d`.
+    eh_proj: QMatrix,
+    enorm: Tensor,
+    /// One RMS norm over the whole `hc*d` residual row, not per stream.
+    hnorm: Tensor,
+    head_hc: HcW,
+}
+
+/// The draft block's own carried state: its attention cells and selector keys, and its position.
+/// Feed it every committed (token, trunk residual) pair once, in order.
+#[derive(Clone)]
+pub struct DraftCache {
+    pub pos: usize,
+    layer: LayerState,
+}
+
+impl Default for DraftCache {
+    fn default() -> Self { DraftCache { pos: 0, layer: LayerState::Empty } }
+}
 
 /// The per-layer embedding table, read by row from its file.
 struct PleTable { file: Mutex<std::fs::File>, off: u64, rows: u64, row_bytes: usize, ty: u32, dim: usize }
@@ -365,6 +420,7 @@ pub struct Qwen4Exp {
     emb_type: u32,
     emb_row_bytes: usize,
     layers: Vec<Layer>,
+    nextn: Option<NextN>,
     head_hc: HcW,
     lm_head: QMatrix,
     ple_table: Option<PleTable>,
@@ -516,6 +572,32 @@ fn route_log(il: usize, pos: usize, sel: &[usize], gap: f32) {
     }
 }
 
+/// `FERRIC_Q4_ROUTER=<file>`: append one binary record per block and position: `block` and
+/// `position` (u32), the experts this runtime's own router picks, best first (u32 each), and the
+/// router's logits for every expert (f32 each), all little-endian. With the routing imposed the
+/// record still holds this runtime's own pick, so it says where the two would have parted on the
+/// same state. `examples/refgen/qwen4exp_layers.cpp` writes the reference's in the same layout and
+/// `scripts/qwen4exp_router.py` compares two such files.
+fn router_log(il: usize, pos: usize, own: &[usize], logits: &[f32]) {
+    use std::io::Write;
+    static OUT: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var("FERRIC_Q4_ROUTER").ok()?;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Mutex::new(std::io::BufWriter::new(f)))
+    }) else { return };
+    let mut rec = Vec::with_capacity(4 * (2 + own.len() + logits.len()));
+    rec.extend_from_slice(&(il as u32).to_le_bytes());
+    rec.extend_from_slice(&(pos as u32).to_le_bytes());
+    for &e in own { rec.extend_from_slice(&(e as u32).to_le_bytes()); }
+    for &x in logits { rec.extend_from_slice(&x.to_le_bytes()); }
+    if let Ok(mut w) = out.lock() {
+        let _ = w.write_all(&rec);
+        // flushed per record: the writer lives in a static and is never dropped
+        let _ = w.flush();
+    }
+}
+
 /// `FERRIC_Q4_ROUTES_FROM=<file>`: take each block's experts from a routing file (the format
 /// above; `examples/refgen/qwen4exp_layers.cpp` writes the reference's) instead of choosing them.
 /// The weights are still this runtime's own router probabilities, renormalised over the given
@@ -544,9 +626,16 @@ fn forced_route(il: usize, pos: usize) -> Option<&'static [usize]> {
 }
 
 impl Qwen4Exp {
+    /// The trunk alone: the next-N draft block is left in the file.
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Qwen4Exp, String> {
+        Self::load_with(ctx, g, false)
+    }
+
+    /// As [`Self::load`]; with `draft`, also the next-N draft block (`blk.<n_layer>` and its
+    /// `nextn.*` weights: another 512 expert buffers), for [`Self::draft_wide`].
+    pub fn load_with(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool) -> Result<Qwen4Exp, String> {
         let cfg = Cfg::from_gguf(g)?;
-        let (d, hc, hcd) = (cfg.d, cfg.hc, cfg.hc * cfg.d);
+        let (d, hcd) = (cfg.d, cfg.hc * cfg.d);
         if cfg.n_expert == 0 { return Err("qwen4exp: a file with no experts (dense feed-forward) is not handled".into()); }
         if cfg.n_head % cfg.n_head_kv != 0 { return Err("qwen4exp: head_count is not a multiple of head_count_kv".into()); }
         if cfg.head_v_dim() * cfg.n_v_heads != cfg.d_inner || cfg.n_v_heads % cfg.n_k_heads != 0 {
@@ -564,86 +653,35 @@ impl Qwen4Exp {
             if !covered { return Err(format!("qwen4exp: rope sections {s:?} leave some of the {half} pairs unrotated for text, which is not handled")); }
         }
         let has = |n: &str| g.tensor(n).is_some();
-        // Two matmuls that read the same input: the merged `[a | b]` weight the converter writes,
-        // or the two separate ones stacked the same way.
-        let merged = |m: &str, a: &str, b: &str| -> Result<QMatrix, String> {
-            if has(m) { qm(ctx, g, m) } else { qm_cat(ctx, g, &[a, b]) }
-        };
-        let dims = |n: &str, want: &[usize]| -> Result<(), String> {
-            let t = g.tensor(n).ok_or_else(|| format!("no tensor '{n}'"))?;
-            let got: Vec<usize> = t.dims.iter().map(|&x| x as usize).collect();
-            if got.iter().product::<usize>() != want.iter().product::<usize>() {
-                return Err(format!("{n}: shape {got:?}, expected {want:?}"));
-            }
-            Ok(())
-        };
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
-            let b = |s: &str| format!("blk.{il}.{s}");
-            let hcw = |kind: &str| -> Result<HcW, String> {
-                dims(&b(&format!("hc_{kind}_norm.weight")), &[hcd])?;
-                let down = merged(&b(&format!("hc_{kind}_down_inject.weight")), &b(&format!("hc_{kind}_down.weight")), &b(&format!("hc_{kind}_inject.weight")))?;
-                if down.rows() != cfg.hc_rank + hc || down.cols() != hcd { return Err(format!("blk.{il} hc_{kind} down/inject is {}x{}", down.rows(), down.cols())); }
-                Ok(HcW {
-                    norm: f32t(ctx, g, &b(&format!("hc_{kind}_norm.weight")), &[hcd])?,
-                    down, up: qm(ctx, g, &b(&format!("hc_{kind}_up.weight")))?, inject: true,
-                })
-            };
-            let mixer = if cfg.recurrent[il] {
-                let conv_dim = cfg.key_dim() * 2 + cfg.d_inner;
-                let qkvz = merged(&b("attn_qkv_gate.weight"), &b("attn_qkv.weight"), &b("attn_gate.weight"))?;
-                if qkvz.rows() != conv_dim + cfg.d_inner { return Err(format!("blk.{il} attn_qkv_gate has {} rows", qkvz.rows())); }
-                let beta_alpha = merged(&b("ssm_beta_alpha.weight"), &b("ssm_beta.weight"), &b("ssm_alpha.weight"))?;
-                if beta_alpha.rows() != 2 * cfg.n_v_heads { return Err(format!("blk.{il} ssm_beta_alpha has {} rows", beta_alpha.rows())); }
-                Mixer::Gdn(GdnW {
-                    qkvz, beta_alpha,
-                    conv1d: f32t(ctx, g, &b("ssm_conv1d.weight"), &[conv_dim, cfg.conv_kernel])?,
-                    dt_bias: f32t(ctx, g, &b("ssm_dt.bias"), &[cfg.n_v_heads])?,
-                    a: f32t(ctx, g, &b("ssm_a"), &[cfg.n_v_heads])?,
-                    norm: f32t(ctx, g, &b("ssm_norm.weight"), &[cfg.head_v_dim()])?,
-                    out: qm(ctx, g, &b("ssm_out.weight"))?,
-                })
-            } else {
-                let q = qm(ctx, g, &b("attn_q.weight"))?;
-                if q.rows() != cfg.n_head * cfg.head_dim * 2 { return Err(format!("blk.{il} attn_q has {} rows; expected [q | gate] per head", q.rows())); }
-                let kpool = cfg.compress[il];
-                Mixer::Attn(AttnW {
-                    q, k: qm(ctx, g, &b("attn_k.weight"))?, v: qm(ctx, g, &b("attn_v.weight"))?,
-                    o: qm(ctx, g, &b("attn_output.weight"))?,
-                    q_norm: f32t(ctx, g, &b("attn_q_norm.weight"), &[cfg.head_dim])?,
-                    k_norm: f32t(ctx, g, &b("attn_k_norm.weight"), &[cfg.head_dim])?,
-                    idx_q: qm(ctx, g, &b("indexer.q_proj.weight"))?,
-                    idx_k: qm(ctx, g, &b("indexer.k_proj.weight"))?,
-                    idx_q_norm: g.dequant(&b("indexer.q_norm.weight"))?,
-                    idx_k_norm: g.dequant(&b("indexer.k_norm.weight"))?,
-                    kpool,
-                })
-            };
-            let ple = match &cfg.ple {
-                Some(p) if p.layer == il => {
-                    let w = g.dequant(&b("ple_conv1d.weight"))?;
-                    if w.len() != p.conv_kernel * hcd { return Err(format!("blk.{il} ple_conv1d has {} values", w.len())); }
-                    // GGUF [kernel, hc*d]: channel-major, the kernel's taps fastest.
-                    let taps = (0..p.conv_kernel).map(|k| {
-                        let row: Vec<f32> = (0..hcd).map(|c| w[c * p.conv_kernel + k]).collect();
-                        Tensor::from_vec(ctx, &row, &[hcd])
-                    }).collect();
-                    Some(PleW {
-                        key: qm(ctx, g, &b("ple_key.weight"))?,
-                        value: qm(ctx, g, &b("ple_value.weight"))?,
-                        norm_key: f32t(ctx, g, &b("ple_norm_key.weight"), &[hcd])?,
-                        norm_query: f32t(ctx, g, &b("ple_norm_query.weight"), &[hcd])?,
-                        norm_conv: f32t(ctx, g, &b("ple_norm_conv.weight"), &[hcd])?,
-                        taps,
-                    })
-                }
-                _ => None,
-            };
-            layers.push(Layer { hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, mixer, ffn: Self::load_ffn(ctx, g, il, &cfg)?, ple });
+            layers.push(Self::load_block(ctx, g, &cfg, il, cfg.recurrent[il], cfg.compress[il])?);
             // Each block allocates 512 expert buffers; commit them before the next burst.
             ctx.flush();
         }
+        let nextn = if draft {
+            if cfg.n_nextn != 1 { return Err(format!("qwen4exp: the draft block was asked for, but the file has {} next-N blocks (one is handled)", cfg.n_nextn)); }
+            if cfg.nextn_recurrent { return Err("qwen4exp: a next-N draft block with a gated delta net is not handled (the reference's is attention)".into()); }
+            let il = cfg.n_layer;
+            let b = |s: &str| format!("blk.{il}.nextn.{s}.weight");
+            let eh_proj = qm(ctx, g, &b("eh_proj"))?;
+            if eh_proj.rows() != d || eh_proj.cols() != 2 * d { return Err(format!("blk.{il}.nextn.eh_proj is {}x{}", eh_proj.rows(), eh_proj.cols())); }
+            let n = NextN {
+                layer: Self::load_block(ctx, g, &cfg, il, false, cfg.nextn_compress)?,
+                eh_proj,
+                enorm: f32t(ctx, g, &b("enorm"), &[d])?,
+                hnorm: f32t(ctx, g, &b("hnorm"), &[hcd])?,
+                head_hc: HcW {
+                    norm: f32t(ctx, g, &b("hc_head_norm"), &[hcd])?,
+                    down: qm(ctx, g, &b("hc_head_down"))?,
+                    up: qm(ctx, g, &b("hc_head_up"))?,
+                    inject: false,
+                },
+            };
+            ctx.flush();
+            Some(n)
+        } else { None };
 
         let head_hc = HcW {
             norm: f32t(ctx, g, "output_hc_norm.weight", &[hcd])?,
@@ -678,9 +716,89 @@ impl Qwen4Exp {
             ties_libcxx: std::env::var("FERRIC_QWEN4_TIES").as_deref() == Ok("libcxx"),
             sel_stats: Mutex::new(SelectorStats::default()),
             lm_head: qm(ctx, g, head)?,
-            tok_embd, emb_type, emb_row_bytes, layers, head_hc, ple_table,
+            tok_embd, emb_type, emb_row_bytes, layers, nextn, head_hc, ple_table,
             cfg, ctx: ctx.clone(),
         })
+    }
+
+    /// One block's weights: `recurrent` picks the gated delta net or attention, `kpool` is the
+    /// attention selector's cells per block (0 for none).
+    fn load_block(ctx: &Arc<Context>, g: &impl GgufSource, cfg: &Cfg, il: usize, recurrent: bool, kpool: usize) -> Result<Layer, String> {
+        let (hc, hcd) = (cfg.hc, cfg.hc * cfg.d);
+        let has = |n: &str| g.tensor(n).is_some();
+        // Two matmuls that read the same input: the merged `[a | b]` weight the converter writes,
+        // or the two separate ones stacked the same way.
+        let merged = |m: &str, a: &str, b: &str| -> Result<QMatrix, String> {
+            if has(m) { qm(ctx, g, m) } else { qm_cat(ctx, g, &[a, b]) }
+        };
+        let dims = |n: &str, want: &[usize]| -> Result<(), String> {
+            let t = g.tensor(n).ok_or_else(|| format!("no tensor '{n}'"))?;
+            let got: Vec<usize> = t.dims.iter().map(|&x| x as usize).collect();
+            if got.iter().product::<usize>() != want.iter().product::<usize>() {
+                return Err(format!("{n}: shape {got:?}, expected {want:?}"));
+            }
+            Ok(())
+        };
+        let b = |s: &str| format!("blk.{il}.{s}");
+        let hcw = |kind: &str| -> Result<HcW, String> {
+            dims(&b(&format!("hc_{kind}_norm.weight")), &[hcd])?;
+            let down = merged(&b(&format!("hc_{kind}_down_inject.weight")), &b(&format!("hc_{kind}_down.weight")), &b(&format!("hc_{kind}_inject.weight")))?;
+            if down.rows() != cfg.hc_rank + hc || down.cols() != hcd { return Err(format!("blk.{il} hc_{kind} down/inject is {}x{}", down.rows(), down.cols())); }
+            Ok(HcW {
+                norm: f32t(ctx, g, &b(&format!("hc_{kind}_norm.weight")), &[hcd])?,
+                down, up: qm(ctx, g, &b(&format!("hc_{kind}_up.weight")))?, inject: true,
+            })
+        };
+        let mixer = if recurrent {
+            let conv_dim = cfg.key_dim() * 2 + cfg.d_inner;
+            let qkvz = merged(&b("attn_qkv_gate.weight"), &b("attn_qkv.weight"), &b("attn_gate.weight"))?;
+            if qkvz.rows() != conv_dim + cfg.d_inner { return Err(format!("blk.{il} attn_qkv_gate has {} rows", qkvz.rows())); }
+            let beta_alpha = merged(&b("ssm_beta_alpha.weight"), &b("ssm_beta.weight"), &b("ssm_alpha.weight"))?;
+            if beta_alpha.rows() != 2 * cfg.n_v_heads { return Err(format!("blk.{il} ssm_beta_alpha has {} rows", beta_alpha.rows())); }
+            Mixer::Gdn(GdnW {
+                qkvz, beta_alpha,
+                conv1d: f32t(ctx, g, &b("ssm_conv1d.weight"), &[conv_dim, cfg.conv_kernel])?,
+                dt_bias: f32t(ctx, g, &b("ssm_dt.bias"), &[cfg.n_v_heads])?,
+                a: f32t(ctx, g, &b("ssm_a"), &[cfg.n_v_heads])?,
+                norm: f32t(ctx, g, &b("ssm_norm.weight"), &[cfg.head_v_dim()])?,
+                out: qm(ctx, g, &b("ssm_out.weight"))?,
+            })
+        } else {
+            let q = qm(ctx, g, &b("attn_q.weight"))?;
+            if q.rows() != cfg.n_head * cfg.head_dim * 2 { return Err(format!("blk.{il} attn_q has {} rows; expected [q | gate] per head", q.rows())); }
+                            Mixer::Attn(AttnW {
+                q, k: qm(ctx, g, &b("attn_k.weight"))?, v: qm(ctx, g, &b("attn_v.weight"))?,
+                o: qm(ctx, g, &b("attn_output.weight"))?,
+                q_norm: f32t(ctx, g, &b("attn_q_norm.weight"), &[cfg.head_dim])?,
+                k_norm: f32t(ctx, g, &b("attn_k_norm.weight"), &[cfg.head_dim])?,
+                idx_q: qm(ctx, g, &b("indexer.q_proj.weight"))?,
+                idx_k: qm(ctx, g, &b("indexer.k_proj.weight"))?,
+                idx_q_norm: g.dequant(&b("indexer.q_norm.weight"))?,
+                idx_k_norm: g.dequant(&b("indexer.k_norm.weight"))?,
+                kpool,
+            })
+        };
+        let ple = match &cfg.ple {
+            Some(p) if p.layer == il => {
+                let w = g.dequant(&b("ple_conv1d.weight"))?;
+                if w.len() != p.conv_kernel * hcd { return Err(format!("blk.{il} ple_conv1d has {} values", w.len())); }
+                // GGUF [kernel, hc*d]: channel-major, the kernel's taps fastest.
+                let taps = (0..p.conv_kernel).map(|k| {
+                    let row: Vec<f32> = (0..hcd).map(|c| w[c * p.conv_kernel + k]).collect();
+                    Tensor::from_vec(ctx, &row, &[hcd])
+                }).collect();
+                Some(PleW {
+                    key: qm(ctx, g, &b("ple_key.weight"))?,
+                    value: qm(ctx, g, &b("ple_value.weight"))?,
+                    norm_key: f32t(ctx, g, &b("ple_norm_key.weight"), &[hcd])?,
+                    norm_query: f32t(ctx, g, &b("ple_norm_query.weight"), &[hcd])?,
+                    norm_conv: f32t(ctx, g, &b("ple_norm_conv.weight"), &[hcd])?,
+                    taps,
+                })
+            }
+            _ => None,
+        };
+        Ok(Layer { hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, mixer, ffn: Self::load_ffn(ctx, g, il, cfg)?, ple })
     }
 
     /// Router, the routed experts (one packed weight pair each), the shared expert and its gate.
@@ -779,7 +897,11 @@ impl Qwen4Exp {
     /// runs once over the rows that chose it, and the results are put back in row order. (The
     /// shared `MoeFfn::forward` reaches the same numbers one row at a time; a long prompt is
     /// several hundred times more dispatches that way.)
-    fn moe(&self, h: &Tensor, m: &MoeFfn, il: usize, pos: usize) -> Tensor {
+    ///
+    /// `pos` is the position of the first row when the rows are consecutive positions of one
+    /// sequence; `None` when they are different sequences (a decode batch), where the routing
+    /// files, which are keyed by position, do not apply.
+    fn moe(&self, h: &Tensor, m: &MoeFfn, il: usize, pos: Option<usize>) -> Tensor {
         let c = &self.cfg;
         let (t, d, k, ne) = (h.shape[0], c.d, c.n_expert_used, c.n_expert);
         let MoeExperts::PerExpert(experts) = &m.experts else { unreachable!("qwen4exp loads one weight pair per expert") };
@@ -794,16 +916,19 @@ impl Qwen4Exp {
             order.clear();
             order.extend(0..ne);
             order.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
-            let sel: &[usize] = match forced_route(il, pos + row) {
+            let sel: &[usize] = match pos.and_then(|p| forced_route(il, p + row)) {
                 Some(f) => { assert!(f.iter().all(|&e| e < ne), "routing file names an expert past {ne}"); f }
                 None => &order[..k],
             };
-            assert_eq!(sel.len(), k, "block {il} position {}: {} experts given, {k} expected", pos + row, sel.len());
+            assert_eq!(sel.len(), k, "block {il} row {row}: {} experts given, {k} expected", sel.len());
             // softmax, then the chosen probabilities renormalised to sum to one (the reference
             // clamps the sum at 2^-14, the smallest normal half float)
             let sum: f32 = sel.iter().map(|&e| p[e] / total).sum::<f32>().max(1.0 / 16384.0);
             for (slot, &e) in sel.iter().enumerate() { chosen[e].push((row as u32, slot, p[e] / total / sum)); }
-            route_log(il, pos + row, sel, (p[order[k - 1]] - p[order[k.min(ne - 1)]]) / total);
+            if let Some(pos) = pos {
+                route_log(il, pos + row, sel, (p[order[k - 1]] - p[order[k.min(ne - 1)]]) / total);
+                router_log(il, pos + row, &order[..k], lg);
+            }
         }
         let mut parts: Vec<Tensor> = Vec::new();
         let mut back = vec![0u32; t * k];
@@ -860,6 +985,52 @@ impl Qwen4Exp {
         // RMS norm per value head, gated by sigmoid(z): the one numerical difference from Qwen3.5.
         let z = proj.narrow(1, qo, zo).contiguous();
         o.rmsnorm(&w.norm, c.eps).reshape(&[t, nv * dv]).mul(&z.sigmoid()).matmul_q(&w.out)
+    }
+
+    /// Rows of different sequences, joined in order.
+    fn stack_rows(mut rows: Vec<Tensor>) -> Tensor {
+        while rows.len() > 1 {
+            rows = rows.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
+        }
+        rows.remove(0)
+    }
+
+    /// The gated delta net for one token of each of several sequences. The projections and the
+    /// per-row arithmetic run once over all rows; the conv window and the recurrent state are one
+    /// per sequence and are read and written only through that sequence's cache. (Handed stacked
+    /// rows, the conv and the recurrence would take them for consecutive steps of ONE sequence.)
+    fn gdn_batch(&self, h: &Tensor, w: &GdnW, caches: &mut [&mut Cache], il: usize) -> Tensor {
+        let c = &self.cfg;
+        let (n, nk, nv) = (h.shape[0], c.n_k_heads, c.n_v_heads);
+        let (dk, dv, kd) = (c.head_k_dim, c.head_v_dim(), c.key_dim());
+        let (qo, zo) = (2 * kd + c.d_inner, c.d_inner);
+        let proj = h.matmul_q(&w.qkvz);
+        let ba = h.matmul_q(&w.beta_alpha);
+        let ab = ba.narrow(1, nv, nv).cat(&ba.narrow(1, 0, nv), 1);
+        let gb = nn::gdn_gate(&ab, &w.dt_bias, &w.a, nv, 0);
+        let pad = c.conv_kernel - 1;
+        let (mut conv_rows, mut v_rows, mut tails, mut prev_states) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, cc) in caches.iter_mut().enumerate() {
+            let (prev_conv, prev_state) = match std::mem::replace(&mut cc.layers[il], LayerState::Empty) {
+                LayerState::Gdn { state, conv } => (conv, Some(state)),
+                _ => (Tensor::zeros(&self.ctx, &[pad, qo]), None),
+            };
+            let (cv, tail, vv) = nn::gdn_conv(&proj.narrow(0, i, 1), &prev_conv, &w.conv1d, qo, c.conv_kernel, c.d_inner, 2 * kd);
+            conv_rows.push(cv);
+            v_rows.push(vv);
+            tails.push(tail);
+            prev_states.push(prev_state);
+        }
+        let (q, k) = nn::gdn_qk(&Self::stack_rows(conv_rows), nk, dk, nv / nk, qo, 1.0 / (dk as f32).sqrt(), c.eps);
+        let v = Self::stack_rows(v_rows).reshape(&[n, nv, dv]);
+        let mut outs = Vec::with_capacity(n);
+        for (i, (cc, tail)) in caches.iter_mut().zip(tails).enumerate() {
+            let (o, state) = q.narrow(0, i, 1).gated_delta_rule_stateful(&k.narrow(0, i, 1), &v.narrow(0, i, 1), &gb.narrow(0, i, 1), nv, dk, dv, prev_states[i].as_ref());
+            outs.push(o.reshape(&[1, nv * dv]));
+            cc.layers[il] = LayerState::Gdn { state, conv: tail };
+        }
+        let z = proj.narrow(1, qo, zo).contiguous();
+        Self::stack_rows(outs).reshape(&[n, nv, dv]).rmsnorm(&w.norm, c.eps).reshape(&[n, nv * dv]).mul(&z.sigmoid()).matmul_q(&w.out)
     }
 
     /// Take the new cells' raw selector keys, and pool every block they complete.
@@ -934,7 +1105,8 @@ impl Qwen4Exp {
         Tensor::from_vec(&self.ctx, &m, &[t, s])
     }
 
-    fn attn(&self, h: &Tensor, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+    /// The projections of attention, before rotary: queries, the output gate, keys and values.
+    fn attn_proj(&self, h: &Tensor, w: &AttnW) -> (Tensor, Tensor, Tensor, Tensor) {
         let c = &self.cfg;
         let (t, hd, nh, nkv) = (h.shape[0], c.head_dim, c.n_head, c.n_head_kv);
         // Each query head packs [q | gate].
@@ -942,21 +1114,27 @@ impl Qwen4Exp {
         let q = qf.narrow(2, 0, hd).rmsnorm(&w.q_norm, c.eps).reshape(&[t, nh * hd]);
         let gate = qf.narrow(2, hd, hd).contiguous().reshape(&[t, nh * hd]);
         let k = h.matmul_q(&w.k).reshape(&[t, nkv, hd]).rmsnorm(&w.k_norm, c.eps).reshape(&[t, nkv * hd]);
-        let v = h.matmul_q(&w.v);
-        let q = self.rope(&q, nh, pos);
-        let k = self.rope(&k, nkv, pos);
+        (q, gate, k, h.matmul_q(&w.v))
+    }
 
+    /// One sequence's part of attention: its rows (`h`, with unrotated `q` and `k`, `v`, and the
+    /// raw selector keys when the block has a selector) at positions `pos..`, against its own
+    /// cells. Returns the heads' outputs before the gate.
+    fn attn_seq(&self, h: &Tensor, (q, k, v): (&Tensor, &Tensor, &Tensor), raw: Option<&[f32]>, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+        let c = &self.cfg;
+        let (t, nh, nkv) = (h.shape[0], c.n_head, c.n_head_kv);
+        let q = self.rope(q, nh, pos);
+        let k = self.rope(k, nkv, pos);
         let (kc, vc, mut idx) = match std::mem::replace(st, LayerState::Empty) {
-            LayerState::Attn { k: pk, v: pv, idx } => (pk.cat(&k, 0), pv.cat(&v, 0), idx),
-            _ => (k, v, IdxState::default()),
+            LayerState::Attn { k: pk, v: pv, idx } => (pk.cat(&k, 0), pv.cat(v, 0), idx),
+            _ => (k, v.clone(), IdxState::default()),
         };
         let s = kc.shape[0];
         assert_eq!(s, pos + t, "qwen4exp: the cache holds {} cells at position {pos}", s - t);
         let mut select = false;
-        if let Some(n_top) = c.idx_top_k.checked_div(w.kpool) {
+        if let (Some(n_top), Some(raw)) = (c.idx_top_k.checked_div(w.kpool), raw) {
             // Raw keys are kept from the first token on: blocks are pooled from them much later.
-            let raw = pollster::block_on(h.matmul_q(&w.idx_k).to_vec());
-            self.idx_append(&mut idx, &raw, w);
+            self.idx_append(&mut idx, raw, w);
             // The last query sees the most complete blocks; nothing is dropped until they exceed
             // the budget of `n_top`.
             select = s >= (n_top + 1) * w.kpool;
@@ -971,7 +1149,31 @@ impl Qwen4Exp {
             nn::causal_attention_kv(&q, &kc, &vc, nh, nkv, 0.0)
         };
         *st = LayerState::Attn { k: kc, v: vc, idx };
+        o
+    }
+
+    fn attn(&self, h: &Tensor, w: &AttnW, st: &mut LayerState, pos: usize) -> Tensor {
+        let (q, gate, k, v) = self.attn_proj(h, w);
+        let raw = (w.kpool > 0).then(|| pollster::block_on(h.matmul_q(&w.idx_k).to_vec()));
+        let o = self.attn_seq(h, (&q, &k, &v), raw.as_deref(), w, st, pos);
         o.mul(&gate.sigmoid()).matmul_q(&w.o)
+    }
+
+    /// Attention for one token of each of several sequences: the projections run once over all
+    /// rows; each row is then rotated to its own sequence's position and attends its own
+    /// sequence's cells, chosen by its own sequence's selector blocks.
+    fn attn_batch(&self, h: &Tensor, w: &AttnW, caches: &mut [&mut Cache], il: usize) -> Tensor {
+        let n = h.shape[0];
+        let (q, gate, k, v) = self.attn_proj(h, w);
+        let raw = (w.kpool > 0).then(|| pollster::block_on(h.matmul_q(&w.idx_k).to_vec()));
+        let dim = self.cfg.idx_dim;
+        let mut outs = Vec::with_capacity(n);
+        for (i, cc) in caches.iter_mut().enumerate() {
+            let row = |x: &Tensor| x.narrow(0, i, 1).contiguous();
+            let pos = cc.pos;
+            outs.push(self.attn_seq(&row(h), (&row(&q), &row(&k), &row(&v)), raw.as_ref().map(|r| &r[i * dim..(i + 1) * dim]), w, &mut cc.layers[il], pos));
+        }
+        Self::stack_rows(outs).mul(&gate.sigmoid()).matmul_q(&w.o)
     }
 
     /// The table rows of every token, gathered and laid out one token per row with the heads side
@@ -990,9 +1192,9 @@ impl Qwen4Exp {
         Ok(Tensor::from_vec(&self.ctx, &v, &[tokens.len(), p.n_heads() * p.dim]))
     }
 
-    /// The per-layer embedding block: a gated value on every stream, plus a dilated depthwise
-    /// causal conv over the gated value's history.
-    fn ple(&self, x: &Tensor, emb: &Tensor, w: &PleW, cache: &mut Cache) -> Tensor {
+    /// The per-layer embedding's value, gated per stream (`[T, hc*d]`), and that value normed for
+    /// the conv. Every row on its own.
+    fn ple_gated(&self, x: &Tensor, emb: &Tensor, w: &PleW) -> (Tensor, Tensor) {
         let (t, hc, d) = (x.shape[0], self.cfg.hc, self.cfg.d);
         let p = self.cfg.ple.as_ref().expect("ple");
         let key = self.grouped_norm(&emb.matmul_q(&w.key), &w.norm_key);
@@ -1012,21 +1214,37 @@ impl Qwen4Exp {
         let gated = value.reshape(&[t, 1, d]).mul(&gate).reshape(&[t, hc * d]);
         trace("ple_gated_value", p.layer, &gated);
         let normalized = self.grouped_norm(&gated, &w.norm_conv);
+        (gated, normalized)
+    }
+
+    /// The dilated depthwise causal conv over one sequence's normed gated values, before its
+    /// activation: `normalized` holds that sequence's new rows, `hist` the rows it carried.
+    fn ple_conv(&self, normalized: &Tensor, w: &PleW, hist: &mut Option<Tensor>) -> Tensor {
+        let (t, hcd) = (normalized.shape[0], self.cfg.hc * self.cfg.d);
+        let p = self.cfg.ple.as_ref().expect("ple");
         // out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation], dilation = the n-gram size. The
         // rows of earlier calls are prepended, so a chunked prefill equals a single one.
         let (kern, dil) = (p.conv_kernel, p.ngram);
-        let hist = (kern - 1) * dil;
-        let full = match cache.ple_hist.take() {
-            Some(h) => h.cat(&normalized, 0),
-            None => Tensor::zeros(&self.ctx, &[hist, hc * d]).cat(&normalized, 0),
+        let n_hist = (kern - 1) * dil;
+        let full = match hist.take() {
+            Some(h) => h.cat(normalized, 0),
+            None => Tensor::zeros(&self.ctx, &[n_hist, hcd]).cat(normalized, 0),
         };
         let mut conv: Option<Tensor> = None;
         for (k, tap) in w.taps.iter().enumerate() {
             let term = full.narrow(0, k * dil, t).mul(tap);
             conv = Some(match conv { Some(a) => a.add(&term), None => term });
         }
-        cache.ple_hist = Some(full.narrow(0, t, hist).contiguous());
-        let conv = conv.expect("kernel").silu();
+        *hist = Some(full.narrow(0, t, n_hist).contiguous());
+        conv.expect("kernel")
+    }
+
+    /// The per-layer embedding block: a gated value on every stream, plus a dilated depthwise
+    /// causal conv over the gated value's history.
+    fn ple(&self, x: &Tensor, emb: &Tensor, w: &PleW, cache: &mut Cache) -> Tensor {
+        let p = self.cfg.ple.as_ref().expect("ple");
+        let (gated, normalized) = self.ple_gated(x, emb, w);
+        let conv = self.ple_conv(&normalized, w, &mut cache.ple_hist).silu();
         trace("ple_conv_out", p.layer, &conv);
         x.add(&gated.add(&conv))
     }
@@ -1056,18 +1274,61 @@ impl Qwen4Exp {
     /// every intermediate bounded. One pass over a few thousand rows of the four-stream residual
     /// runs into per-dispatch limits.
     pub fn forward_hidden_cached(&self, tokens: &[u32], cache: &mut Cache) -> Tensor {
-        if tokens.len() > Self::MAX_ROWS {
-            let mut parts: Vec<Tensor> = tokens.chunks(Self::MAX_ROWS).map(|c| self.forward_rows(c, cache)).collect();
-            while parts.len() > 1 {
-                parts = parts.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
-            }
-            return parts.remove(0);
-        }
-        self.forward_rows(tokens, cache)
+        Self::stack_rows(tokens.chunks(Self::MAX_ROWS).map(|c| self.head(&self.forward_rows(c, cache))).collect())
     }
+
+    /// The four streams after the last block, `[T, hc*d]`, before the output mixer: what the
+    /// next-N draft block reads. [`Self::head`] of it is [`Self::forward_hidden_cached`].
+    pub fn forward_wide(&self, tokens: &[u32], cache: &mut Cache) -> Tensor {
+        Self::stack_rows(tokens.chunks(Self::MAX_ROWS).map(|c| self.forward_rows(c, cache)).collect())
+    }
+
+    /// The output mixer on rows of [`Self::forward_wide`] (at most [`Self::MAX_ROWS`] at a time).
+    pub fn head(&self, wide: &Tensor) -> Tensor { self.hc_mix(wide, &self.head_hc, self.cfg.n_layer).0 }
 
     /// Rows per pass of [`Self::forward_hidden_cached`].
     pub const MAX_ROWS: usize = 1024;
+
+    /// **Batched decode**: advance several independent sequences by one token each in one pass.
+    /// `tokens[i]` is the next token of `caches[i]`; row `i` of the result (`[N, n_vocab]`) is that
+    /// sequence's logits. Each sequence must have been fed its prompt through its own cache.
+    ///
+    /// What is one per sequence stays with its sequence: the delta-net state and conv window
+    /// (`gdn_batch`), the attention cells, position and selector blocks (`attn_batch`), the
+    /// per-layer embedding's token history and conv window. Everything else (the stream mixers,
+    /// the projections, the experts, the output head) is per-row arithmetic and runs once over all
+    /// rows. `examples/batched_decode_qwen4exp.rs` checks every sequence of a batch against the
+    /// same sequence decoded alone.
+    pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
+        let (n, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
+        assert_eq!(n, caches.len(), "forward_batch needs exactly one token per sequence");
+        assert!(n > 0, "forward_batch needs at least one sequence");
+        let ple_emb = self.cfg.ple.as_ref().map(|_| {
+            Self::stack_rows(tokens.iter().zip(caches.iter_mut())
+                .map(|(&t, c)| self.ple_embed(&[t], c).unwrap_or_else(|e| panic!("qwen4exp: {e}"))).collect())
+        });
+        let mut x = self.embed(tokens).reshape(&[n, 1, d]).broadcast_to(&[n, hc, d]).contiguous().reshape(&[n, hc * d]);
+        for (il, l) in self.layers.iter().enumerate() {
+            if let (Some(w), Some(e)) = (&l.ple, &ple_emb) {
+                let (gated, normalized) = self.ple_gated(&x, e, w);
+                let conv = Self::stack_rows(caches.iter_mut().enumerate()
+                    .map(|(i, c)| self.ple_conv(&normalized.narrow(0, i, 1).contiguous(), w, &mut c.ple_hist)).collect());
+                x = x.add(&gated.add(&conv.silu()));
+            }
+            let (h, inj) = self.hc_mix(&x, &l.hc_attn, il);
+            let y = match &l.mixer {
+                Mixer::Gdn(w) => self.gdn_batch(&h, w, caches, il),
+                Mixer::Attn(w) => self.attn_batch(&h, w, caches, il),
+            };
+            x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+            let (h, inj) = self.hc_mix(&x, &l.hc_ffn, il);
+            let y = self.moe(&h, &l.ffn, il, None);
+            x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+        }
+        // After the blocks: attention reads `pos` as the position of the token being fed.
+        for c in caches.iter_mut() { c.pos += 1; }
+        self.logits(&self.head(&x))
+    }
 
     fn forward_rows(&self, tokens: &[u32], cache: &mut Cache) -> Tensor {
         let (t, hc, d) = (tokens.len(), self.cfg.hc, self.cfg.d);
@@ -1092,13 +1353,76 @@ impl Qwen4Exp {
             x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
             trace("hc_combine", il, &x);
             let (h, inj) = self.hc_mix(&x, &l.hc_ffn, il);
-            let y = self.moe(&h, &l.ffn, il, pos);
+            let y = self.moe(&h, &l.ffn, il, Some(pos));
             trace("ffn_out", il, &y);
             x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
             trace("l_last", il, &x);
         }
         cache.pos += t;
-        self.hc_mix(&x, &self.head_hc, self.cfg.n_layer).0
+        x
+    }
+
+    /// Whether the next-N draft block was loaded ([`Self::load_with`]).
+    pub fn has_draft(&self) -> bool { self.nextn.is_some() }
+
+    /// The next-N draft block on pairs: `tokens[i]` with `wide[i]`, the wide residual
+    /// (`[T, hc*d]`) of the position BEFORE that token: the trunk's ([`Self::forward_wide`]) for a
+    /// committed token, or this block's own previous output while a draft chains. The pairs sit
+    /// at consecutive positions from `dc.pos` (a token's own position). Returns the block's wide
+    /// residual for every pair; [`Self::draft_logits`] of row `i` guesses the token after
+    /// `tokens[i]`.
+    ///
+    /// ```text
+    /// x      = eh_proj . [enorm(token_embd[tok]) | hnorm(wide) stream s]      per stream s
+    /// block  = attention with its own cells and selector, then the experts, as a trunk block
+    /// logits = output . mix(x, nextn.hc_head)
+    /// ```
+    pub fn draft_wide(&self, tokens: &[u32], wide: &Tensor, dc: &mut DraftCache) -> Tensor {
+        let nx = self.nextn.as_ref().expect("qwen4exp: the draft block was not loaded (load_with(.., true))");
+        let (t, hc, d, il) = (tokens.len(), self.cfg.hc, self.cfg.d, self.cfg.n_layer);
+        assert!(t > 0 && wide.shape[..] == [t, hc * d], "draft_wide: {t} tokens with residual rows {:?}", wide.shape);
+        if t > Self::MAX_ROWS {
+            let mut parts = Vec::new();
+            for (i, c) in tokens.chunks(Self::MAX_ROWS).enumerate() {
+                parts.push(self.draft_wide(c, &wide.narrow(0, i * Self::MAX_ROWS, c.len()).contiguous(), dc));
+            }
+            return Self::stack_rows(parts);
+        }
+        let eps = self.cfg.eps;
+        let e = self.embed(tokens).rmsnorm(&nx.enorm, eps).reshape(&[t, 1, d]).broadcast_to(&[t, hc, d]).contiguous();
+        let h = wide.rmsnorm(&nx.hnorm, eps).reshape(&[t, hc, d]);
+        let mut x = e.cat(&h, 2).reshape(&[t * hc, 2 * d]).matmul_q(&nx.eh_proj).reshape(&[t, hc * d]);
+        trace("mtp_eh_proj", il, &x);
+        let l = &nx.layer;
+        let (hm, inj) = self.hc_mix(&x, &l.hc_attn, il);
+        let Mixer::Attn(w) = &l.mixer else { unreachable!("the draft block is attention (checked at load)") };
+        let y = self.attn(&hm, w, &mut dc.layer, dc.pos);
+        x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+        let (hm, inj) = self.hc_mix(&x, &l.hc_ffn, il);
+        let y = self.moe(&hm, &l.ffn, il, None);
+        x = self.hc_combine(&x, &y, inj.as_ref().expect("block mixer"));
+        trace("h_nextn", il, &x);
+        dc.pos += t;
+        x
+    }
+
+    /// The pairs of a sequence's first `tokens`, whose trunk residuals are `wide` (one row per
+    /// token, from [`Self::forward_wide`]): token `p` with the residual of `p - 1`, and the first
+    /// token with zeros, as the reference's driver starts a sequence. Returns the block's
+    /// residual for every pair.
+    pub fn draft_start(&self, tokens: &[u32], wide: &Tensor, dc: &mut DraftCache) -> Tensor {
+        let (n, hcd) = (tokens.len(), self.cfg.hc * self.cfg.d);
+        assert!(dc.pos == 0 && n > 0 && wide.shape[..] == [n, hcd], "draft_start: a fresh draft cache and one residual row per token");
+        let zeros = Tensor::zeros(&self.ctx, &[1, hcd]);
+        let shifted = if n > 1 { zeros.cat(&wide.narrow(0, 0, n - 1), 0) } else { zeros };
+        self.draft_wide(tokens, &shifted, dc)
+    }
+
+    /// The draft block's logits for rows of [`Self::draft_wide`]: its own output mixer, then the
+    /// trunk's output head.
+    pub fn draft_logits(&self, wide: &Tensor) -> Tensor {
+        let nx = self.nextn.as_ref().expect("qwen4exp: the draft block was not loaded");
+        self.logits(&self.hc_mix(wide, &nx.head_hc, self.cfg.n_layer).0)
     }
 }
 
