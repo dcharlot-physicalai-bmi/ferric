@@ -38,6 +38,8 @@ use wgpu::util::DeviceExt;
 
 /// A read-only shared mapping of one file. Kept alive by every [`Span`] cut from it.
 pub struct FileMap {
+    #[cfg(unix)]
+    file: std::fs::File,
     ptr: *mut u8,
     len: usize,
     map_len: usize,
@@ -59,7 +61,7 @@ impl FileMap {
         // process's own memory; a shared read-only one stays the file's.
         let p = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
         if p == libc::MAP_FAILED { return Err(std::io::Error::last_os_error()); }
-        Ok(Arc::new(FileMap { ptr: p as *mut u8, len, map_len, page }))
+        Ok(Arc::new(FileMap { file: f, ptr: p as *mut u8, len, map_len, page }))
     }
     #[cfg(not(unix))]
     pub fn open(_path: impl AsRef<std::path::Path>) -> std::io::Result<Arc<FileMap>> {
@@ -84,6 +86,23 @@ impl FileMap {
     pub fn will_need(&self, off: u64, len: usize) {
         #[cfg(unix)]
         { let (s, n) = self.pages(off, len); unsafe { libc::madvise(self.ptr.add(s) as *mut _, n, libc::MADV_WILLNEED); } }
+        #[cfg(not(unix))]
+        { let _ = (off, len); }
+    }
+    /// Bring a range into memory now, by reading it. Returns when the bytes are in the file cache,
+    /// which is the same memory the mapping shows; the bytes read are thrown away.
+    pub fn read_in(&self, off: u64, len: usize) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0u8; len.min(1 << 20)];
+            let (mut at, end) = (off, (off + len as u64).min(self.len as u64));
+            while at < end {
+                let n = ((end - at) as usize).min(buf.len());
+                // A failed read is not an error here: the kernel's own touch will bring the page in.
+                match self.file.read_at(&mut buf[..n], at) { Ok(0) | Err(_) => return, Ok(k) => at += k as u64 }
+            }
+        }
         #[cfg(not(unix))]
         { let _ = (off, len); }
     }
@@ -291,10 +310,11 @@ fn vulkan_span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> 
 // ---- holding: which spans are held as device buffers right now ----
 //
 // ⭐ MEASURED 2026-12-25 (M3 Ultra, macOS 27, Qwen3-8B Q4_K_M): a Metal buffer that adopts file
-// pages KEEPS THEM IN MEMORY once a kernel has read it. With all 254 buffers alive, asking the system
-// to drop the file's pages released 0.33 GB of 4.68 GB. So "the weights are only file pages" is true
-// for what the process is charged, and NOT yet true for what the machine must hold: while a buffer
-// lives, its pages are pinned.
+// pages KEEPS THEM IN MEMORY after a kernel has read it. With all 254 buffers alive, asking the system
+// to drop the file's pages released 0.33 GB of 4.68 GB. MEASURED 2026-12-26: it keeps them for about a
+// second after its last use (all there at 0.8 s, none at 1.6 s), not for as long as it lives. So "the
+// weights are only file pages" is true for what the process is charged, and NOT for what the machine
+// must hold: a weight every token uses is never given back while its buffer lives.
 //
 // Making a buffer costs microseconds and moves no data (254 of them: 1.3 ms). So the way to bound
 // memory is to bound which buffers are alive. Where the bytes were served from changes time, never
@@ -311,14 +331,89 @@ fn vulkan_span(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> 
 // flight, and once it is gone the pages are ordinary file cache that the system reclaims when it
 // needs room, which is the system's decision to make. [`release_all`] is the explicit hand-back.
 
+//
+// ⭐ A MIXTURE'S EXPERTS ARE THE OTHER KIND OF WEIGHT, and they have the other policy. Which ones a
+// token uses is the router's choice (8 of 256 in Qwen4), so they are not touched in a fixed order and
+// how often an expert has been chosen does say something about whether it will be again. A span made
+// with [`QFile::chosen`] is therefore never pinned; when room is needed the least-used one goes first,
+// by a use count that halves every [`HALF_LIFE`] tokens and outlives the span itself (as
+// `ferric-tier`'s `ExpertCache` counts it). A weight every token needs is worth more per byte than any
+// expert, so experts go before those do.
+
 type Slot = Arc<std::sync::Mutex<Option<Span>>>;
-struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, born: u64, pinned: bool }
+/// Bytes of a file: which, from where, how many.
+type FileRange = (Arc<FileMap>, u64, usize);
+/// Where a held span stands when room is needed.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// Kept for good.
+    Pinned,
+    /// Used every token, no room to keep it: oldest out first.
+    Ring(u64),
+    /// A chosen expert: `(use score as ordered bits, last use)`, lowest out first.
+    Chosen(u64, u64),
+}
+struct Held { slot: std::sync::Weak<std::sync::Mutex<Option<Span>>>, map: Arc<FileMap>, off: u64, len: usize, bytes: u64, class: Class }
 #[derive(Default)]
-struct Holding { clock: u64, bytes: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64,
+struct Holding { clock: u64, bytes: u64, pinned: u64, budget: Option<u64>, budget_read: bool, held: std::collections::HashMap<u64, Held>, releases: u64,
+                 /// The spans that may be let go, in the order they go: experts, then the ring.
+                 chosen: std::collections::BTreeSet<(u64, u64, u64)>, ring: std::collections::BTreeSet<(u64, u64)>,
+                 /// Tokens fed so far ([`tick`]): the clock an expert's use count fades by.
+                 tokens: u64, uses: u64, adopted: u64, adopted_bytes: u64,
+                 /// Spans let go and not adopted again since [`hand_back`] last ran, once it has run.
+                 gone: Option<std::collections::HashMap<u64, FileRange>>,
                  /// Which weight was used after which, as last seen: `id -> (next id, its file range)`.
                  after: std::collections::HashMap<u64, (u64, Arc<FileMap>, u64, usize)>, last: Option<u64> }
 static HOLDING: std::sync::Mutex<Option<Holding>> = std::sync::Mutex::new(None);
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Tokens over which an expert's use count halves (`ferric-tier`'s `DECAY_TOKENS`).
+pub const HALF_LIFE: f64 = 16.0;
+
+impl Holding {
+    fn enter(&mut self, id: u64, v: Held) {
+        self.bytes += v.bytes;
+        if let Some(gone) = &mut self.gone { gone.remove(&id); }
+        match v.class {
+            Class::Pinned => self.pinned += v.bytes,
+            Class::Ring(born) => { self.ring.insert((born, id)); }
+            Class::Chosen(score, last) => { self.chosen.insert((score, last, id)); }
+        }
+        self.held.insert(id, v);
+    }
+    fn leave(&mut self, id: u64) -> Option<Held> {
+        let v = self.held.remove(&id)?;
+        self.bytes -= v.bytes;
+        match v.class {
+            Class::Pinned => self.pinned -= v.bytes,
+            Class::Ring(born) => { self.ring.remove(&(born, id)); }
+            Class::Chosen(score, last) => { self.chosen.remove(&(score, last, id)); }
+        }
+        Some(v)
+    }
+    /// A held expert was used again: move it up the order.
+    fn touch(&mut self, id: u64, score: u64, last: u64) {
+        let Some(v) = self.held.get_mut(&id) else { return };
+        if let Class::Chosen(s0, l0) = v.class {
+            v.class = Class::Chosen(score, last);
+            self.chosen.remove(&(s0, l0, id));
+            self.chosen.insert((score, last, id));
+        }
+    }
+    /// The next span to let go so that `using` can stay, or `None` when only pinned spans are left.
+    fn next_out(&self, using: u64) -> Option<u64> {
+        self.chosen.iter().map(|k| k.2).find(|id| *id != using)
+            .or_else(|| self.ring.iter().map(|k| k.1).find(|id| *id != using))
+    }
+}
+
+/// A use count that halves every [`HALF_LIFE`] tokens, kept as its base-2 logarithm at token zero, so
+/// that nothing has to be aged: two counts compare the same way whenever they are compared.
+fn used_again(score: f64, tokens: u64, uses: usize) -> f64 {
+    let now = tokens as f64 / HALF_LIFE + (uses.max(1) as f64).log2();
+    let (hi, lo) = if score > now { (score, now) } else { (now, score) };
+    hi + (1.0 + (lo - hi).exp2()).log2()
+}
 
 fn holding<R>(f: impl FnOnce(&mut Holding) -> R) -> R {
     let mut g = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -332,20 +427,99 @@ fn holding<R>(f: impl FnOnce(&mut Holding) -> R) -> R {
 
 /// Bound the bytes of file-backed weights held as device buffers (`None`: no bound). Also settable
 /// once from `FERRIC_FILE_BUDGET_MB`. A weight in use is never let go, so the working set of one
-/// multiply always fits whatever the bound.
+/// multiply always fits whatever the bound. Weights already held stay as they are: set the bound before
+/// the first multiply, or [`release_all`] after it.
 pub fn set_budget(bytes: Option<u64>) { holding(|h| { h.budget_read = true; h.budget = bytes; }); }
 
 /// `(bytes held as device buffers now, spans let go so far)`. Reporting only.
 pub fn held() -> (u64, u64) { holding(|h| (h.bytes, h.releases)) }
 
+/// What holding has done since the process started. Reporting only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeldStats {
+    pub bytes: u64, pub spans: usize, pub pinned_bytes: u64, pub let_go: u64,
+    /// Uses of a chosen expert's span, and how many of them had to adopt it first.
+    pub chosen_uses: u64, pub chosen_adopted: u64, pub chosen_adopted_bytes: u64,
+}
+pub fn held_stats() -> HeldStats {
+    holding(|h| HeldStats { bytes: h.bytes, spans: h.held.len(), pinned_bytes: h.pinned, let_go: h.releases,
+                            chosen_uses: h.uses, chosen_adopted: h.adopted, chosen_adopted_bytes: h.adopted_bytes })
+}
+
+/// A model has been fed `tokens` more tokens. Experts' use counts fade by this clock; a runtime that
+/// never calls it gets plain counts.
+pub fn tick(tokens: usize) { holding(|h| h.tokens += tokens as u64); }
+
+/// Bring in the bytes of the given spans that are not in memory, all of them at once, before the
+/// kernels that read them are recorded.
+///
+/// The router has just named a layer's experts, so their bytes are known to be needed and nothing
+/// else has asked for them. Left to the graphics unit, a missing page is read when its buffer is
+/// first used, one buffer after the other; the drive serves many requests at once far faster than
+/// one at a time. Changes no result. `FERRIC_FILE_ASK=off` leaves it to the graphics unit.
+///
+/// ⭐ Asking whether a span is in memory is not free (about 25 µs, and Qwen4 uses 960 a token: 12% of
+/// a token when all of them are in memory). So every span is asked about at its first use, and after
+/// that one in [`SAMPLE`] is, until one is found missing; then all of them are for the next
+/// [`ALERT`], which on a machine short of memory is always. A held span is asked about like any other:
+/// a buffer that has not been used for a while does not keep its pages (docs/FILE-WEIGHTS.md).
+pub fn bring_in<'a>(spans: impl Iterator<Item = &'a QFile>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ASKED: Asking = Asking { left: AtomicU32::new(0), n: AtomicU32::new(0) };
+    if !*ON.get_or_init(|| std::env::var("FERRIC_FILE_ASK").as_deref() != Ok("off")) { return; }
+    let missing: Vec<&QFile> = spans.filter(|w| {
+        let first = f64::from_bits(w.score.load(Relaxed)) == f64::NEG_INFINITY;
+        if !ASKED.worth_it(first) { return false; }
+        let gone = w.map.resident(w.off, w.len) < w.map.pages(w.off, w.len).1;
+        // A first use says nothing about whether the system is taking pages back.
+        if gone && !first { ASKED.left.store(ALERT, Relaxed); }
+        gone
+    }).collect();
+    if missing.is_empty() { return; }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..missing.len().min(12) {
+            s.spawn(|| while let Some(w) = missing.get(next.fetch_add(1, Relaxed)) { w.map.read_in(w.off, w.len); });
+        }
+    });
+}
+/// With nothing missing lately, one span in this many is asked about.
+const SAMPLE: u32 = 16;
+/// After one was missing, this many are asked about whatever they answer: a few tokens' worth.
+const ALERT: u32 = 4096;
+struct Asking { left: std::sync::atomic::AtomicU32, n: std::sync::atomic::AtomicU32 }
+impl Asking {
+    fn worth_it(&self, first_use: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        first_use || self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+            || self.n.fetch_add(1, Relaxed).is_multiple_of(SAMPLE)
+    }
+}
+
 /// Let go of every held span, wait for the device to finish with them, and hand their pages back
 /// to the system. Weights stay usable: the next multiply re-adopts what it needs.
 pub fn release_all(ctx: &Context) {
-    let all: Vec<Held> = holding(|h| { h.bytes = 0; h.releases += h.held.len() as u64; h.held.drain().map(|(_, v)| v).collect() });
+    let all: Vec<Held> = holding(|h| {
+        h.bytes = 0; h.pinned = 0; h.chosen.clear(); h.ring.clear(); h.releases += h.held.len() as u64;
+        h.held.drain().map(|(_, v)| v).collect()
+    });
     for v in &all { let_go(v); }
     // A buffer still pins its pages until the device has destroyed it, so wait before asking.
     crate::device_sync(ctx);
     for v in &all { v.map.page_out(v.off, v.len); }
+}
+
+/// Push the pages of every span let go since the last call out of memory, and return their bytes.
+/// Without this they stay as file cache until the system wants the room; with it, called between
+/// tokens, what the weights take of the machine is the bound and no more. The first call only starts
+/// the record. For measuring a machine that has no room for the rest (`examples/file_experts.rs`).
+pub fn hand_back(ctx: &Context) -> u64 {
+    let gone = holding(|h| h.gone.replace(Default::default())).unwrap_or_default();
+    if gone.is_empty() { return 0; }
+    // A buffer still being read keeps its pages: let the device finish with them first.
+    crate::device_sync(ctx);
+    gone.values().map(|(map, off, len)| { map.page_out(*off, *len); *len as u64 }).sum()
 }
 
 fn let_go(v: &Held) {
@@ -361,6 +535,10 @@ pub struct QFile {
     copied: bool,
     slot: Slot,
     id: u64,
+    /// One expert of a mixture: used when the router chooses it, not every token.
+    chosen: bool,
+    /// [`used_again`]'s score, as bits. Kept here, not with the span, so it outlives letting go.
+    score: std::sync::atomic::AtomicU64,
     ggml_type: u32,
     pub rows: usize,
     pub cols: usize,
@@ -375,7 +553,8 @@ impl QFile {
         if cols % per != 0 { return None; }
         Some(QFile { ctx: ctx.clone(), map: map.clone(), off, len: rows * (cols / per) * bytes, copied,
                      slot: Arc::new(std::sync::Mutex::new(None)),
-                     id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ggml_type, rows, cols })
+                     id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), chosen: false,
+                     score: std::sync::atomic::AtomicU64::new(f64::NEG_INFINITY.to_bits()), ggml_type, rows, cols })
     }
     /// `off` is the tensor's absolute offset in the file (`GgufSource::tensor_file_range`). Nothing
     /// is adopted until the first multiply.
@@ -386,9 +565,15 @@ impl QFile {
     pub fn new_copied(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize) -> Option<QFile> {
         Self::make(ctx, map, off, ggml_type, rows, cols, true)
     }
-    /// The device buffer for this weight, adopting it if it is not held, and letting older spans go
+    /// This weight is one expert of a mixture: a router chooses when it is used. It is held by how
+    /// often it is chosen and never kept for good.
+    pub fn chosen(mut self) -> QFile { self.chosen = true; self }
+    /// Where the weight lies: `(file, offset, bytes)`.
+    pub fn range(&self) -> (&Arc<FileMap>, u64, usize) { (&self.map, self.off, self.len) }
+    /// The device buffer for this weight, adopting it if it is not held, and letting other spans go
     /// if that puts the total past the budget. Returns `(buffer, byte offset inside it, in place)`.
-    fn hold(&self) -> (Arc<wgpu::Buffer>, u32, bool) {
+    /// `uses` is how many rows this multiply runs, which is how many times a router chose it.
+    fn hold(&self, uses: usize) -> (Arc<wgpu::Buffer>, u32, bool) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = slot.is_none();
         if fresh {
@@ -423,21 +608,30 @@ impl QFile {
             if let Some((m, o, l)) = next { m.will_need(o, l); }
         }
         let over: Vec<Held> = holding(|h| {
-            if !fresh { return Vec::new(); }
             h.clock += 1;
+            let mut class = Class::Ring(h.clock);
+            if self.chosen {
+                let old = f64::from_bits(self.score.load(std::sync::atomic::Ordering::Relaxed));
+                let score = used_again(old, h.tokens, uses).to_bits();
+                self.score.store(score, std::sync::atomic::Ordering::Relaxed);
+                class = Class::Chosen(score, h.clock);
+                h.uses += 1;
+                if !fresh { h.touch(self.id, score, h.clock); }
+            }
+            if !fresh { return Vec::new(); }
             let bytes = s_bytes(&self.map, self.off, self.len);
-            h.bytes += bytes;
-            // Kept for good while the total stays inside three quarters of the bound.
-            let pinned = h.budget.is_none_or(|b| h.bytes <= b / 4 * 3);
-            h.held.insert(self.id, Held { slot: Arc::downgrade(&self.slot), map: self.map.clone(), off: self.off, len: self.len, bytes, born: h.clock, pinned });
+            if self.chosen { h.adopted += 1; h.adopted_bytes += bytes; }
+            // Kept for good while such spans stay inside three quarters of the bound.
+            else if h.budget.is_none_or(|b| h.pinned + bytes <= b / 4 * 3) { class = Class::Pinned; }
+            h.enter(self.id, Held { slot: Arc::downgrade(&self.slot), map: self.map.clone(), off: self.off, len: self.len, bytes, class });
             let mut gone = Vec::new();
             if let Some(budget) = h.budget {
                 while h.bytes > budget {
-                    // Oldest of the ring first; never a pinned span, never the one being used now.
-                    let Some(id) = h.held.iter().filter(|(k, v)| **k != self.id && !v.pinned).min_by_key(|(_, v)| v.born).map(|(k, _)| *k) else { break };
-                    let v = h.held.remove(&id).expect("just found");
-                    h.bytes -= v.bytes; h.releases += 1;
+                    let Some(id) = h.next_out(self.id) else { break };
+                    let v = h.leave(id).expect("listed as held");
+                    if let Some(gone) = &mut h.gone { gone.insert(id, (v.map.clone(), v.off, v.len)); }
                     gone.push(v);
+                    h.releases += 1;
                 }
             }
             gone
@@ -452,7 +646,7 @@ impl QFile {
         for v in &over { let_go(v); }
         out
     }
-    pub fn in_place(&self) -> bool { self.hold().2 }
+    pub fn in_place(&self) -> bool { self.hold(1).2 }
     pub fn nbytes(&self) -> usize { self.len }
 }
 
@@ -465,35 +659,69 @@ fn s_bytes(map: &FileMap, off: u64, len: usize) -> u64 { map.pages(off, len).1 a
 
 impl Drop for QFile {
     fn drop(&mut self) {
-        holding(|h| { h.after.remove(&self.id); if let Some(v) = h.held.remove(&self.id) { h.bytes -= v.bytes; } });
+        holding(|h| { h.after.remove(&self.id); h.leave(self.id); });
     }
 }
 
 impl Tensor {
     /// `x · Wᵀ` on a file-backed weight. Same kernel text and summation order as the format's
     /// portable `matmul_q*`, so the result is bit-identical to it.
-    pub fn matmul_q_file(&self, w: &QFile) -> Tensor {
+    pub fn matmul_q_file(&self, w: &QFile) -> Tensor { self.matmul_q_file_as(w, None) }
+
+    /// [`Self::matmul_q_file`] with the kernel's shell given: `Some(false)` sums each output in one
+    /// thread, first block to last; `None` picks as the packed multiply does.
+    pub(crate) fn matmul_q_file_as(&self, w: &QFile, split: Option<bool>) -> Tensor {
+        assert_eq!(self.shape[1], w.cols, "inner dim mismatch: x[..,{}] vs W[..,{}]", self.shape[1], w.cols);
+        let (buf, base, _) = w.hold(self.shape[0]);
+        self.matmul_q_bound_as(&buf, base, w.ggml_type, w.rows, split)
+    }
+
+    /// `x · Wᵀ` where `W` starts `at` bytes into a buffer that holds file bytes ([`Span::buf`]). A
+    /// buffer may hold more than the weight: `examples/file_experts.rs` uses that to measure one
+    /// span over a whole layer's experts against one span per expert.
+    pub fn matmul_q_bound(&self, buf: &wgpu::Buffer, at: u32, ggml_type: u32, w_rows: usize) -> Tensor {
+        self.matmul_q_bound_as(buf, at, ggml_type, w_rows, None)
+    }
+    fn matmul_q_bound_as(&self, buf: &wgpu::Buffer, at: u32, ggml_type: u32, w_rows: usize, split: Option<bool>) -> Tensor {
         let x = self.contiguous();
         let (rows, inn) = (x.shape[0], x.shape[1]);
-        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
-        let out = empty(&self.ctx, rows * w.rows);
-        let (buf, base, _) = w.hold();
-        // Whole-word blocks index by word, the others by byte (see `q_file_plan`).
-        let base = if matches!(w.ggml_type, 1 | 30 | 12 | 13) { base / 4 } else { base };
-        let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, w.ggml_type, rows, w.rows, inn, base);
+        let out = empty(&self.ctx, rows * w_rows);
+        let base = kernel_offset(ggml_type, at);
+        let (grid, rs, src, label) = crate::dtype::q_file_plan(&self.ctx, split, ggml_type, rows, w_rows, inn, base);
         // The file buffer is bound at both weight slots; the kernel finds header and codes inside
         // the one block. The bind group keeps the buffer alive until the dispatch has run, so a
         // span let go right after this call is still read correctly.
-        let info = unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs, base, 0, 0, 0]);
-        if matches!(w.ggml_type, 1 | 30) {
+        let info = unibuf(&self.ctx, &[rows as u32, w_rows as u32, inn as u32, rs, base, 0, 0, 0]);
+        if matches!(ggml_type, 1 | 30) {
             // The 16-bit kernels have one weight slot.
-            run(&w.ctx, &src, label, &[x.buf.as_ref(), buf.as_ref(), &out, &info], grid);
+            run(&self.ctx, &src, label, &[x.buf.as_ref(), buf, &out, &info], grid);
         } else {
-            run(&w.ctx, &src, label, &[x.buf.as_ref(), buf.as_ref(), buf.as_ref(), &out, &info], grid);
+            run(&self.ctx, &src, label, &[x.buf.as_ref(), buf, buf, &out, &info], grid);
         }
-        Tensor::from_parts(&self.ctx, out, vec![rows, w.rows])
+        Tensor::from_parts(&self.ctx, out, vec![rows, w_rows])
+    }
+
+    /// `x · [A; B]ᵀ` for a weight whose rows lie in two spans of the file: one multiply, `A`'s outputs
+    /// then `B`'s. Bit-identical to the same bytes fused into one packed weight. `None` when the
+    /// two differ in format or width, or the format has no such kernel; the caller then multiplies
+    /// twice and joins the halves, which is the same bits again.
+    pub(crate) fn matmul_q_file_pair(&self, a: &QFile, b: &QFile, split: Option<bool>) -> Option<Tensor> {
+        if a.ggml_type != b.ggml_type || a.cols != b.cols { return None; }
+        let (rows, inn, n_out) = (self.shape[0], a.cols, a.rows + b.rows);
+        let (grid, rs, src, label) = crate::dtype::q_file_pair_plan(&self.ctx, split, a.ggml_type, rows, n_out, inn)?;
+        let x = self.contiguous();
+        assert_eq!(inn, x.shape[1], "inner dim mismatch: x[..,{}] vs W[..,{inn}]", x.shape[1]);
+        let out = empty(&self.ctx, rows * n_out);
+        let ((ba, oa, _), (bb, ob, _)) = (a.hold(rows), b.hold(rows));
+        let info = unibuf(&self.ctx, &[rows as u32, n_out as u32, inn as u32, rs,
+                                       kernel_offset(a.ggml_type, oa), kernel_offset(a.ggml_type, ob), a.rows as u32, 0]);
+        run(&a.ctx, &src, label, &[x.buf.as_ref(), ba.as_ref(), bb.as_ref(), &out, &info], grid);
+        Some(Tensor::from_parts(&self.ctx, out, vec![rows, n_out]))
     }
 }
+
+/// Whole-word blocks are indexed by word, the others by byte (see `q_file_plan`).
+fn kernel_offset(ggml_type: u32, base: u32) -> u32 { if matches!(ggml_type, 1 | 30 | 12 | 13 | 23) { base / 4 } else { base } }
 
 /// What this process is charged for, in bytes (macOS: the figure Activity Monitor shows as Memory).
 /// Clean file pages are not in it — which is the point of this module. `None` where not wired.
@@ -505,4 +733,83 @@ pub fn footprint() -> Option<u64> {
         if rc == 0 { return Some(ri.ri_phys_footprint); }
     }
     None
+}
+
+/// Bytes this process has read from storage so far (macOS). `None` where not wired.
+pub fn storage_read() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut ri: libc::rusage_info_v2 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t);
+        if rc == 0 { return Some(ri.ri_diskio_bytesread); }
+    }
+    None
+}
+
+#[cfg(test)]
+mod holding_tests {
+    use super::*;
+
+    /// A use count kept as a logarithm orders experts exactly as a count that is halved every
+    /// [`HALF_LIFE`] tokens would.
+    #[test]
+    fn the_faded_count_orders_as_the_plain_one_does() {
+        // (token, uses) for a few experts; the plain count is the sum of uses faded to `now`
+        let runs: [&[(u64, usize)]; 5] = [&[(0, 9)], &[(40, 1), (41, 1)], &[(0, 1), (16, 1), (32, 1), (48, 1)], &[(50, 1)], &[(0, 400)]];
+        let now = 60u64;
+        let plain = |r: &[(u64, usize)]| r.iter().map(|&(t, u)| u as f64 * (-((now - t) as f64) / HALF_LIFE).exp2()).sum::<f64>();
+        let kept = |r: &[(u64, usize)]| r.iter().fold(f64::NEG_INFINITY, |s, &(t, u)| used_again(s, t, u));
+        for a in runs { for b in runs {
+            assert_eq!(plain(a).partial_cmp(&plain(b)), kept(a).partial_cmp(&kept(b)), "{a:?} against {b:?}");
+        } }
+        // and as an integer key: the scores are never negative, so their bits order as they do
+        assert!(used_again(f64::NEG_INFINITY, 0, 1) >= 0.0);
+        assert!(used_again(f64::NEG_INFINITY, 1 << 40, 1).to_bits() > used_again(f64::NEG_INFINITY, 0, 1).to_bits());
+    }
+
+    /// Room is made by the least-used expert first, then by the oldest of the ring, never by a span
+    /// kept for good or the one in use; the running totals come back to nothing.
+    #[test]
+    fn room_is_made_by_experts_then_the_ring_and_never_by_kept_spans() {
+        let map = FileMap::open(std::env::current_exe().expect("this program")).expect("map it");
+        let v = |class| Held { slot: std::sync::Weak::new(), map: map.clone(), off: 0, len: 1, bytes: 10, class };
+        let mut h = Holding::default();
+        h.enter(1, v(Class::Pinned));
+        h.enter(2, v(Class::Ring(7)));
+        h.enter(3, v(Class::Ring(5)));
+        h.enter(4, v(Class::Chosen(100, 1)));
+        h.enter(5, v(Class::Chosen(90, 2)));
+        h.enter(6, v(Class::Chosen(90, 3)));
+        assert_eq!((h.bytes, h.pinned), (60, 10));
+        h.touch(5, 200, 9); // chosen again: now the most used
+        let mut out = Vec::new();
+        while let Some(id) = h.next_out(3) { h.leave(id).expect("held"); out.push(id); }
+        assert_eq!(out, [6, 4, 5, 2], "span 3 is in use and span 1 is kept for good");
+        assert_eq!((h.bytes, h.pinned), (20, 10));
+        h.leave(3); h.leave(1);
+        assert_eq!((h.bytes, h.pinned, h.chosen.len(), h.ring.len()), (0, 0, 0, 0));
+        assert!(h.leave(1).is_none());
+    }
+
+    /// Whether a span is in memory is asked at its first use and one time in [`SAMPLE`] after that,
+    /// and every time for a while once something was missing.
+    #[test]
+    fn residency_is_asked_about_rarely_until_something_is_missing() {
+        let a = Asking { left: 0.into(), n: 0.into() };
+        assert!((0..100).all(|_| a.worth_it(true)));
+        assert_eq!((0..SAMPLE * 10).filter(|_| a.worth_it(false)).count(), 10);
+        a.left.store(ALERT, std::sync::atomic::Ordering::Relaxed);
+        assert!((0..ALERT).all(|_| a.worth_it(false)));
+        assert_eq!((0..SAMPLE * 10).filter(|_| a.worth_it(false)).count(), 10);
+    }
+
+    /// A read brings a range in; asking for a range past the end stops quietly at the end.
+    #[test]
+    fn reading_a_range_in_leaves_it_in_memory() {
+        let map = FileMap::open(std::env::current_exe().expect("this program")).expect("map it");
+        let n = (map.page() * 4).min(map.len());
+        map.read_in(0, n);
+        assert!(map.resident(0, n) >= n / map.page() * map.page());
+        map.read_in(map.len() as u64 - 1, map.page());
+    }
 }
