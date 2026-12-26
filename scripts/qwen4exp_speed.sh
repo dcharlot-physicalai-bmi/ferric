@@ -7,7 +7,7 @@
 # with a projector, a drawn picture. ferric prints its dispatches, submissions, readbacks and the time waited in them;
 # FERRIC_GPUPROF=1 adds the device's own time by kernel. The ids are printed on both sides, but need not agree: the
 # reference's batched kernels work in half precision (scripts/qwen4exp_vs_reference.sh compares answers, this one times).
-# GPU: run it under gpu-lock (--quiet for numbers to quote); the server is stopped by its process id.
+# GPU: run it under gpu-lock (--quiet for numbers to quote); the server is stopped by its process id. It takes no lock itself.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -ge 3 ] || { sed -n 2,5p "$0"; exit 2; }
@@ -15,7 +15,7 @@ M="$1"; P="$2"; LL="$3"; IDS="${4:-$ROOT/crates/ferric-llama/tests/fixtures/qwen
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/qwen4exp_speed"
 [ -x "$BIN" ] || { echo "build first: cargo build --release -p ferric-llama --example qwen4exp_speed"; exit 2; }
 T="$(mktemp -d "${TMPDIR:-/tmp}/q4speed.XXXXXX")" || exit 2
-PID=""; trap '[ -n "$PID" ] && kill "$PID" 2>/dev/null; rm -rf "${T:?}"' EXIT
+PID=""; trap '[ -n "$PID" ] && kill "$PID" 2>/dev/null && wait "$PID" 2>/dev/null; rm -rf "${T:?}"' EXIT
 uptime
 ARGS=(); [ -n "${FERRIC_GPUPROF:-}" ] && ARGS+=(--kernels)
 if [ "$P" != "-" ]; then python3 "$ROOT/crates/ferric-llama/tests/fixtures/qwen4exp_mm/make.py" "$T"; ARGS+=(--mmproj "$P" --picture "$T/circle.ppm"); fi
