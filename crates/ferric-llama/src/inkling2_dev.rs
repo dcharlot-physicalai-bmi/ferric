@@ -217,6 +217,7 @@ pub(super) struct Dev {
 fn pow2(n: usize) -> usize { n.next_power_of_two() }
 
 impl Dev {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(ctx: &Arc<Context>, cfg: &Cfg, layers: &[Layer], loops: &[LoopLayer], dev_layers: Vec<DevLayer>, head: QMatrix,
                  out_query: &[f32], out_norm: &[f32], keep_all: bool) -> Result<Dev, String> {
         let c = cfg;
@@ -289,7 +290,7 @@ impl Dev {
         }
         order.extend((c.loop_end..c.n_layer).map(|il| (il, il, None)));
 
-        let bank_of = |pass: usize| if pass % 2 == 0 { Stream::Bank0 } else { Stream::Bank1 };
+        let bank_of = |pass: usize| if pass.is_multiple_of(2) { Stream::Bank0 } else { Stream::Bank1 };
         let core_slot = |pass: usize, j: usize| (n_pre + (pass % 2) * n_core + j) as u32;
         let mut visits = Vec::with_capacity(order.len());
         let mut blocks: Vec<u32> = Vec::new();
@@ -521,7 +522,9 @@ impl Dev {
                     ink2::upload(ctx, &w.moe, 0, &y);
                 }
             }
-            if let Some(r) = routes { if r.recording() { let s = ink2::read(ctx, &w.scores, t * c.n_expert); r.record(vi, caches[0].pos, &s, c.n_expert, c.n_expert_used); } }
+            if let Some(r) = routes.filter(|r| r.recording()) {
+                r.record(vi, caches[0].pos, &ink2::read(ctx, &w.scores, t * c.n_expert), c.n_expert, c.n_expert_used);
+            }
             self.stage("fout", || for (b, n) in bound.iter().zip(lens) { k.fout.go(ctx, &b.fout, (dims.d.div_ceil(256), *n, 1)); });
             if m.trace { self.trace(m, w, v, t); }
             if super::resync_on() {

@@ -9,24 +9,17 @@
 //! agree that closely, the reference with itself included. `scripts/inkling2_vs_reference.sh` has
 //! the numbers and the block-by-block check that separates the two cases.
 //!
-//! **Two ways to compute, one forward.** [`Inkling2::load`] keeps everything on the host (threads):
-//! that is the reference path, the one first matched against llama.cpp. [`Inkling2::load_on`] puts the
-//! weight multiplies on the device: the Q/rel/gate, K, V and output projections and the vocabulary
-//! head as packed [`QMatrix`] multiplies, and the routed experts as two dispatches per layer visit
-//! over one slab per projection (NVFP4, or Q5_K gate|up with a Q8_0 down: `matmul_nvfp4_situ_id`,
-//! `matmul_q5_k_situ_id`, `matmul_nvfp4_id_wsum`, `matmul_q8_0_id_wsum`). What this family has that
-//! nothing else in ferric does (attention biased by a learned function of distance, the per-query
-//! sink, the short convolutions with input-dependent taps, depth mixing, the loop controllers, the
-//! router) stays on the host in both, on the same code, so a layer visit is three device round trips.
-//! `FERRIC_INKLING2_HOST=1` makes `load_on` take the host path.
+//! **Two paths.** [`Inkling2::load`] computes everything on the host (threads): the path first matched
+//! against llama.cpp, kept as it was, in this file. [`Inkling2::load_on`] computes everything on a device
+//! (`inkling2_dev.rs`, kernels in `ferric_tensor::dtype::ink2`): a decoded token is one submission chain
+//! and one readback, its logits. `FERRIC_INKLING2_HOST=1` makes `load_on` take the host path.
 //!
-//! The device path was checked against the host path and against the reference with the same script
-//! (numbers in its header). It is self-consistent to the bit (decode-by-one, chunked feeding and a
-//! batched step all give the logits one prefill gives), and within 1.5e-4 of the reference on three
-//! of the four prompts; on the fourth, one token's expert selection is a 1.9e-7 tie that the device's
-//! order of additions decides the other way, and 31 of 1286 rows miss the 1e-3 bound. The host path
-//! does not have that miss on these prompts. A decoded token costs 144 round trips to the device,
-//! which is what bounds decode speed (`FERRIC_INKLING2_PROF=1` in `examples/inkling2_logits.rs`).
+//! **Expert choices and arithmetic are checked apart.** Every layer visit sends every position to the 8
+//! best of 128 experts, so two runs whose scores agree to seven digits part wherever two scores are closer
+//! than that. [`Routes`] records the choices and can impose another run's; the gate
+//! (`scripts/inkling2_vs_reference.sh`, numbers in its header) holds the arithmetic to 1e-3 with the
+//! reference's choices imposed, holds every choice that would have differed to being a near-tie, and
+//! reports the free-running comparison next to it.
 //!
 //! ```text
 //! x0 = rms(embed(tok)) * token_embd_norm
@@ -52,8 +45,8 @@
 //!   x = x + f
 //! ```
 //!
-//! Left out, and refused or ignored on purpose: the vision projector (a separate file), raw
-//! embedding input, the DSpark draft heads, `loop.varying = true` (refused at load) and LoRA adapters.
+//! Ready-made input rows (a picture's) enter through [`Inkling2::forward_hidden_spliced`]. Left out, and
+//! refused or ignored on purpose: the vision projector (a separate file), the DSpark draft heads, `loop.varying = true` (refused at load) and LoRA adapters.
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::QMatrix;
@@ -998,7 +991,7 @@ impl Inkling2 {
             Some(b) => probs.chunks_exact(ne).flat_map(|p| p.iter().zip(b).map(|(p, b)| p + b)).collect(),
             None => probs.clone(),
         };
-        let routes = self.routes.as_ref().and_then(|r| pos0.map(|p| (r, p)));
+        let routes = self.routes.as_ref().zip(pos0);
         if let Some((r, p)) = routes { r.record(visit, p, &scores, ne, nu); }
         // (token, slot) -> (expert, weight)
         let mut picks = vec![(0usize, 0f32); t * nu];
@@ -1330,18 +1323,33 @@ impl Inkling2 {
 
     /// The final hidden state `[t, d]` (after the output mix and norm), advancing `cache`.
     pub fn forward_hidden(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
-        self.run(&[tokens], &mut [cache], Want::Hidden)
+        self.run(&[tokens], &mut [cache], &[], Want::Hidden)
+    }
+
+    /// [`Inkling2::forward_hidden`] with some positions fed ready-made input rows instead of their
+    /// token's embedding: each `(at, rows)` replaces positions `at .. at + rows.len() / d` of
+    /// `tokens` (a picture's rows). They enter as they are: the token-embedding norm is for token
+    /// embeddings only, as in the reference. Positions, caches and everything after the input are the
+    /// same as for text.
+    pub fn forward_hidden_spliced(&self, tokens: &[u32], rows: &[(usize, &[f32])], cache: &mut Cache) -> Result<Vec<f32>, String> {
+        let d = self.cfg.d;
+        if let Some((at, r)) = rows.iter().find(|(at, r)| !r.len().is_multiple_of(d) || at + r.len() / d > tokens.len()) {
+            return Err(format!("inkling2: {} values at position {at} are not rows of {d} inside a prompt of {}", r.len(), tokens.len()));
+        }
+        self.run(&[tokens], &mut [cache], rows, Want::Hidden)
     }
 
     /// Embed `tokens[j]` for `caches[j]` and run the forward pass over all of them, on the device or the host.
-    fn run(&self, tokens: &[&[u32]], caches: &mut [&mut Cache], want: Want) -> Result<Vec<f32>, String> {
+    /// `splice` as in [`Inkling2::forward_hidden_spliced`], counted over all sequences' tokens in order.
+    fn run(&self, tokens: &[&[u32]], caches: &mut [&mut Cache], splice: &[(usize, &[f32])], want: Want) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         if tokens.len() != caches.len() { return Err("inkling2: one cache per sequence".into()); }
         if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) { return Err("inkling2: no tokens".into()); }
         if caches.iter().any(|ch| ch.slots.len() != c.n_slot) { return Err("inkling2: the cache was built for another model".into()); }
         let t0 = std::time::Instant::now();
         let all: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        let rows = self.embed(&all)?;
+        let mut rows = self.embed(&all)?;
+        for (at, r) in splice { rows[at * c.d..][..r.len()].copy_from_slice(r); }
         let lens: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let out = match &self.dev {
             Some(d) => d.run(self, &rows, &lens, caches, want),
@@ -1420,7 +1428,7 @@ impl Inkling2 {
     /// `examples/inkling2_batched_decode.rs` checks it against each sequence decoded alone.
     pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Result<Vec<f32>, String> {
         let rows: Vec<&[u32]> = tokens.chunks(1).collect();
-        self.run(&rows, caches, Want::Logits)
+        self.run(&rows, caches, &[], Want::Logits)
     }
 
     /// Logits for hidden rows `[n, d]`: `[n, n_vocab]`.
@@ -1436,12 +1444,12 @@ impl Inkling2 {
 
     /// Feed `tokens` and return logits for every one of them, `[t, n_vocab]`.
     pub fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
-        self.run(&[tokens], &mut [cache], Want::Logits)
+        self.run(&[tokens], &mut [cache], &[], Want::Logits)
     }
 
     /// Feed `tokens` and return the logits of the last one only, `[n_vocab]`: all a generation step needs.
     pub fn forward_last(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
-        self.run(&[tokens], &mut [cache], Want::LastLogits)
+        self.run(&[tokens], &mut [cache], &[], Want::LastLogits)
     }
 }
 
@@ -1704,6 +1712,13 @@ mod tests {
         let h = dev.forward_hidden(&ids[..40], &mut Cache::new(&dev.cfg)).unwrap();
         assert_eq!(h.len(), 40 * dev.cfg.d);
         assert!(dev.head(&h).iter().zip(&free).all(|(a, b)| a.to_bits() == b.to_bits()));
+        // Rows fed ready-made in place of tokens 10..14 are what those tokens' embeddings would have been.
+        let mut other = ids[..40].to_vec();
+        other[10..14].fill(0);
+        let given = dev.embed(&ids[10..14]).unwrap();
+        assert!(h != dev.forward_hidden(&other, &mut Cache::new(&dev.cfg)).unwrap());
+        assert_eq!(h, dev.forward_hidden_spliced(&other, &[(10, &given)], &mut Cache::new(&dev.cfg)).unwrap());
+        assert!(dev.forward_hidden_spliced(&other, &[(38, &given)], &mut Cache::new(&dev.cfg)).is_err());
     }
 
     #[test]

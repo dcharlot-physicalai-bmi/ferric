@@ -259,7 +259,7 @@ pub struct Kernels {
     pub down_nvfp4: Kernel,
     pub down_q8: Kernel,
     /// `x * W^T` for Q8_0 matrices, one pipeline per shape.
-    q8: std::sync::Mutex<Vec<((usize, usize), std::sync::Arc<Kernel>)>>,
+    q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Kernel>>>,
     k_cap: Kernel,
 }
 
@@ -317,15 +317,17 @@ impl Kernels {
             .replace("__ROWDOT__", &rowdot).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta)));
         let down = |x: &str, helpers: &str, rowdot: String| format!("{h}{}", DOWN_WGSL.replace("__XTYPE__", x).replace("__HELPERS__", helpers)
             .replace("__ROWDOT__", &rowdot));
-        let nv_dot = || SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY);
+        let plain = std::env::var("FERRIC_INK2_PLAIN").is_ok_and(|v| v == "1");
+        let nv = |f: &dyn Fn(&str, &str, String) -> String| if plain { f("f32", NVFP4_HELPERS, SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY)) }
+                                                            else { f("vec4<f32>", NVFP4_VEC, ROWDOT_NVFP4.to_string()) };
         vec![
             ("ink2.mix", mix_plain), ("ink2.fin", fin), ("ink2.fout", fout), ("ink2.ctrl", ctrl),
             ("ink2.small", format!("{h}{SMALL_WGSL}")),
             ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(false)), ("ink2.att_f", att(true)),
             ("ink2.route", route),
-            ("ink2.situ_nvfp4", situ("f32", NVFP4_HELPERS, nv_dot())),
+            ("ink2.situ_nvfp4", nv(&situ)),
             ("ink2.situ_q5k", situ("vec4<f32>", Q4_K_HELPERS, SITU_ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER))),
-            ("ink2.down_nvfp4", down("f32", NVFP4_HELPERS, nv_dot())),
+            ("ink2.down_nvfp4", nv(&down)),
             ("ink2.down_q8", down("vec4<f32>", "", ROWDOT_Q8.to_string())),
             ("ink2.cap", CAP_WGSL.replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
@@ -350,12 +352,8 @@ impl Kernels {
 
     /// The pipeline multiplying by a Q8_0 matrix of `w`'s shape.
     fn q8_kernel(&self, ctx: &Context, w: &Q8_0Weights) -> std::sync::Arc<Kernel> {
-        let key = (w.rows, w.cols);
         let mut m = self.q8.lock().expect("ink2 pipelines");
-        if let Some((_, k)) = m.iter().find(|e| e.0 == key) { return k.clone(); }
-        let k = std::sync::Arc::new(Kernel::new(ctx, "ink2.q8", &q8_source(w.rows, w.cols)));
-        m.push((key, k.clone()));
-        k
+        m.entry((w.rows, w.cols)).or_insert_with(|| std::sync::Arc::new(Kernel::new(ctx, "ink2.q8", &q8_source(w.rows, w.cols)))).clone()
     }
 
     /// `out[t][o] = W[o] . x[t][src(o)]` for the rows `rows` (a uniform: `[row count, first row of x]`),
@@ -959,6 +957,41 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         total = total + selw[wg.y * 2u * K + s] * row_dot(e * D + o, wg.y * K + s, FF);
     }
     out[wg.y * D + o] = total;
+}
+"#;
+
+// NVFP4, four values at a time and without a table: the eight magnitudes 0 1 2 3 4 6 8 12 are the nibbles
+// of one constant, bit 3 is the sign, and the UE4M3 scale is assembled from its bits (halved, as ggml does;
+// 0x7F is its NaN and reads as 0). A sub-block's 16 products are small integers times the activations,
+// summed before the scale. Same weights, bit for bit, as `NVFP4_BODY`; the sum runs in another order.
+const NVFP4_VEC: &str = r#"
+fn ue4m3(b: u32) -> f32 {
+    let e = (b >> 3u) & 15u; let m = b & 7u;
+    if (b == 0x7fu) { return 0.0; }
+    if (e == 0u) { return f32(m) * 0.0009765625; }
+    return bitcast<f32>(((e + 119u) << 23u) | (m << 20u));
+}
+fn km(n: vec4<u32>) -> vec4<f32> {
+    let v = (vec4<u32>(0xC8643210u) >> ((n & vec4<u32>(7u)) << vec4<u32>(2u))) & vec4<u32>(15u);
+    return vec4<f32>(v) * (vec4<f32>(1.0) - 2.0 * vec4<f32>((n >> vec4<u32>(3u)) & vec4<u32>(1u)));
+}
+fn low4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(15u); }
+fn high4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(4u, 12u, 20u, 28u)) & vec4<u32>(15u); }
+"#;
+const ROWDOT_NVFP4: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+    let nblk = in_dim / 64u; let x0 = (r * in_dim) >> 2u;
+    var acc = 0.0;
+    for (var blk = 0u; blk < nblk; blk = blk + 1u) {
+        let bi = row * nblk + blk; let sc = aux[bi];
+        for (var sb = 0u; sb < 4u; sb = sb + 1u) {
+            let a = codes[bi * 8u + 2u * sb]; let b = codes[bi * 8u + 2u * sb + 1u];
+            let xb = x0 + blk * 16u + sb * 4u;
+            let s = dot(x[xb], km(low4(a))) + dot(x[xb + 1u], km(low4(b))) + dot(x[xb + 2u], km(high4(a))) + dot(x[xb + 3u], km(high4(b)));
+            acc = acc + ue4m3((sc >> (8u * sb)) & 0xffu) * s;
+        }
+    }
+    return acc;
 }
 "#;
 
