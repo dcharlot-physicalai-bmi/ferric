@@ -32,12 +32,12 @@ fn main() {
         // sane blocks: random codes, scales near 2^-9
         let (bv, bb) = if ty == 0 { (1, 4) } else { QMatrix::block_bytes(ty).unwrap() };
         let mut bytes = vec![0u8; rows * cols / bv * bb];
-        for b in bytes.chunks_exact_mut(4) { b.copy_from_slice(&rnd().wrapping_mul(2654435761).to_le_bytes()); }
+        for b in bytes.as_chunks_mut::<4>().0 { b.copy_from_slice(&rnd().wrapping_mul(2654435761).to_le_bytes()); }
         let half = 0x1c00u16.to_le_bytes();
         match ty {
-            0 => for b in bytes.chunks_exact_mut(4) { b.copy_from_slice(&((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_le_bytes()); },
-            30 => for b in bytes.chunks_exact_mut(2) { let v = ((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_bits() >> 16; b.copy_from_slice(&(v as u16).to_le_bytes()); },
-            14 => for b in bytes.chunks_exact_mut(210) { b[208..210].copy_from_slice(&half); },
+            0 => for b in bytes.as_chunks_mut::<4>().0 { b.copy_from_slice(&((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_le_bytes()); },
+            30 => for b in bytes.as_chunks_mut::<2>().0 { let v = ((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_bits() >> 16; b.copy_from_slice(&(v as u16).to_le_bytes()); },
+            14 => for b in bytes.as_chunks_mut::<210>().0 { b[208..210].copy_from_slice(&half); },
             12 | 13 => for b in bytes.chunks_exact_mut(bb) { b[..2].copy_from_slice(&half); b[2..4].copy_from_slice(&half); },
             _ => for b in bytes.chunks_exact_mut(bb) { b[..2].copy_from_slice(&half); },
         }

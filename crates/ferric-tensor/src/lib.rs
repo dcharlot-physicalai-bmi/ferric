@@ -2068,7 +2068,7 @@ fn gpu_prof_collect(ctx: &Context) {
     GPU_PROF.with(|g| {
         let mut g = g.borrow_mut();
         let g = g.as_mut().expect("checked above");
-        for (label, t) in std::mem::take(&mut g.open).into_iter().zip(v.chunks_exact(2)) {
+        for (label, t) in std::mem::take(&mut g.open).into_iter().zip(v.as_chunks::<2>().0) {
             // A pass may be stamped as begun while the one before it still runs.
             let ms = t[1].saturating_sub(t[0].max(g.last_end)) as f64 * ctx.timestamp_period as f64 / 1e6;
             g.last_end = g.last_end.max(t[1]);

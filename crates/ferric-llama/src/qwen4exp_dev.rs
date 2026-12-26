@@ -313,7 +313,7 @@ impl Dev {
     fn prepare<'a>(&self, w: &Work, cache: &'a mut Cache, n: usize, selecting: bool) -> &'a mut Seq {
         let (c, ctx, k) = (&self.k.dims, &self.ctx, &self.k);
         let kd = c.n_head_kv * c.head_dim;
-        let cells = |cap: usize| [cap * kd, cap * kd, if c.kpool > 0 { cap * c.idx_dim } else { 4 }, if c.kpool > 0 { cap / c.kpool * c.idx_dim } else { 4 }];
+        let cells = |cap: usize| [cap * kd, cap * kd, if c.kpool > 0 { cap * c.idx_dim } else { 4 }, cap.checked_div(c.kpool).map_or(4, |blocks| blocks * c.idx_dim)];
         if cache.dev.as_ref().is_none_or(|d| d.model != self.id) {
             assert_eq!(cache.pos, 0, "qwen4exp: this cache was filled by another model");
             let work = |n: usize| q4x::work(ctx, n);
@@ -387,6 +387,7 @@ impl Dev {
 
     /// One pass over `lens[j]` consecutive rows of `caches[j]`: `emb` holds the rows' embeddings, `ple` their n-gram rows.
     /// Leaves the streams in `x` and, with `head`, the hidden rows in `h`.
+    #[allow(clippy::too_many_arguments)]
     fn pass(&self, w: &Work, emb: Emb, ple: Option<&[f32]>, lens: &[usize], caches: &mut [&mut Cache], stats: &Mutex<super::SelectorStats>, head: bool) {
         let (c, ctx, k) = (&self.k.dims, &self.ctx, &self.k);
         let t: usize = lens.iter().sum();
@@ -400,7 +401,8 @@ impl Dev {
             let (n, pos0) = (*n, cache.pos);
             // Nothing is dropped until a query sees more complete blocks than are kept.
             let select = c.kpool > 0 && pos0 + n >= (c.keep + 1) * c.kpool;
-            let (block0, block1) = if c.kpool > 0 { (pos0 / c.kpool, (pos0 + n) / c.kpool) } else { (0, 0) };
+            let done = |cells: usize| cells.checked_div(c.kpool).unwrap_or(0);
+            let (block0, block1) = (done(pos0), done(pos0 + n));
             for i in 0..n { self.turn(cache.rope_pos(pos0 + i), &mut cs); }
             for (j, p) in (block0..block1).enumerate() {
                 let mut v = Vec::with_capacity(c.n_rot);

@@ -87,11 +87,18 @@
 //! authors' own class; the numbers are in the registry note in `arch.rs`. Hold ferric to the reference's
 //! float kernels there, not to its batched ones: on picture rows those two are whole logits apart.
 //!
+//! **Two ways to run it.** Off Metal everything runs on the device (the `dev` module, kernels in
+//! `ferric_tensor::dtype::q4x`): some 670 dispatches a token in 8 submissions, with one readback, the logits. What that
+//! path computes for a row does not depend on the rows beside it or on how a prompt was cut, to the last bit
+//! (`the_device_path_is_the_host_path_and_rows_never_meet`), so a prompt, a decode step and a batch agree exactly. The
+//! host path below, one tensor operation after another with each block's experts chosen on the host, is what it was
+//! checked against; it runs on Metal by default, where weights left in the model file need that choice on the host,
+//! and wherever a file has formats or shapes the device kernels do not take. `FERRIC_Q4_HOST` says which.
+//! `scripts/qwen4exp_speed.sh` times it beside the reference's server.
+//!
 //! **Left out, on purpose:** video; the draft block after a picture; sequence edits other than
-//! appending. Expert
-//! weights are IQ4_XS (gate/up) and Q5_K
-//! (down), which the slab kernels do not take, so each expert is its own packed weight (both
-//! formats have packed kernels) and the router's choice is read back once per block per call.
+//! appending. On the host path each expert is its own packed weight (its formats, IQ4_XS, Q4_K, Q5_K and Q6_K, are not
+//! all ones the generic slab kernels take) and the router's choice is read back once per block per call.
 //!
 //! **Experts left in the model file** (`--file-weights`): since the choice is on the host before any
 //! expert runs, each expert can be its own span of the mapped file, adopted when it is chosen
@@ -404,20 +411,41 @@ impl Default for DraftCache {
 }
 
 /// The per-layer embedding table, read by row from its file.
-struct PleTable { file: Mutex<std::fs::File>, off: u64, rows: u64, row_bytes: usize, ty: u32, dim: usize }
+struct PleTable { file: std::fs::File, off: u64, rows: u64, row_bytes: usize, ty: u32, dim: usize, /** Held while reading where a file has one position for all its readers. */ #[allow(dead_code)] seat: Mutex<()> }
 
 impl PleTable {
-    fn row(&self, r: u64, out: &mut Vec<f32>) -> Result<(), String> {
-        use std::io::{Read, Seek, SeekFrom};
-        if r >= self.rows { return Err(format!("PLE row {r} is past the table's {} rows", self.rows)); }
-        let mut buf = vec![0u8; self.row_bytes];
+    fn read(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        { std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, at) }
+        #[cfg(not(unix))]
         {
-            let mut f = self.file.lock().map_err(|_| "PLE table lock poisoned".to_string())?;
-            f.seek(SeekFrom::Start(self.off + r * self.row_bytes as u64)).map_err(|e| format!("PLE seek: {e}"))?;
-            f.read_exact(&mut buf).map_err(|e| format!("PLE read: {e}"))?;
+            use std::io::{Read, Seek, SeekFrom};
+            let _seat = self.seat.lock().unwrap_or_else(|e| e.into_inner());
+            let mut f = &self.file;
+            f.seek(SeekFrom::Start(at))?;
+            f.read_exact(buf)
         }
-        out.extend(ferric_gguf::deq_raw(&buf, self.dim, self.ty)?);
-        Ok(())
+    }
+    /// The given rows, one after the other. A prompt's are read by several threads: they lie all over an 11 GB file, and
+    /// a drive serves many such reads at once far faster than one after the other.
+    fn rows(&self, rows: &[u64]) -> Result<Vec<f32>, String> {
+        if let Some(r) = rows.iter().find(|r| **r >= self.rows) { return Err(format!("PLE row {r} is past the table's {} rows", self.rows)); }
+        let part = |rs: &[u64]| -> Result<Vec<f32>, String> {
+            let (mut out, mut buf) = (Vec::with_capacity(rs.len() * self.dim), vec![0u8; self.row_bytes]);
+            for r in rs {
+                self.read(self.off + r * self.row_bytes as u64, &mut buf).map_err(|e| format!("PLE read: {e}"))?;
+                out.extend(ferric_gguf::deq_raw(&buf, self.dim, self.ty)?);
+            }
+            Ok(out)
+        };
+        let threads = if cfg!(target_arch = "wasm32") { 1 } else { rows.len().div_ceil(128).min(8) };
+        if threads <= 1 { return part(rows); }
+        std::thread::scope(|s| {
+            let hs: Vec<_> = rows.chunks(rows.len().div_ceil(threads)).map(|c| s.spawn(move || part(c))).collect();
+            let mut out = Vec::with_capacity(rows.len() * self.dim);
+            for h in hs { out.extend(h.join().map_err(|_| "a reading thread panicked".to_string())??); }
+            Ok(out)
+        })
     }
 }
 
@@ -861,7 +889,7 @@ impl Qwen4Exp {
                 let row_bytes = ferric_gguf::type_size(t.ggml_type, p.dim)?;
                 if len != row_bytes as u64 * t.dims[1] { return Err(format!("{name}: {len} bytes on disk, {} rows of {row_bytes}", t.dims[1])); }
                 let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                Some(PleTable { file: Mutex::new(file), off, rows: t.dims[1], row_bytes, ty: t.ggml_type, dim: p.dim })
+                Some(PleTable { file, seat: Mutex::new(()), off, rows: t.dims[1], row_bytes, ty: t.ggml_type, dim: p.dim })
             }
             None => None,
         };
@@ -1095,7 +1123,7 @@ impl Qwen4Exp {
     /// files, which are keyed by position, do not apply.
     fn moe(&self, h: &Tensor, m: &MoeFfn, il: usize, pos: Option<usize>) -> Tensor {
         let c = &self.cfg;
-        let (t, d, k, ne) = (h.shape[0], c.d, c.n_expert_used, c.n_expert);
+        let (k, ne) = (c.n_expert_used, c.n_expert);
         let MoeExperts::PerExpert(experts) = &m.experts else { unreachable!("qwen4exp loads one weight pair per expert") };
         let logits = pollster::block_on(h.matmul_bt(&m.router).to_vec());
         // per expert: (row, slot within the row's top-k, weight)
@@ -1402,16 +1430,13 @@ impl Qwen4Exp {
     }
     fn ple_rows(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>, String> {
         let (p, table) = (self.cfg.ple.as_ref().expect("ple"), self.ple_table.as_ref().expect("ple table"));
-        let mut rows = Vec::with_capacity(p.n_heads());
-        let mut v = Vec::with_capacity(tokens.len() * p.n_heads() * p.dim);
+        let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
         for &tok in tokens {
-            rows.clear();
             p.rows(tok, &cache.prev, &mut rows);
-            for &r in &rows { table.row(r, &mut v)?; }
             cache.prev.push(tok);
             if cache.prev.len() > p.ngram - 1 { cache.prev.remove(0); }
         }
-        Ok(v)
+        table.rows(&rows)
     }
 
     /// The per-layer embedding's value, gated per stream (`[T, hc*d]`), and that value normed for

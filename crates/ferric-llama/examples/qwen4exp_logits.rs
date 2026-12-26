@@ -52,7 +52,7 @@ fn main() {
             let Some(r) = &mut old else { return };
             let mut b = vec![0u8; 4 * nv];
             if std::io::Read::read_exact(r, &mut b).is_err() { old = None; return; }
-            let o: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let o: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let top = |v: &[f32]| (0..nv).fold(0, |b, j| if v[j] > v[b] { j } else { b });
             let same = top(row) == top(&o);
             diffs.push((row.iter().zip(&o).fold(0f32, |m, (a, b)| m.max((a - b).abs())), row.iter().zip(&o).all(|(a, b)| a.to_bits() == b.to_bits()), same));

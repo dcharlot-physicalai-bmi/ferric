@@ -66,7 +66,7 @@ impl Mat {
     /// Bytes laid out as the file has them ([`Fmt::of_file`]). `None`: another format, or a buffer too large to bind.
     pub fn from_file_bytes(ctx: &Context, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Option<Mat> {
         let fmt = Fmt::of_file(ggml_type)?;
-        if !cols.is_multiple_of(if matches!(fmt, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs) { 256 } else { 32 }) || bytes.len() as u64 > ctx.max_binding || bytes.len() % 4 != 0 { return None; }
+        if !cols.is_multiple_of(if matches!(fmt, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs) { 256 } else { 32 }) || bytes.len() as u64 > ctx.max_binding || !bytes.len().is_multiple_of(4) { return None; }
         let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size: bytes.len() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
         buf.slice(..).get_mapped_range_mut().expect("mapped at creation").copy_from_slice(bytes);
@@ -1404,7 +1404,7 @@ mod tests {
         let want = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
         for (n, w) in want.iter().enumerate() {
             let t = n as f32 * 0.133_333_33 - 1.0;
-            let v = (((4.191_497_4_f32 * t + 34.154_337) * t - 7.071_298_6) * t + 85.734_72) * t - 4.274_739_6;
+            let v = (((4.191_497_3_f32 * t + 34.154_34) * t - 7.071_298_6) * t + 85.734_72) * t - 4.274_739_7;
             // a unit in the last place either way must not matter
             assert!((v - *w as f32).abs() < 0.48, "level {n}: {v}");
         }
