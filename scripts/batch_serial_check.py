@@ -64,7 +64,8 @@ def serve(model, nobatch):
     args = [BIN, model, "--port", str(PORT)] + (["--no-batch"] if nobatch else [])
     p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                          env=dict(os.environ, FERRIC_Q2_0_KERNEL=os.environ.get("FERRIC_Q2_0_KERNEL", "splitk")))
-    for _ in range(600):
+    # a big model takes minutes to load: SERVE_WAIT_S (default 300) is how long to wait for it
+    for _ in range(2 * int(os.environ.get("SERVE_WAIT_S", "300"))):
         try: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1); return p
         except Exception: time.sleep(0.5)
     raise SystemExit("server did not start")
