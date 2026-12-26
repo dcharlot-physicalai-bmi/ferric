@@ -319,7 +319,11 @@ impl Lfm2 {
         let any_swa = swa.iter().any(|&b| b);
         let window = uo("attention.sliding_window");
         if any_swa && window == 0 { return Err(format!("{arch}: windowed layers but no attention.sliding_window")); }
-        let rope_base_swa = if any_swa { f("rope.freq_base_swa")? } else { rope_base };
+        // Negative controls for scripts/lm_conformance.sh, as the dense runtime honours them: a gate
+        // that cannot make these two mechanisms move the output has not shown it can see them.
+        let window = if std::env::var("FERRIC_NO_SWA").is_ok() { 0 } else { window };
+        let rope_base_swa = if !any_swa || std::env::var("FERRIC_ONE_ROPE").is_ok() { rope_base }
+                            else { f("rope.freq_base_swa")? };
         if arch == "lfm3" && !any_swa { return Err("lfm3 requires sliding window attention layers".into()); }
         // `rope_freqs.weight` holds per-frequency FACTORS the reference divides the angle by; the
         // kernel here multiplies the inverse frequency, so the reciprocal is what it is handed. The
