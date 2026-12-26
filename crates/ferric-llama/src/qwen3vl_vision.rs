@@ -31,6 +31,7 @@
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_load::SafeTensors;
+use ferric_tensor::dtype::q4x::{FloatMat, Pipes};
 use ferric_tensor::{MropeMode, Tensor};
 use std::sync::Arc;
 
@@ -54,26 +55,35 @@ pub struct VisionCfg {
 
 struct Block {
     ln1_w: Tensor, ln1_b: Tensor,
-    qkv_w: Tensor, qkv_b: Tensor,
-    proj_w: Tensor, proj_b: Tensor,
+    qkv_w: Lin, qkv_b: Tensor,
+    proj_w: Lin, proj_b: Tensor,
     ln2_w: Tensor, ln2_b: Tensor,
-    fc1_w: Tensor, fc1_b: Tensor,
-    fc2_w: Tensor, fc2_b: Tensor,
+    fc1_w: Lin, fc1_b: Tensor,
+    fc2_w: Lin, fc2_b: Tensor,
+}
+
+/// A linear layer's weight: `[in, out]` for a plain matmul, or, from a projector file off Metal, `[out, in]` as the file
+/// has it for the kernel that reads a weight once for 8 rows (`q4x::FloatMat`; the plain one reads it for every row).
+enum Lin { Plain(Tensor), Rows(FloatMat) }
+trait Through { fn through(&self, w: &Lin, pipes: &Pipes) -> Tensor; }
+impl Through for Tensor {
+    fn through(&self, w: &Lin, pipes: &Pipes) -> Tensor { match w { Lin::Plain(w) => self.matmul(w), Lin::Rows(w) => w.mul(pipes, self) } }
 }
 
 /// A merger: LayerNorm, then two linears with an exact-erf GELU between.
 /// `post_shuffle` says whether the norm runs AFTER the 2x2 merge (deepstack) or before it (main).
 struct Merger {
     norm_w: Tensor, norm_b: Tensor,
-    fc1_w: Tensor, fc1_b: Tensor,
-    fc2_w: Tensor, fc2_b: Tensor,
+    fc1_w: Lin, fc1_b: Tensor,
+    fc2_w: Lin, fc2_b: Tensor,
     post_shuffle: bool,
 }
 
 pub struct VisionTower {
     ctx: Arc<Context>,
     pub cfg: VisionCfg,
-    patch_w: Tensor,   // [hidden, 3*tps*patch*patch] — a plain linear, see the header
+    pipes: Pipes,
+    patch_w: Lin,      // [hidden, 3*tps*patch*patch] — a plain linear, see the header
     patch_b: Tensor,
     pos: Tensor,       // [pos_side*pos_side, hidden]
     blocks: Vec<Block>,
@@ -89,12 +99,12 @@ fn t2(ctx: &Arc<Context>, st: &SafeTensors, name: &str) -> Result<Tensor, String
 }
 
 /// A `[out, in]` weight as the `[in, out]` matrix `matmul` wants. Done once, at load.
-fn lin(ctx: &Arc<Context>, st: &SafeTensors, name: &str) -> Result<Tensor, String> {
+fn lin(ctx: &Arc<Context>, st: &SafeTensors, name: &str) -> Result<Lin, String> {
     let s = st.get(name)?;
     if s.shape.len() != 2 {
         return Err(format!("{name}: expected a 2-D weight, got {:?}", s.shape));
     }
-    Ok(Tensor::from_vec(ctx, &s.data, &[s.shape[0], s.shape[1]]).transpose(0, 1).contiguous())
+    Ok(Lin::Plain(Tensor::from_vec(ctx, &s.data, &[s.shape[0], s.shape[1]]).transpose(0, 1).contiguous()))
 }
 
 impl VisionTower {
@@ -132,7 +142,7 @@ impl VisionTower {
         if in_dim != 3 * cfg.temporal_patch * cfg.patch * cfg.patch {
             return Err(format!("patch weight {:?} does not match C*tps*p*p", pw.shape));
         }
-        let patch_w = Tensor::from_vec(ctx, &pw.data, &[pw.shape[0], in_dim]).transpose(0, 1).contiguous();
+        let patch_w = Lin::Plain(Tensor::from_vec(ctx, &pw.data, &[pw.shape[0], in_dim]).transpose(0, 1).contiguous());
 
         let mut blocks = Vec::with_capacity(cfg.depth);
         for i in 0..cfg.depth {
@@ -182,7 +192,7 @@ impl VisionTower {
             deep.push(m);
         }
         Ok(VisionTower {
-            ctx: ctx.clone(), cfg, patch_w, patch_b: t2(ctx, &st, "model.visual.patch_embed.proj.bias")?,
+            ctx: ctx.clone(), cfg, pipes: Pipes::default(), patch_w, patch_b: t2(ctx, &st, "model.visual.patch_embed.proj.bias")?,
             pos: t2(ctx, &st, "model.visual.pos_embed.weight")?, blocks, merger, deep, merger_tanh: false,
         })
     }
@@ -217,9 +227,12 @@ impl VisionTower {
             Ok(Tensor::from_vec(ctx, &v, &[len]))
         };
         // GGUF dims are [in, out] with the rows out-major, which is the checkpoint's own [out, in].
-        let mat = |n: &str, inn: usize, out: usize| -> Result<Tensor, String> {
+        let by_rows = ctx.backend != ferric_tensor::dtype::q4x::METAL;
+        let mat = |n: &str, inn: usize, out: usize| -> Result<Lin, String> {
             if dims(n)? != [inn, out] { return Err(format!("{n}: shape {:?}, expected [{inn}, {out}]", dims(n)?)); }
-            Ok(Tensor::from_vec(ctx, &g.dequant(n)?, &[out, inn]).transpose(0, 1).contiguous())
+            let ty = g.tensor(n).expect("just read").ggml_type;
+            if by_rows && let Some(m) = FloatMat::new(ctx, &g.raw(n)?, ty, out, inn) { return Ok(Lin::Rows(m)); }
+            Ok(Lin::Plain(Tensor::from_vec(ctx, &g.dequant(n)?, &[out, inn]).transpose(0, 1).contiguous()))
         };
         let pd = dims("v.position_embd.weight")?;
         let side = (pd[1] as f64).sqrt() as usize;
@@ -248,7 +261,8 @@ impl VisionTower {
                 }
             }
         }
-        let patch_w = Tensor::from_vec(ctx, &pw, &[hidden, 2 * wide]).transpose(0, 1).contiguous();
+        let rows = if by_rows { FloatMat::new(ctx, &pw.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), 0, hidden, 2 * wide) } else { None };
+        let patch_w = match rows { Some(m) => Lin::Rows(m), None => Lin::Plain(Tensor::from_vec(ctx, &pw, &[hidden, 2 * wide]).transpose(0, 1).contiguous()) };
         let mut blocks = Vec::with_capacity(cfg.depth);
         for i in 0..cfg.depth {
             let b = |s: &str| format!("v.blk.{i}.{s}");
@@ -271,7 +285,7 @@ impl VisionTower {
         };
         let pos = Tensor::from_vec(ctx, &g.dequant("v.position_embd.weight")?, &[side * side, hidden]);
         ctx.flush();
-        Ok(VisionTower { ctx: ctx.clone(), patch_w, patch_b: vec1("v.patch_embd.bias", hidden)?, pos, blocks, merger, deep: Vec::new(), merger_tanh: false, cfg })
+        Ok(VisionTower { ctx: ctx.clone(), pipes: Pipes::default(), patch_w, patch_b: vec1("v.patch_embd.bias", hidden)?, pos, blocks, merger, deep: Vec::new(), merger_tanh: false, cfg })
     }
 }
 
@@ -396,7 +410,7 @@ impl VisionTower {
         // permuted, so token i got patch `block_order[i]`'s pixels. Attention is permutation-
         // equivariant and the merger reshape still found four consecutive rows, so nothing crashed
         // and nothing was shaped wrong — the tower just described a scrambled image.
-        let mut x = px.matmul(&self.patch_w).add(&self.patch_b).add(&self.pos_for(gh, gw));
+        let mut x = px.through(&self.patch_w, &self.pipes).add(&self.patch_b).add(&self.pos_for(gh, gw));
 
         let pos = self.positions(gh, gw);
         let sect = (dh / 4) as u32;
@@ -404,9 +418,10 @@ impl VisionTower {
         let mut deep_out = Vec::new();
 
         for (il, b) in self.blocks.iter().enumerate() {
+            let block = |x: &Tensor| -> Tensor {
             let h = x.layernorm(&b.ln1_w, &b.ln1_b, c.eps);
             // one fused projection -> q | k | v, in that order (matches the reference's unbind)
-            let qkv = h.matmul(&b.qkv_w).add(&b.qkv_b);
+            let qkv = h.through(&b.qkv_w, &self.pipes).add(&b.qkv_b);
             let q = qkv.narrow(1, 0, c.hidden).contiguous();
             let k = qkv.narrow(1, c.hidden, c.hidden).contiguous();
             let v = qkv.narrow(1, 2 * c.hidden, c.hidden).contiguous();
@@ -417,10 +432,13 @@ impl VisionTower {
             // ⚠ FULL attention on every layer. Qwen2.5-VL is the one with a windowed pattern;
             // this tower reads no window config and passes no mask.
             let att = full_attention(&q, &k, &v, heads, MAX_SCORES);
-            x = x.add(&att.matmul(&b.proj_w).add(&b.proj_b));
+            let x = x.add(&att.through(&b.proj_w, &self.pipes).add(&b.proj_b));
             let h2 = x.layernorm(&b.ln2_w, &b.ln2_b, c.eps);
             // tanh GELU here; the mergers use the exact erf one.
-            x = x.add(&h2.matmul(&b.fc1_w).add(&b.fc1_b).gelu_tanh().matmul(&b.fc2_w).add(&b.fc2_b));
+            x.add(&h2.through(&b.fc1_w, &self.pipes).add(&b.fc1_b).gelu_tanh().through(&b.fc2_w, &self.pipes).add(&b.fc2_b))
+            };
+            // One submission a block, unless the picture is so large that its scores should not all be held at once.
+            x = if n <= 2048 { ferric_tensor::batch(&self.ctx, || block(&x)) } else { block(&x) };
 
             if let Some(k) = c.deepstack.iter().position(|&d| d == il) {
                 deep_out.push(self.merge_and_project(&x, &self.deep[k], n, m2));
@@ -446,8 +464,8 @@ impl VisionTower {
             // which is only correct because block_order already made each 2x2 four consecutive rows.
             x.layernorm(&g.norm_w, &g.norm_b, self.cfg.eps).reshape(&[n / m2, wide])
         };
-        let h = merged.matmul(&g.fc1_w).add(&g.fc1_b);
-        (if self.merger_tanh { h.gelu_tanh() } else { h.gelu() }).matmul(&g.fc2_w).add(&g.fc2_b)
+        let h = merged.through(&g.fc1_w, &self.pipes).add(&g.fc1_b);
+        (if self.merger_tanh { h.gelu_tanh() } else { h.gelu() }).through(&g.fc2_w, &self.pipes).add(&g.fc2_b)
     }
 }
 

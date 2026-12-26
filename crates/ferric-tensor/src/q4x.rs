@@ -428,10 +428,10 @@ fn many(head: &str, m: &Many) -> String {
 
 /// Compiled kernels by their source: every layer's multiply of one shape is one pipeline.
 #[derive(Default)]
-pub struct Pipes(std::cell::RefCell<std::collections::HashMap<String, std::sync::Arc<Kernel>>>);
+pub struct Pipes(std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Kernel>>>);
 impl Pipes {
     pub fn get(&self, ctx: &Context, label: &'static str, src: String) -> std::sync::Arc<Kernel> {
-        self.0.borrow_mut().entry(src).or_insert_with_key(|s| std::sync::Arc::new(Kernel::new(ctx, label, s))).clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).entry(src).or_insert_with_key(|s| std::sync::Arc::new(Kernel::new(ctx, label, s))).clone()
     }
 }
 
@@ -463,6 +463,44 @@ impl Mul {
 /// Whether one thread for 8 rows beats a lane for every share of a row: where that still leaves threads enough for the
 /// device. Measured on an NVIDIA Thor and a Radeon 8060S (`examples/q4x_bench.rs`).
 fn many_rows(t: usize, threads: usize) -> bool { t >= 64 || t >= 12 && threads * t.div_ceil(8) >= 8192 }
+
+/// **A 16- or 32-bit float matrix for many rows at once**: `Tensor::matmul` with a weight read once for every 8 rows, for
+/// a tower's or a projector's layers on a device whose own matrix units ferric does not use.
+pub struct FloatMat { w: Mat, cols: usize }
+impl FloatMat {
+    /// `[rows][cols]` in the file's row order, F32 (0), F16 (1) or BF16 (30).
+    pub fn new(ctx: &Context, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Option<FloatMat> {
+        let each = match ggml_type { 0 => 4, 1 | 30 => 2, _ => return None };
+        if !cols.is_multiple_of(4) || bytes.len() != rows * cols * each { return None; }
+        // The kernels take 32 weights at a time: a narrower end is filled up with zeros, which whatever stands beside the
+        // row of `x` is multiplied by.
+        let wide = cols.next_multiple_of(32);
+        let w = if wide == cols { Mat::from_file_bytes(ctx, bytes, ggml_type, rows, cols) } else {
+            let mut v = vec![0u8; rows * wide * each];
+            for (to, from) in v.chunks_exact_mut(wide * each).zip(bytes.chunks_exact(cols * each)) { to[..from.len()].copy_from_slice(from); }
+            Mat::from_file_bytes(ctx, &v, ggml_type, rows, wide)
+        }?;
+        Some(FloatMat { w, cols })
+    }
+    /// `x [T][cols] * W^T`.
+    pub fn mul(&self, pipes: &Pipes, x: &crate::Tensor) -> crate::Tensor {
+        let (ctx, x) = (&x.ctx, x.contiguous());
+        assert_eq!(x.shape[1], self.cols, "inner dim mismatch");
+        let (t, rows) = (x.shape[0], self.w.rows);
+        let out = work(ctx, t * rows);
+        let shape = |each: usize| Shape { stride: self.cols, ..Shape::plain(self.w.cols, rows, if rows.is_multiple_of(each) { each } else { 1 }) };
+        let (few, many) = (shape(4), shape(if ctx.adapter_name.contains("NVIDIA") { 2 } else { 1 }));
+        // Pieces of rows, each a submission of its own when there are several: see `submission_budget_ms`.
+        for a in (0..t).step_by(FLOAT_ROWS) {
+            let n = FLOAT_ROWS.min(t - a);
+            Mul::new(ctx, pipes, "matmul_float/8", &self.w, [&few, &many], &x.buf, &out, &uniform(ctx, &[n as u32, a as u32, 0, a as u32]), &[]).go(ctx, n);
+            if t > FLOAT_ROWS { submit(ctx); }
+        }
+        crate::Tensor::from_parts(ctx, out, vec![t, rows])
+    }
+}
+/// Rows of one submission of [`FloatMat::mul`].
+const FLOAT_ROWS: usize = 2048;
 
 /// exp and the sigmoid to about one unit in the last place, whatever the device's own are (see `ink2`).
 const ACCURATE: &str = r#"
