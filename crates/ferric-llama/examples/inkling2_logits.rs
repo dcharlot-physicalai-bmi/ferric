@@ -14,10 +14,12 @@
 //! `--chunk K` feeds the prompt K ids at a time through one cache instead of in one pass
 //! (`--chunk 1` is decode-by-one). The rows must not depend on K beyond float noise.
 //!
-//! The weight multiplies run on the device (`Inkling2::load_on`). `FERRIC_INKLING2_HOST=1` runs
+//! The forward pass runs on the device (`Inkling2::load_on`). `FERRIC_INKLING2_HOST=1` runs
 //! everything on the host instead and opens no GPU; so does `FERRIC_INKLING2_REF_EMU=1`, which
 //! imitates the rounding ggml's CPU kernels apply to activations (see `Inkling2::ref_emulation`).
-//! Prints the time of the prompt and of each generated token on stderr.
+//! Prints the time of the prompt and of each generated token on stderr; `FERRIC_INKLING2_PROF=1|2`
+//! adds where it went. `FERRIC_INKLING2_ROUTER=<file>` records every routing decision and
+//! `FERRIC_INKLING2_ROUTES_FROM=<file>` imposes one (see `inkling2::Routes`).
 use ferric_gguf::GgufFile;
 use ferric_llama::inkling2::{Cache, Inkling2};
 use std::io::Write;
@@ -64,15 +66,21 @@ fn main() {
         for (j, &v) in r.iter().enumerate() { if v > r[best] { best = j; } }
         best as u32
     };
-    let prof = std::env::var("FERRIC_INKLING2_PROF").is_ok_and(|v| v == "1");
-    // Where the time went, per fed id: the round trips to the device, the head, and the rest (host).
+    let prof = std::env::var("FERRIC_INKLING2_PROF").ok().filter(|v| v == "1" || v == "2");
+    // Where the time went, per fed id. `1`: encoding, waiting for the device (with the number of round
+    // trips), experts on the host. `2`: the device's time by stage, each stage waited for on its own.
     let report = |what: &str, n: usize| {
         let p = ferric_llama::inkling2::prof_take();
-        if !prof || n == 0 { return; }
-        let parts: Vec<String> = ferric_llama::inkling2::PROF_NAMES.iter().zip(p).take(5)
-            .map(|(k, v)| format!("{k} {:.1}", v * 1e3 / n as f64)).collect();
-        eprintln!("{what} ms per id: {} · host rest {:.1}", parts.join(" · "), (p[5] - p[0] - p[1] - p[2] - p[3]) * 1e3 / n as f64);
+        let stages = m.take_stages();
+        let (disp, subs) = ferric_tensor::op_counters();
+        ferric_tensor::reset_op_counters();
+        if prof.is_none() || n == 0 { return; }
+        let per = 1.0 / n as f64;
+        let parts: Vec<String> = ferric_llama::inkling2::PROF_NAMES.iter().zip(p).map(|(k, (s, c))| format!("{k} {:.2} ms ({:.2}x)", s * 1e3 * per, c as f64 * per)).collect();
+        eprintln!("{what} per id: {} · {:.1} dispatches in {:.2} submissions", parts.join(" · "), disp as f64 * per, subs as f64 * per);
+        for (k, c, s) in stages { eprintln!("  stage {k:<9} {:>8.3} ms per id, {:.2} runs, {:.1} us each", s * 1e3 * per, c as f64 * per, s * 1e6 / c as f64); }
     };
+    ferric_tensor::reset_op_counters();
     let _ = ferric_llama::inkling2::prof_take();
     let t1 = std::time::Instant::now();
     let mut last: Vec<f32> = Vec::new();
