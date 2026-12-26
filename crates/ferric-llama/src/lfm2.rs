@@ -17,6 +17,19 @@
 //! every block: + SwiGLU FFN, both residual
 //! final:       token_embd_norm (the FINAL norm despite its name) → tied head
 //! ```
+//!
+//! **LFM3** (`general.architecture = "lfm3"`) is the same two mixers with five additions, all read
+//! from the file and all absent on LFM2 (reference: llama.cpp `src/models/lfm3.cpp`):
+//!
+//! ```text
+//! attn block:  per layer either FULL (rope base `rope.freq_base`, per-frequency factors from
+//!              `rope_freqs.weight`: the angle is DIVIDED by the factor, and half of them are 1e30,
+//!              so half the pairs do not rotate) or SLIDING WINDOW (`attention.sliding_window_pattern`;
+//!              rope base `rope.freq_base_swa`, no factors; a query at p sees keys p-window < j <= p)
+//!              out = o( attn ⊙ sigmoid(attn_gate · norm(h)) )      one gate value per head
+//! every block: x += post_attention_norm(op);  x += post_ffw_norm(ffn(ffn_norm(x)))
+//! final:       output_norm (LFM3 names it properly) → tied head
+//! ```
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::kvquant::{KvStore, KvqFmt};
@@ -39,11 +52,29 @@ pub struct Cfg {
     pub leading_dense: usize,
     /// `expert_gating_func == 2` — sigmoid router scores rather than softmax.
     pub gating_sigmoid: bool,
+    /// LFM3: sliding-window width for the layers marked in `swa`; `0` on LFM2 (no windowed layers).
+    pub window: usize,
+    /// LFM3: per-block "this attention layer is windowed". All `false` on LFM2.
+    pub swa: Vec<bool>,
+    /// LFM3: rope base of the windowed layers (`rope.freq_base_swa`). Unused on LFM2.
+    pub rope_base_swa: f32,
+}
+
+/// What differs between attention layers of one LFM3 file. LFM2 is `Rope { base, scale: None }` and
+/// `window: 0` on every layer.
+struct AttnPos {
+    base: f32,
+    /// `[head_dim/2]` multiplier on each inverse frequency: `1 / rope_freqs.weight`.
+    scale: Option<Tensor>,
+    /// `0` = full causal.
+    window: usize,
 }
 
 enum Mixer {
     Conv { in_proj: QMatrix, conv: Tensor, out_proj: QMatrix },
-    Attn { q: QMatrix, k: QMatrix, v: QMatrix, o: QMatrix, q_norm: Tensor, k_norm: Tensor, n_kv: usize },
+    Attn { q: QMatrix, k: QMatrix, v: QMatrix, o: QMatrix, q_norm: Tensor, k_norm: Tensor, n_kv: usize,
+           /// LFM3 `attn_gate` `[n_head, d]`: one sigmoid gate per head on the attention output.
+           gate: Option<QMatrix>, pos: AttnPos },
 }
 
 /// A block's feed-forward half.
@@ -65,6 +96,9 @@ enum Ffn {
 
 struct Block {
     norm: Tensor, mixer: Mixer, ffn_norm: Tensor, ffn: Ffn,
+    /// LFM3 sandwich norms, applied to each sublayer's OUTPUT before it joins the residual. The
+    /// reference requires both or neither.
+    post_norm: Option<Tensor>, ffn_post_norm: Option<Tensor>,
 }
 
 /// The solo path's rotary: split-half (NeoX) pairing at absolute position `pos`.
@@ -80,6 +114,23 @@ fn rope_solo(x: &Tensor, n_heads: usize, head_dim: usize, base: f32, pos: usize)
     } else {
         x.rope(n_heads, head_dim, base, pos)
     }
+}
+
+/// [`rope_solo`] for a layer that may carry per-frequency factors (LFM3's full-attention layers).
+fn rope_layer(x: &Tensor, n_heads: usize, head_dim: usize, p: &AttnPos, pos: usize) -> Tensor {
+    match &p.scale {
+        Some(sc) if std::env::var("FERRIC_ROPE_NORM").is_ok() =>
+            x.rope_scaled_interleaved(sc, n_heads, head_dim, p.base, pos),
+        Some(sc) => x.rope_scaled(sc, n_heads, head_dim, p.base, pos),
+        None => rope_solo(x, n_heads, head_dim, p.base, pos),
+    }
+}
+
+/// One sigmoid gate per head on `[t, n_head·head_dim]` attention output. `g` is `[t, n_head]` logits.
+fn gate_heads(att: &Tensor, g: &Tensor, n_head: usize, head_dim: usize) -> Tensor {
+    let t = att.shape[0];
+    let gs = g.sigmoid().contiguous().reshape(&[t * n_head, 1]).broadcast_to(&[t * n_head, head_dim]).contiguous();
+    att.contiguous().reshape(&[t * n_head, head_dim]).mul(&gs).reshape(&[t, n_head * head_dim])
 }
 
 /// Per-sequence decode state: KV for attention blocks, a rolling window for conv blocks.
@@ -256,7 +307,33 @@ impl Lfm2 {
             _ => return Err("no lfm2.attention.head_count_kv".into()),
         };
         if kv.len() != n_layer { return Err(format!("schedule covers {} of {n_layer} blocks", kv.len())); }
-        let head_dim = d / n_head;
+        // LFM3 states the head width; LFM2 leaves it implied. They agree on every published file
+        // (128 = 2048/16), but the reference sizes q as `key_length * head_count`, so read it.
+        let head_dim = match uo("attention.key_length") { 0 => d / n_head, k => k };
+        // ---- LFM3 only: windowed layers, their rope base, and the full layers' rope factors ----
+        let swa: Vec<bool> = match md.get(&format!("{arch}.attention.sliding_window_pattern")) {
+            Some(Meta::Arr(v)) => v.iter().map(|m| matches!(m, Meta::Bool(true))).collect(),
+            _ => vec![false; n_layer],
+        };
+        if swa.len() != n_layer { return Err(format!("{arch}: sliding_window_pattern covers {} of {n_layer} blocks", swa.len())); }
+        let any_swa = swa.iter().any(|&b| b);
+        let window = uo("attention.sliding_window");
+        if any_swa && window == 0 { return Err(format!("{arch}: windowed layers but no attention.sliding_window")); }
+        let rope_base_swa = if any_swa { f("rope.freq_base_swa")? } else { rope_base };
+        if arch == "lfm3" && !any_swa { return Err("lfm3 requires sliding window attention layers".into()); }
+        // `rope_freqs.weight` holds per-frequency FACTORS the reference divides the angle by; the
+        // kernel here multiplies the inverse frequency, so the reciprocal is what it is handed. The
+        // reference binds them to the full-attention layers only.
+        let rope_scale: Option<Tensor> = if arch == "lfm3" {
+            match g.tensor("rope_freqs.weight") {
+                Some(t) => {
+                    if t.dims[0] as usize != head_dim / 2 { return Err(format!("rope_freqs is {} wide, head_dim/2 is {}", t.dims[0], head_dim / 2)); }
+                    let inv: Vec<f32> = g.dequant("rope_freqs.weight")?.iter().map(|x| 1.0 / x).collect();
+                    Some(Tensor::from_vec(ctx, &inv, &[head_dim / 2]))
+                }
+                None => None,
+            }
+        } else { None };
         let n_vocab = g.tensor("token_embd.weight").ok_or("no token_embd")?.dims[1] as usize;
 
         let qm = |name: &str| -> QMatrix {
@@ -282,6 +359,9 @@ impl Lfm2 {
                     q_norm: ft(&b("attn_q_norm.weight"), &[head_dim]),
                     k_norm: ft(&b("attn_k_norm.weight"), &[head_dim]),
                     n_kv,
+                    gate: g.tensor(&b("attn_gate.weight")).map(|_| qm(&b("attn_gate.weight"))),
+                    pos: if swa[il] { AttnPos { base: rope_base_swa, scale: None, window } }
+                         else { AttnPos { base: rope_base, scale: rope_scale.clone(), window: 0 } },
                 }
             } else {
                 // GGUF [L, d] dequantises row-major to [d, L] = the [C, L] the conv kernel wants.
@@ -359,20 +439,26 @@ impl Lfm2 {
                 Ffn::Dense { gate: qm(&b("ffn_gate.weight")), up: qm(&b("ffn_up.weight")),
                              down: qm(&b("ffn_down.weight")) }
             };
+            let opt = |s: &str| g.tensor(&b(s)).map(|_| ft(&b(s), &[d]));
+            let (post_norm, ffn_post_norm) = (opt("post_attention_norm.weight"), opt("post_ffw_norm.weight"));
+            assert_eq!(post_norm.is_some(), ffn_post_norm.is_some(), "blk.{il}: both post norms or neither");
             Block {
                 norm: ft(&b("attn_norm.weight"), &[d]), mixer,
-                ffn_norm: ft(&b("ffn_norm.weight"), &[d]), ffn,
+                ffn_norm: ft(&b("ffn_norm.weight"), &[d]), ffn, post_norm, ffn_post_norm,
             }
         }).collect();
 
         Ok(Lfm2 {
             ctx: ctx.clone(),
             cfg: Cfg { n_layer, d, n_head, head_dim, n_vocab, eps, rope_base, conv_l, kv,
-                       n_expert, n_expert_used, expert_ff, leading_dense, gating_sigmoid },
+                       n_expert, n_expert_used, expert_ff, leading_dense, gating_sigmoid,
+                       window, swa, rope_base_swa },
             blocks,
             // `token_embd_norm` is the FINAL norm, not a norm on the embeddings — llama.cpp maps it
             // through a dedicated enum whose comment reads "fix for wrong tensor name".
-            out_norm: ft("token_embd_norm.weight", &[d]),
+            // LFM3 names it `output_norm`.
+            out_norm: if g.tensor("output_norm.weight").is_some() { ft("output_norm.weight", &[d]) }
+                      else { ft("token_embd_norm.weight", &[d]) },
             head: if g.tensor("output.weight").is_some() { qm("output.weight") } else { qm("token_embd.weight") },
             embd_ty: g.tensor("token_embd.weight").unwrap().ggml_type,
             embd_raw: g.raw("token_embd.weight")?,
@@ -408,12 +494,12 @@ impl Lfm2 {
         for (il, blk) in self.blocks.iter().enumerate() {
             let h = x.rmsnorm(&blk.norm, eps);
             let op = match &blk.mixer {
-                Mixer::Attn { q, k, v, o, q_norm, k_norm, n_kv } => {
+                Mixer::Attn { q, k, v, o, q_norm, k_norm, n_kv, gate, pos: ap } => {
                     // RoPE at the ABSOLUTE position, so a cached decode step rotates by `pos`, not 0.
-                    let qh = rope_solo(&h.matmul_q(q).reshape(&[t * n_head, head_dim]).rmsnorm(q_norm, eps)
-                        .reshape(&[t, n_head * head_dim]), n_head, head_dim, self.cfg.rope_base, pos);
-                    let kh = rope_solo(&h.matmul_q(k).reshape(&[t * n_kv, head_dim]).rmsnorm(k_norm, eps)
-                        .reshape(&[t, n_kv * head_dim]), *n_kv, head_dim, self.cfg.rope_base, pos);
+                    let qh = rope_layer(&h.matmul_q(q).reshape(&[t * n_head, head_dim]).rmsnorm(q_norm, eps)
+                        .reshape(&[t, n_head * head_dim]), n_head, head_dim, ap, pos);
+                    let kh = rope_layer(&h.matmul_q(k).reshape(&[t * n_kv, head_dim]).rmsnorm(k_norm, eps)
+                        .reshape(&[t, n_kv * head_dim]), *n_kv, head_dim, ap, pos);
                     let vh = h.matmul_q(v);
                     // One `&mut` to the tuple, then split into its two disjoint fields: the borrow
                     // checker cannot see that .0 and .1 do not alias when reached through two separate
@@ -433,12 +519,19 @@ impl Lfm2 {
                             (e.0.dequantize(&self.ctx), e.1.dequantize(&self.ctx))
                         }
                     };
-                    let att = if t == 1 {
+                    let att = if ap.window > 0 {
+                        // Windowed layer: older keys stay in the cache and are masked, which is
+                        // exact (they contribute 0). Both kernels take a chunk against a longer cache.
+                        if t == 1 { nn::decode_attention_win(&qh, &kc, &vc, n_head, *n_kv, ap.window, 0.0) }
+                        else { nn::causal_attention_win(&qh, &kc, &vc, n_head, *n_kv, ap.window, 0.0) }
+                    } else if t == 1 {
                         nn::decode_attention(&qh, &kc, &vc, n_head, *n_kv, 0.0)
                     } else {
                         // Serves full prefill AND a chunk against a longer cache.
                         nn::chunked_attention(&qh, &kc, &vc, n_head, *n_kv, 0.0)
                     };
+                    // The gate reads the block's NORMED input, the same rows q/k/v read.
+                    let att = match gate { Some(gw) => gate_heads(&att, &h.matmul_q(gw), n_head, head_dim), None => att };
                     att.matmul_q(o)
                 }
                 Mixer::Conv { in_proj, conv, out_proj } => {
@@ -462,9 +555,12 @@ impl Lfm2 {
                     c.mul(&conv_out).matmul_q(out_proj)
                 }
             };
+            let op = match &blk.post_norm { Some(w) => op.rmsnorm(w, eps), None => op };
             x = x.add(&op);
             let hn = x.rmsnorm(&blk.ffn_norm, eps);
-            x = x.add(&blk.ffn.forward(&hn, &self.cfg, &self.ctx));
+            let ff = blk.ffn.forward(&hn, &self.cfg, &self.ctx);
+            let ff = match &blk.ffn_post_norm { Some(w) => ff.rmsnorm(w, eps), None => ff };
+            x = x.add(&ff);
         }
         cache.pos += t;
         x.rmsnorm(&self.out_norm, eps)
@@ -491,7 +587,7 @@ impl Lfm2 {
         let n = h.shape[0];
         debug_assert_eq!(n, caches.len(), "one row per sequence");
         match mixer {
-            Mixer::Attn { q, k, v, o, q_norm, k_norm, n_kv } => {
+            Mixer::Attn { q, k, v, o, q_norm, k_norm, n_kv, gate, pos: ap } => {
                 // `rope_at_ex(.., None, false)` is the SAME kernel and the SAME pairing the solo path's
                 // `rope` reaches (`rope_full` with interleaved=false and no per-dimension scale); only
                 // where the angle's position comes from differs — one position per row instead of
@@ -500,7 +596,7 @@ impl Lfm2 {
                 // it must be added to BOTH: the precedent is `rope_at` shipping NEOX-only-and-unscaled,
                 // which made batched decode diverge from the solo path with no error and fluent output.
                 let rope_rows = |x: Tensor, heads: usize|
-                    x.rope_at_ex(heads, head_dim, self.cfg.rope_base, positions, None, false);
+                    x.rope_at_ex(heads, head_dim, ap.base, positions, ap.scale.as_ref(), false);
                 let qh = rope_rows(h.matmul_q(q).reshape(&[n * n_head, head_dim]).rmsnorm(q_norm, eps)
                                     .reshape(&[n, n_head * head_dim]), n_head);
                 let kh = rope_rows(h.matmul_q(k).reshape(&[n * n_kv, head_dim]).rmsnorm(k_norm, eps)
@@ -527,9 +623,11 @@ impl Lfm2 {
                     // Always the single-query kernel: batching advances every sequence by exactly one
                     // token, so `t == 1` per row by construction even though the batch has N rows.
                     let qi = qh.narrow(0, i, 1).contiguous();
-                    outs.push(nn::decode_attention(&qi, &kc, &vc, n_head, *n_kv, 0.0));
+                    outs.push(if ap.window > 0 { nn::decode_attention_win(&qi, &kc, &vc, n_head, *n_kv, ap.window, 0.0) }
+                              else { nn::decode_attention(&qi, &kc, &vc, n_head, *n_kv, 0.0) });
                 }
                 let att = outs.iter().skip(1).fold(outs[0].clone(), |a, t| a.cat(t, 0));
+                let att = match gate { Some(gw) => gate_heads(&att, &h.matmul_q(gw), n_head, head_dim), None => att };
                 att.matmul_q(o)
             }
             Mixer::Conv { in_proj, conv, out_proj } => {
@@ -594,12 +692,15 @@ impl Lfm2 {
         for (il, blk) in self.blocks.iter().enumerate() {
             let h = x.rmsnorm(&blk.norm, eps);
             let op = self.mixer_batch(&h, &blk.mixer, caches, il, &positions);
+            let op = match &blk.post_norm { Some(w) => op.rmsnorm(w, eps), None => op };
             x = x.add(&op);
             let hn = x.rmsnorm(&blk.ffn_norm, eps);
             // The FFN is the largest weight read in the block and it batches with no per-row state at
             // all: rmsnorm, SwiGLU and the three projections are row-independent. The MoE path is
             // row-independent too — each row routes on its own logits — so batching stays valid.
-            x = x.add(&blk.ffn.forward(&hn, &self.cfg, &self.ctx));
+            let ff = blk.ffn.forward(&hn, &self.cfg, &self.ctx);
+            let ff = match &blk.ffn_post_norm { Some(w) => ff.rmsnorm(w, eps), None => ff };
+            x = x.add(&ff);
         }
         for c in caches.iter_mut() { c.pos += 1; }
         x.rmsnorm(&self.out_norm, eps).matmul_q(&self.head)
@@ -615,7 +716,7 @@ mod kvq_tests {
         let kv: Vec<usize> = (0..16).map(|i| if i % 3 == 2 { 8 } else { 0 }).collect();
         Cfg { n_expert: 0, n_expert_used: 0, expert_ff: 0, leading_dense: 0, gating_sigmoid: false,
               n_layer: 16, d: 2048, n_head: 32, head_dim: 64, n_vocab: 65536, eps: 1e-5,
-              rope_base: 1e6, conv_l: 3, kv }
+              rope_base: 1e6, conv_l: 3, window: 0, swa: vec![false; 16], rope_base_swa: 1e6, kv }
     }
 
     /// The two stores are never both populated, and the quantized one is indexed by BLOCK.

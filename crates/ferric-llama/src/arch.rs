@@ -495,6 +495,19 @@ pub const REGISTRY: &[Arch] = &[
                   9.9e-6; the wrong rope pairing is 206,465x worse. ⚠ That is ONE PREFILL: cached \
                   decode, where the conv state matters, is compared with a full re-prefill by token ids \
                   (examples/run_lfm2_cached.rs, run by hand), not against the authors. Gate: scripts/lm_conformance.sh vs tests/fixtures/lm/" },
+    Arch { name: "lfm3", runtime: Runtime::Lfm2, status: Status::Loads,
+           note: "Liquid LFM3 (LFM3-1.7B): the lfm2 mixers plus per-layer sliding-window attention \
+                  (window 256, its own rope base), rope frequency factors on the full layers (half \
+                  are 1e30: those pairs do not rotate), a per-head sigmoid gate on the attention \
+                  output and post-sublayer norms. Compared on LFM3-1.7B-Q4_K_M with llama.cpp \
+                  snapshot 4530d1c836d8 (NOT the authors' code) on Metal fed one token at a time, \
+                  full vocabulary rows, prompts of 5, 47 and 532 ids (past the window) plus 32 greedy \
+                  steps each: max |logit diff| 2.6e-2 on a scale of 33 (8.0e-4 relative), top token \
+                  677/677, greedy ids identical; cached decode vs one prefill 6.1e-5. The same \
+                  reference on CPU differs from its own Metal run by up to 5.0 (it rounds activations \
+                  to 8 bits), so a CPU reference cannot check a quantised file. Not compared at f32, \
+                  not against the authors; the non-causal mode is not implemented. \
+                  Gate: scripts/lfm3_vs_reference.sh" },
     Arch { name: "lfm2moe", runtime: Runtime::Lfm2, status: Status::Loads,
            note: "LFM2.5-8B-A1B: the same conv/attention schedule as lfm2, with the FFN made a \
                   mixture after `leading_dense_block_count` dense blocks (2 of 24). 32 experts, \
