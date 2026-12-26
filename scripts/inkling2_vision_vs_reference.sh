@@ -23,6 +23,22 @@
 # Between its own paths the reference's `projected` differs from itself by 2e-2 to 7e-2 (host kernels)
 # and 1.2e-3 (GPU with flash attention), relative RMS against the BLAS path used here.
 #
+# Measured 2026-12-26, Inkling-2-Mini-UD-Q4_K_M + mmproj Q8_0, M3 Ultra, the text model on the device:
+#              rows  `projected` rel. RMS  prompt+steps  max |d| logit  median row  top token   greedy
+#     circle     48  6.7e-6                 76 + 31      4.1e-3         7.5e-5      107 / 107   32 / 32
+#     page      126  5.5e-6                155 + 31      7.0e-4         4.4e-5      186 / 186   32 / 32
+#     photo      84  5.7e-6                112 + 31      7.7e-4         4.9e-5      143 / 143   32 / 32
+#     shapes    256  1.4e-5                284 + 31      8.8e-2         5.9e-4      315 / 315   32 / 32
+#     large    1000  8.3e-6               1029 + 63      1.4e+1         2.3e-2     1086 / 1092  64 / 64
+#       its routing imposed                              2.4e-1         2.7e-4     1091 / 1092
+#   Pixels identical on all five. The six other top tokens of `large` are inside the picture, where nothing
+#   reads them; 5 of 52416 routing decisions fell the other way, all at margins under 9e-5. Moving the
+#   reference's rows by 1e-5 moves ferric's own logits there by up to 3.3 (median row 2.6e-4), which is
+#   what `large` is held to; the four others are held to fixed bounds.
+#   Without rounding the pixels to half precision (the text model then still partly on the host): `projected` 1.4e-4, 4.8e-4, 2.6e-3, 4.0e-4, 4.6e-3; the
+#   same greedy ids on the first four, 280 of 315 top tokens on `shapes`, and through the server one clause
+#   of the answer about `large` was another.
+#
 # Env: OUT (work folder, default $CARGO_TARGET_DIR/inkling2-vision), GPU (a command that takes the
 # shared GPU, e.g. "gpu-lock run --lane L --job J --"), REF_DEV (blas), GEN (32),
 # PREBUILT=1 (do not call cargo).

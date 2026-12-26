@@ -17,8 +17,9 @@
 //!    move when the rows are nudged by 1e-5, in ferric alone; the prompt fed in three pieces (before, picture, after),
 //!    which must not change a bit; and the blank and swapped picture. A prompt over 600 ids gets no
 //!    controls. Where the reference's routing was recorded (`<name>.rt`), the logits are judged with it
-//!    imposed, and by itself ferric must give the same top token outside the picture and the same
-//!    greedy ids; what it would have chosen goes to `<name>.rt.ferric`.
+//!    imposed, against what nudging alone does to them; by itself ferric must still give the same top
+//!    token at every position outside the picture and the same greedy ids. What it would have chosen
+//!    goes to `<name>.rt.ferric`.
 //!
 //! Exits 1 if the pixels differ, a stage is off by more than `STAGE_TOL` (relative RMS), a logit by more
 //! than `LOGIT_TOL` (median row `MEDIAN_TOL`), a top token or a greedy id differs, or a control does NOT
@@ -71,6 +72,11 @@ fn shuffled(p: &Pixels, a: usize) -> Pixels {
     }
     Pixels { w: p.w, h: p.h, px }
 }
+
+/// One comparison of logits, row by row: the worst and the median row's largest difference, how many rows
+/// have another top token, and how many of those are not inside the picture.
+#[derive(Clone, Copy)]
+struct Rows { worst: f64, median: f64, others: usize, others_used: usize }
 
 struct Job { name: String, px: Pixels, rows: Vec<f32> }
 
@@ -183,7 +189,7 @@ fn main() {
             println!("\n== {}: prompt {} ids, picture rows {at}..{}", job.name, ids.len(), at + n_img);
             // Per row against `want`: how far, and whether the top token is the same. What the model
             // would say next in the middle of a picture is used by nobody, so those rows are counted apart.
-            let report = |what: &str, want: &[f32], lg: &[f32], worst_tol: Option<f64>| {
+            let report = |what: &str, want: &[f32], lg: &[f32]| -> Rows {
                 let n = lg.len().min(want.len()) / nv;
                 let row = |x: &[f32], r: usize| x[r * nv..(r + 1) * nv].to_vec();
                 let rows: Vec<f64> = (0..n).map(|r| diff(&row(want, r), &row(lg, r)).0).collect();
@@ -195,10 +201,7 @@ fn main() {
                 let mut sorted = rows.clone(); sorted.sort_by(f64::total_cmp);
                 let median = sorted[n / 2];
                 println!("  {what:<34} rows {n:4}  max|d| {:.2e} (row {worst})  median row {median:.2e}  top token {all_same}/{n} (outside the picture {su}/{nu})", rows[worst]);
-                if let Some(tol) = worst_tol && (rows[worst].is_nan() || rows[worst] > tol || median > MEDIAN_TOL || all_same != n) {
-                    bad.borrow_mut().push(format!("{}: {what}: max|d| {:.2e}, median {median:.2e}, top token {all_same}/{n}", job.name, rows[worst]));
-                }
-                su == nu
+                Rows { worst: rows[worst], median, others: n - all_same, others_used: nu - su }
             };
             let t = std::time::Instant::now();
             let (mut lg, mut c) = all(&job.rows);
@@ -209,23 +212,36 @@ fn main() {
             let same = r#gen.iter().zip(&want_gen).take_while(|(a, b)| a == b).count();
             // Past the first other id the two continue different texts: those rows are not compared.
             lg.extend(&steps[..same.min(steps.len() / nv) * nv]);
-            let outside = report("ferric's rows, prompt + greedy", &want, &lg, imposed.is_none().then_some(LOGIT_TOL));
+            let own = report("ferric's rows, prompt + greedy", &want, &lg);
             println!("    greedy ids: {same}/{n_gen} the same");
-            if let Some(lg) = &imposed {
-                if !outside { bad.borrow_mut().push(format!("{}: a top token outside the picture differs", job.name)); }
-                report("  the same, its experts imposed", &want, lg, Some(LOGIT_TOL));
-            }
             if r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
+            let own = match &imposed {
+                None => own,
+                Some(lg) => {
+                    if own.others_used > 0 { bad.borrow_mut().push(format!("{}: a top token outside the picture differs", job.name)); }
+                    report("  the same, its experts imposed", &want, lg)
+                }
+            };
             let refrows = f32s(&format!("{}/{}.rows.f32", pos[1], job.name));
             let from_ref = all(&refrows).0;
-            report("the reference's rows, prompt", &want, &from_ref, Some(LM_TOL));
+            let lm = report("the reference's rows, prompt", &want, &from_ref);
             // How much of that is the text model's own amplification: the same rows, each value moved by
             // 1e-5 of the rows' RMS one way or the other, against the same rows untouched, in ferric alone.
             let rms = (refrows.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / refrows.len() as f64).sqrt() as f32;
+            let (mut own_max, mut lm_max, mut others_max) = (LOGIT_TOL, LM_TOL, 0);
             for seed in 1..=4u64 {
                 let mut s = seed;
                 let nudged: Vec<f32> = refrows.iter().map(|&x| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x + if s >> 63 == 0 { 1e-5 } else { -1e-5 } * rms }).collect();
-                report(&format!("  those nudged by 1e-5, {seed}, vs self"), &from_ref, &all(&nudged).0, None);
+                let e = report(&format!("  those nudged by 1e-5, {seed}, vs self"), &from_ref, &all(&nudged).0);
+                // Only where the routing was recorded: a long picture has rows at which this model answers a
+                // nudge of 1e-5 with whole logits, and there no implementation can be held to less.
+                if imposed.is_some() { (own_max, lm_max, others_max) = (own_max.max(e.worst), lm_max.max(e.worst), others_max.max(e.others)); }
+            }
+            for (what, r, tol) in [("ferric's rows", own, own_max), ("the reference's rows", lm, lm_max)] {
+                if r.worst.is_nan() || r.worst > tol || r.median > MEDIAN_TOL || r.others > others_max || r.others_used > 0 {
+                    bad.borrow_mut().push(format!("{}: {what}: worst row {:.2e} (bound {tol:.1e}), median {:.2e} (bound {MEDIAN_TOL:.0e}), other top tokens {} (bound {others_max}), {} of them outside the picture",
+                                                  job.name, r.worst, r.median, r.others, r.others_used));
+                }
             }
             if ids.len() > 600 { println!("  (a long prompt: no controls)"); continue; }
             if j == 0 {
@@ -244,7 +260,7 @@ fn main() {
             let other: Vec<f32> = jobs[(j + 1) % jobs.len()].rows.iter().cycle().take(job.rows.len()).copied().collect();
             for (what, rows) in [("control: blank picture", &blank), ("control: another picture's rows", &other)] {
                 let (lc, mut c) = all(rows);
-                report(what, &want, &lc, None);
+                report(what, &want, &lc);
                 let same = greedy(&lc, &mut c, None) == want_gen;
                 println!("    answers {}", if same { "THE SAME" } else { "differently" });
                 let moved = diff(&want[(at + n_img) * nv..ids.len() * nv], &lc[(at + n_img) * nv..]).0;

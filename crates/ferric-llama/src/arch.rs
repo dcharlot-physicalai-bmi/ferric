@@ -621,19 +621,26 @@ pub const REGISTRY: &[Arch] = &[
                   the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
                   pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
                   22/22 multi-script strings; ferric-serve renders the file's template and answers \
-                  \"Paris\" with the thinking block split off. PICTURES (inkling2_vision, the inkling2v \
-                  projector file; ferric-serve --mmproj), 2026-12-26, against the same llama.cpp \
-                  snapshot on mmproj-Inkling-2-Mini-Q8_0, scripts/inkling2_vision_vs_reference.sh: \
-                  prepared pixels identical on five pictures, one of them over the 1024-row cap and \
-                  shrunk; every tower stage within @TOWER@ relative RMS when the pixels are rounded to half \
-                  precision as the reference's convolution rounds them, and within 7e-3 as ferric runs \
-                  (it does not round); whole picture + question prompts like for like: @LOGITS@; the 32 \
-                  greedy ids identical on all four either way; blank, shuffled and swapped pictures \
-                  move all of it. Through the servers, three questions and one with thinking: \
-                  ferric-serve and the reference's llama-server gave the same prompt lengths and the \
-                  same text, word for word (scripts/inkling2_picture_answers.sh). One picture per \
-                  request; no video. A prompt with a picture costs what its rows cost as text (about \
-                  38 ids/s), the tower 0.2 to 5.7 s. Not done here: DSpark draft heads, loop.varying, positions past \
+                  \"Paris\" with the thinking block split off. PICTURES (inkling2_vision, the \
+                  inkling2v projector file; ferric-serve --mmproj), 2026-12-26, against the same \
+                  llama.cpp snapshot, mmproj-Inkling-2-Mini-Q8_0, scripts/inkling2_vision_vs_reference.sh: \
+                  prepared pixels identical on five pictures; every tower stage within 1.8e-5 (relative \
+                  RMS), the rows given to the text model within 1.5e-5; four picture + question prompts \
+                  (76 to 284 ids) plus 31 greedy steps: max |logit difference| 4.1e-3 / 7.0e-4 / 7.7e-4 / \
+                  8.8e-2, median row at most 5.9e-4, the same top token on all 751 rows, all four 32-id \
+                  answers identical. A 2240x1400 photograph (over the 1024-row cap, shrunk; 1029 ids, 64 \
+                  steps): the answer and every top token outside the picture identical, but inside the \
+                  picture 6 of 1000 rows differ and the worst logit is 14 off, because 5 of 52,416 routing \
+                  decisions are near-ties (margins 4.5e-8 to 8.8e-5) that fall the other way; with the \
+                  reference's routing imposed the median row is 2.7e-4 and the worst 0.24, less than \
+                  ferric moves by itself when the rows are nudged by 1e-5 (up to 3.3). ⚠ The pixels are rounded \
+                  to half precision first, only because the reference does it (ggml_conv_2d); without \
+                  that the rows are up to 4.6e-3 off and the long answer worded one clause differently. \
+                  Blank, shuffled and swapped pictures move all of it and change every answer. Through \
+                  the servers (scripts/inkling2_picture_answers.sh) five picture questions and a text one \
+                  after them: the same prompt lengths and the same text as the reference's llama-server, \
+                  word for word. On an M3 Ultra the tower takes 0.14 s (320x240) to 4.3 s (at the cap). \
+                  One picture per request, no video. Not done here: DSpark draft heads, loop.varying, positions past \
                   8192 free-running (checked block by block only)" },
 
     // ---- safetensors-only ----------------------------------------------------------------

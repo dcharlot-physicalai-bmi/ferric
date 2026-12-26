@@ -24,8 +24,9 @@
 //! ([`VisionTower::round_pixels`]). They need not be: it is what the reference does on every device
 //! (`ggml_conv_2d` lays the patches out as f16), and this text model amplifies so small a difference.
 //! Without it the rows are 1.4e-4 to 4.6e-3 (relative RMS) from the reference's instead of 5e-6 to
-//! 1.4e-5, a third of the top tokens inside one picture were others, and one long answer took another
-//! turn. Neither is more right about the picture; with it, ferric says what the reference says.
+//! 1.4e-5, 35 of the 256 top tokens inside one picture were others, and one long answer was worded
+//! differently in one clause. Neither is more right about the picture; with it, ferric says what the
+//! reference says.
 //!
 //! What a wrong port would get away with, since each of these still gives plausible rows: there is NO
 //! final norm after the blocks; the rope pairs neighbouring dimensions (ggml's NORM layout, not
