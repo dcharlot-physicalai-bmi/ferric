@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
 const ROWS: usize = 256;
+/// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`).
+const PROF_REPEAT: usize = 16;
 /// Rows of logits computed and read at a time (a row is 0.8 MB).
 const HEAD_ROWS: usize = 32;
 
@@ -208,7 +210,7 @@ pub(super) struct Dev {
     /// The window length the attention uses (`FERRIC_INKLING2_KEEP_ALL=1` keeps more rows, not more reach).
     keep_all: bool,
     w: Mutex<Work>,
-    /// `FERRIC_INKLING2_PROF=2`: every stage as its own submission, waited for.
+    /// Device time by stage, under `FERRIC_INKLING2_PROF=2`.
     stages: Option<Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>>>,
 }
 
@@ -420,18 +422,20 @@ impl Dev {
 
     // ---- the pass ----------------------------------------------------------------------------
 
-    /// Run one stage; with `FERRIC_INKLING2_PROF=2` alone, and waited for.
-    fn stage(&self, name: &'static str, f: impl FnOnce()) {
+    /// Run one stage. With `FERRIC_INKLING2_PROF=2`: alone and waited for, [`PROF_REPEAT`] times over in one
+    /// submission, so that the round trip is a small part of what is measured. A stage reads nothing it
+    /// writes, so running it again writes the same.
+    fn stage(&self, name: &'static str, f: impl Fn()) {
         let Some(st) = &self.stages else { return f() };
         ink2::submit(&self.ctx);
         ferric_tensor::device_sync(&self.ctx);
         let t = std::time::Instant::now();
-        f();
+        for _ in 0..PROF_REPEAT { f(); }
         ink2::submit(&self.ctx);
         ferric_tensor::device_sync(&self.ctx);
         let mut m = st.lock().expect("stages");
         let e = m.entry(name).or_insert((0, 0.0));
-        *e = (e.0 + 1, e.1 + t.elapsed().as_secs_f64());
+        *e = (e.0 + 1, e.1 + t.elapsed().as_secs_f64() / PROF_REPEAT as f64);
     }
 
     /// The stage times since the last call: (name, runs, seconds), under `FERRIC_INKLING2_PROF=2`.
@@ -472,6 +476,7 @@ impl Dev {
         ink2::set_uniform(ctx, &w.rows, &[t as u32, 0, 0, 0]);
         // Routing is recorded and imposed by position, which only names a row while one sequence runs.
         let routes = m.routes.as_ref().filter(|_| caches.len() == 1);
+        ink2::set_uniform(ctx, &w.route_par, &[routes.is_some_and(|r| r.imposing()) as u32, 0, 0, 0]);
         // Submissions: often enough that the device is never waiting for the host to finish encoding.
         let every = if t > 32 { 1 } else { 6 };
         let mut waited = 0f64;
@@ -496,7 +501,7 @@ impl Dev {
             });
             self.stage("fin", || for (b, n) in bound.iter().zip(lens) { k.fin.go(ctx, &b.fin, (*n, 1, 1)); });
             if let Some(b) = &v.ctrl_ffn { self.stage("ctrl_ffn", || k.ctrl.go(ctx, b, (1, t, 1))); }
-            if let Some(r) = routes { self.impose(r, w, vi, caches[0].pos, t, dims); }
+            if let Some(r) = routes.filter(|r| r.imposing()) { self.impose(r, w, vi, caches[0].pos, t, dims); }
             self.stage("route", || k.route.go(ctx, &v.route, (t, 1, 1)));
             match &v.experts {
                 Some((a, b)) => {
@@ -536,7 +541,6 @@ impl Dev {
 
     /// Give this visit the recorded experts of its rows, if there are any.
     fn impose(&self, r: &Routes, w: &Work, visit: usize, pos0: usize, t: usize, dims: &Dims) {
-        if !r.imposing() { return; }
         let mut f = Vec::with_capacity(t * dims.n_used);
         for i in 0..t {
             match r.forced(visit, pos0 + i) {
@@ -546,7 +550,6 @@ impl Dev {
         }
         ink2::submit(&self.ctx); // what was dispatched reads the rows of the visit before
         ink2::upload(&self.ctx, &w.forced, 0, &f);
-        ink2::set_uniform(&self.ctx, &w.route_par, &[1, 0, 0, 0]);
     }
 
     /// The host path's trace lines and dumps, for the values both paths have.

@@ -115,11 +115,28 @@ pub struct Kernel { label: &'static str, pipe: wgpu::ComputePipeline, bgl: wgpu:
 
 impl Kernel {
     fn new(ctx: &Context, label: &'static str, wgsl: &str) -> Kernel {
-        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)) });
+        let desc = wgpu::ShaderModuleDescriptor {
+            label: Some(label), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)) };
+        // Two things wgpu adds to every kernel are left out of these (`FERRIC_INK2_GUARDED=1` puts them
+        // back, for an A/B): a counter in every loop, against endless ones, and the zeroing of
+        // workgroup memory before main. Buffer bounds checks stay.
+        let guarded = std::env::var("FERRIC_INK2_GUARDED").is_ok_and(|v| v == "1");
+        #[cfg(not(target_arch = "wasm32"))]
+        let module = if guarded { ctx.device.create_shader_module(desc) } else {
+            let mut checks = wgpu::ShaderRuntimeChecks::checked();
+            checks.force_loop_bounding = false;
+            // SAFETY: the one check turned off asks that no loop runs forever. Every loop in this module's
+            // WGSL and in the block decoders it splices in counts an index up to a bound that is not
+            // written inside the loop.
+            unsafe { ctx.device.create_shader_module_trusted(desc, checks) }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let module = ctx.device.create_shader_module(desc);
         let pipe = ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label), layout: None, module: &module, entry_point: Some("main"),
-            compilation_options: Default::default(), cache: None });
+            // Every kernel here writes a workgroup variable before any thread reads it.
+            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: guarded, ..Default::default() },
+            cache: None });
         let bgl = pipe.get_bind_group_layout(0);
         Kernel { label, pipe, bgl }
     }

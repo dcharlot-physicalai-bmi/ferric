@@ -298,14 +298,17 @@ struct Routes {
 impl Routes {
     fn from_env(n_used: usize, n_expert: usize) -> Result<Option<Routes>, String> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let record = match var("FERRIC_INKLING2_ROUTER") {
+        Routes::open(var("FERRIC_INKLING2_ROUTER"), var("FERRIC_INKLING2_ROUTES_FROM"), n_used, n_expert)
+    }
+    fn open(record: Option<String>, impose: Option<String>, n_used: usize, n_expert: usize) -> Result<Option<Routes>, String> {
+        let record = match record {
             Some(p) => {
                 let f = std::fs::File::create(&p).map_err(|e| format!("inkling2: {p}: {e}"))?;
                 Some(std::sync::Mutex::new(Box::new(std::io::BufWriter::new(f)) as Box<dyn std::io::Write + Send>))
             }
             None => None,
         };
-        let force = match var("FERRIC_INKLING2_ROUTES_FROM") {
+        let force = match impose {
             Some(p) => {
                 let b = std::fs::read(&p).map_err(|e| format!("inkling2: {p}: {e}"))?;
                 Some(Routes::parse(&b, n_used, n_expert).map_err(|e| format!("inkling2: {p} {e}"))?)
@@ -607,6 +610,15 @@ impl Inkling2 {
 
     /// Whether the forward pass runs on a device.
     pub fn on_device(&self) -> bool { self.dev.is_some() }
+
+    /// Record routing decisions into a file and / or take the experts from one, from here on: what
+    /// `FERRIC_INKLING2_ROUTER` and `FERRIC_INKLING2_ROUTES_FROM` do at load (see [`Routes`]). Both `None` turns
+    /// it off. A file being recorded is complete once this is called again or the model is dropped.
+    pub fn set_routes(&mut self, record: Option<&str>, impose: Option<&str>) -> Result<(), String> {
+        self.routes = None;
+        self.routes = Routes::open(record.map(String::from), impose.map(String::from), self.cfg.n_expert_used, self.cfg.n_expert)?;
+        Ok(())
+    }
 
     /// Device time by stage since the last call, as (stage, runs, seconds). Empty unless
     /// `FERRIC_INKLING2_PROF=2`, which runs every stage as a submission of its own and waits for it: a
