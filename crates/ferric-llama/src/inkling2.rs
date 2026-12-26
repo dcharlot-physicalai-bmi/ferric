@@ -595,10 +595,14 @@ impl Inkling2 {
     pub fn load(g: &impl GgufSource) -> Result<Inkling2, String> { Self::load_impl(g, None) }
 
     /// Load with the forward pass on `ctx`'s device (see the module docs). Takes the host path
-    /// instead when `FERRIC_INKLING2_HOST=1`, or when `FERRIC_INKLING2_REF_EMU` asks for the
+    /// instead when `FERRIC_INKLING2_HOST=1`, off Metal unless that is `0`, or when `FERRIC_INKLING2_REF_EMU` asks for the
     /// reference's host rounding, which only the host kernels imitate.
     pub fn load_on(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Inkling2, String> {
-        let host = std::env::var("FERRIC_INKLING2_HOST").is_ok_and(|v| v == "1")
+        // The device kernels make their own submissions, outside the limit `ferric_tensor` keeps for drivers
+        // that end long ones (2 s on amdgpu), and have been timed on Metal only. Elsewhere the host path
+        // is taken until they are; `FERRIC_INKLING2_HOST=0` asks for the device anyway.
+        let timed = matches!(format!("{:?}", ctx.backend).as_str(), "Metal" | "BrowserWebGpu");
+        let host = std::env::var("FERRIC_INKLING2_HOST").map_or(!timed, |v| v == "1")
             || std::env::var("FERRIC_INKLING2_REF_EMU").is_ok_and(|v| v == "1" || v == "2");
         let generic = std::env::var("FERRIC_INKLING2_GENERIC").is_ok_and(|v| v == "1");
         Self::load_impl(g, if host { None } else { Some((ctx, generic)) })
