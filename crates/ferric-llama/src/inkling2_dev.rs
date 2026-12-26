@@ -8,8 +8,9 @@
 //! rows and the convolution histories belong to the [`super::Cache`].
 //!
 //! ```text
-//! per visit:  [msg]  mix-in  [ctrl q,k,v]  proj  small  kv  att  wo  fin  [ctrl ffn]  router  pick  situ  down  fout
-//!             ([..]: only on the loop's later passes)
+//! per visit:  mix-in  [ctrl q,k,v]  proj  (taps)  kv  att  wo  fin  [ctrl ffn]  router  pick  situ  down  fout
+//!             ([..]: only on the loop's later passes, whose messages are all mixed when the pass begins;
+//!             (..): only on full-attention layers)
 //! ```
 use super::{prof_add, Cache, Cfg, Inkling2, Layer, LoopLayer, Routes, P_ENCODE, P_HOST_EXPERTS, P_WAIT};
 use ferric_core::Context;
@@ -20,6 +21,8 @@ use std::sync::{Arc, Mutex};
 
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
 const ROWS: usize = 256;
+/// Rows apart the messages of a pass's visits are kept when all are mixed at once: the most rows for which they are.
+const MSG_ROWS: usize = 16;
 /// Rows from which the experts are computed for rows gathered by expert: below it hardly any two rows share one.
 const GROUP_FROM: usize = 16;
 /// Runs of a stage per measurement (`FERRIC_INKLING2_PROF=2`), for a step of a few rows and for a long one.
@@ -101,16 +104,18 @@ enum Mul { Q8(Q8Mul), Generic }
 struct Visit {
     /// The physical layer, the cache slot, and the visit's place in the order visits run.
     ip: usize, il: usize, kind: usize,
-    msg: Option<BindGroup>,
+    /// The visit's messages: of the whole pass at once (on its first visit, with how many visits), or this one's.
+    msg: Option<(Option<(BindGroup, usize)>, BindGroup)>,
     mix_in: BindGroup,
-    ctrl_in: Option<Ctrl>,
+    /// Reading its messages from the whole pass's, or from its own.
+    ctrl_in: Option<[Ctrl; 2]>,
     /// Inputs the projections read: one for all of them, or one each for Q, K and V.
     n_in: usize,
     proj: Mul,
-    small: BindGroup, small_rows: usize,
+    taps: Option<BindGroup>,
     wo: Mul,
     fin_par: Buffer,
-    ctrl_ffn: Option<Ctrl>,
+    ctrl_ffn: Option<[Ctrl; 2]>,
     router: BindGroup, pick: BindGroup,
     experts: Option<(ink2_slab::Bound, ink2_slab::Bound)>,
     /// The same for rows gathered by expert.
@@ -153,7 +158,7 @@ struct Work {
     msg: Buffer,
     /// Mixed inputs before the controllers; attention inputs `[T][3][d]`.
     mixed: Buffer, ain: Buffer,
-    pj: Buffer, small: Buffer, att: Buffer, ao: Buffer,
+    pj: Buffer, taps: Buffer, part: Buffer, att: Buffer, ao: Buffer,
     /// The stream after attention; the expert input before and after the controller.
     finp: Buffer, fmix: Buffer, fx: Buffer,
     low: Buffer, router: Buffer, selw: Buffer, scores: Buffer, forced: Buffer, route_par: Buffer,
@@ -171,7 +176,7 @@ impl Work {
         Work {
             streams: [w(c.d), w(c.d), w(c.d), w(c.d), w(c.d)],
             states: w(c.n_state * c.d), msg: w(4 * c.d), mixed: w(3 * c.d), ain: w(3 * c.d),
-            pj: w(c.proj_rows()), small: w(c.small_rows()), att: w(c.n_head * c.head_dim), ao: w(c.d),
+            pj: w(c.proj_rows()), taps: w(c.tap_rows()), part: w(c.n_head * c.att_part()), att: w(c.n_head * c.head_dim), ao: w(c.d),
             finp: w(c.d), fmix: w(c.d), fx: w(c.d),
             low: w(4 * c.gate_rank), router: w(c.n_expert), selw: w(2 * c.n_used), scores: w(c.n_expert), forced: w(c.n_used), route_par: ink2::uniform(ctx, &[0; 4]),
             act: w(c.n_used * c.ff), moe: w(c.d),
@@ -185,7 +190,7 @@ impl Work {
 /// One cache slot: a layer visit's K/V rows and its convolutions' histories (the one a pass reads and
 /// the one it writes, swapped after every pass), with the dispatches that touch them.
 struct DevSlot { k: Buffer, v: Buffer, hist: [Buffer; 2], bound: [Option<SlotBound>; 2] }
-struct SlotBound { kv: BindGroup, att: BindGroup, fin: BindGroup, fout: BindGroup }
+struct SlotBound { kv: BindGroup, att: BindGroup, join: BindGroup, fin: BindGroup, fout: BindGroup }
 
 /// The device half of a sequence's cache.
 pub(super) struct DevCache {
@@ -289,22 +294,19 @@ impl Dev {
             if let Some(b) = &l.sel_bias { put(o.sel_bias, b); }
             // The host applies its own down scale, so its routing weights must come without it.
             if dl.experts.is_some() { put(o.down_scale, &l.experts.down_scale); } else { put(o.down_scale, &vec![1.0; c.n_expert]); }
+            put(o.sink, &l.sink.w);
             put(o.rel_bias, &l.rel_bias);
             ink2::weights(ctx, &s)
         }).collect();
 
-        let small_w: Vec<(Buffer, usize)> = layers.iter().map(|l| {
-            let mut v = l.sink.w.clone();
-            if let Some((pk, pv)) = &l.conv_proj { v.extend_from_slice(&pk.w); v.extend_from_slice(&pv.w); }
-            let rows = v.len() / c.d;
-            (ink2::weights(ctx, &v), rows)
-        }).collect();
+        let tap_w: Vec<Option<Buffer>> = layers.iter().map(|l| l.conv_proj.as_ref().map(|(k, v)| ink2::weights(ctx, &[&k.w[..], &v.w[..]].concat()))).collect();
         let router_w: Vec<Buffer> = layers.iter().map(|l| ink2::weights(ctx, &l.router.w)).collect();
-        let loop_w: Vec<(Buffer, Buffer)> = loops.iter().map(|l| {
+        let loop_w: Vec<Buffer> = loops.iter().map(|l| {
             let mut v = Vec::with_capacity(4 * dims.ctrl_len());
             for j in 0..4 { v.extend_from_slice(&l.down[j].w); v.extend_from_slice(&l.gain[j].w); v.extend_from_slice(&l.forget[j].w); }
-            (ink2::weights(ctx, &l.msg_query), ink2::weights(ctx, &v))
+            ink2::weights(ctx, &v)
         }).collect();
+        let msg_q = ink2::weights(ctx, &loops.iter().flat_map(|l| l.msg_query.iter().copied()).collect::<Vec<_>>());
         ctx.flush();
 
         // The visits in the order they run, with the block slots each one mixes.
@@ -345,19 +347,20 @@ impl Dev {
 
             let msg = later.map(|p| {
                 let bank: Vec<u32> = (1..n_core).map(|j| core_slot(p - 1, j)).collect();
-                let par = Mix { blocks: bank, n_query: 4, query: 0, weight: None, store: None, raw: false, stride: 4, residual: false };
-                k.mix.bind(ctx, &[&w.states, &lw.expect("a later pass").0, &w.msg, &ink2::uniform(ctx, &par.words()), w.stream(bank_of(p - 1))])
+                let par = Mix { blocks: bank, n_query: 4, query: 0, weight: None, store: None, raw: false, stride: 4, residual: MSG_ROWS as u32 };
+                let bind = |par: &Mix| k.msg.bind(ctx, &[&w.states, &msg_q, &w.msg, &ink2::uniform(ctx, &par.words()), w.stream(bank_of(p - 1))]);
+                (((ip == c.loop_start) && core * MSG_ROWS <= ROWS).then(|| (bind(&par), core)), bind(&Mix { query: (ip - c.loop_start) * 4 * c.d, ..par.clone() }))
             });
             let raw = l.attn_res_query.is_none();
             let par = Mix { blocks: if raw { Vec::new() } else { blocks.clone() }, n_query: n_in, query: o.attn_query,
-                            weight: if later.is_some() { None } else { Some(o.attn_norm) }, store: push, raw, stride: 3, residual: false };
+                            weight: if later.is_some() { None } else { Some(o.attn_norm) }, store: push, raw, stride: 3, residual: 0 };
             let mix_in = k.mix.bind(ctx, &[&w.states, s, if later.is_some() { &w.mixed } else { &w.ain }, &ink2::uniform(ctx, &par.words()), w.stream(from)]);
-            let ctrl = |lw: &Buffer, x: &Buffer, out: &Buffer, n: usize, par: [u32; 5]| {
-                let par = ink2::uniform(ctx, &[par[0], par[1], par[2], par[3], par[4], 0, 0, 0]);
+            let ctrl = |lw: &Buffer, x: &Buffer, out: &Buffer, n: usize, par: [u32; 5]| [(ip - c.loop_start) * MSG_ROWS, 0].map(|msg0| {
+                let par = ink2::uniform(ctx, &[par[0], par[1], par[2], par[3], par[4], msg0 as u32, 0, 0]);
                 Ctrl { low: k.ctrl_low.bind(ctx, &[x, &w.msg, lw, &w.low, &par]), mix: k.ctrl_mix.bind(ctx, &[x, &w.msg, lw, &w.low, out, &par]),
                        norm: k.norm.bind(ctx, &[out, s, &par]), n }
-            };
-            let ctrl_in = lw.map(|lw| ctrl(&lw.1, &w.mixed, &w.ain, 3, [0, n_in as u32, 3, 3, (o.attn_norm / 4) as u32]));
+            });
+            let ctrl_in = lw.map(|lw| ctrl(lw, &w.mixed, &w.ain, 3, [0, n_in as u32, 3, 3, (o.attn_norm / 4) as u32]));
             let n_in = if later.is_some() { 3 } else { n_in };
 
             let kd = dims.kd();
@@ -367,14 +370,13 @@ impl Dev {
                 [m] => Mul::Q8(k.q8(ctx, m, &w.ain, &w.pj, &w.rows, 3, split)),
                 _ => Mul::Generic,
             };
-            let (sw, small_rows) = &small_w[ip];
-            let small = k.dense.bind(ctx, &[&w.ain, sw, &w.small, &ink2::uniform(ctx, &[dims.small_rows() as u32, 3, n_in as u32, 0])]);
+            let taps = tap_w[ip].as_ref().map(|tw| k.dense.bind(ctx, &[&w.ain, tw, &w.taps, &ink2::uniform(ctx, &[dims.tap_rows() as u32, 3, n_in as u32, 0])]));
             let wo = if ink2::is_q8(&dl.wo) { Mul::Q8(k.q8(ctx, &dl.wo, &w.att, &w.ao, &w.rows, 1, [NONE as usize, NONE as usize])) } else { Mul::Generic };
 
             if let Some(b) = push { blocks.push(b); }
             let fin = Mix { blocks: blocks.clone(), n_query: 1, query: o.ffn_query, weight: if later.is_some() { None } else { Some(o.ffn_norm) },
-                            store: None, raw: false, stride: 1, residual: push.is_none() };
-            let ctrl_ffn = lw.map(|lw| ctrl(&lw.1, &w.fmix, &w.fx, 1, [3, 1, 1, 1, (o.ffn_norm / 4) as u32]));
+                            store: None, raw: false, stride: 1, residual: push.is_none() as u32 };
+            let ctrl_ffn = lw.map(|lw| ctrl(lw, &w.fmix, &w.fx, 1, [3, 1, 1, 1, (o.ffn_norm / 4) as u32]));
             let router = k.dense.bind(ctx, &[&w.fx, &router_w[ip], &w.router, &ink2::uniform(ctx, &[c.n_expert as u32, 1, 1, 0])]);
             let pick = k.pick.bind(ctx, &[&w.router, s, &w.selw, &w.scores, &w.forced, &w.route_par]);
             let experts = dl.experts.as_ref().map(|e| {
@@ -386,12 +388,12 @@ impl Dev {
             });
             let grouped = dl.experts.as_ref().and_then(|e| k.grouped(ctx, e.gate_up.as_ref(), e.down.as_ref(), &w.fx, &e.scale, &w.act, &w.each, &w.order, &w.tiles));
             debug_assert_eq!(vi, visits.len());
-            visits.push(Visit { ip, il, kind, msg, mix_in, ctrl_in, n_in, proj, small, small_rows: *small_rows, wo,
+            visits.push(Visit { ip, il, kind, msg, mix_in, ctrl_in, n_in, proj, taps, wo,
                                 fin_par: ink2::uniform(ctx, &fin.words()), ctrl_ffn, router, pick, experts, grouped, from, to });
             at = to;
         }
         let out_static = ink2::weights(ctx, &[out_query, out_norm].concat());
-        let par = Mix { blocks: blocks.clone(), n_query: 1, query: 0, weight: Some(c.d), store: None, raw: false, stride: 1, residual: false };
+        let par = Mix { blocks: blocks.clone(), n_query: 1, query: 0, weight: Some(c.d), store: None, raw: false, stride: 1, residual: 0 };
         let out_mix = k.mix.bind(ctx, &[&w.states, &out_static, &w.hidden, &ink2::uniform(ctx, &par.words()), w.stream(at)]);
         let head_mul = ink2::is_q8(&head).then(|| k.q8(ctx, &head, &w.hidden, &w.logits, &w.head_rows, 1, [NONE as usize, NONE as usize]));
         let cap = (c.softcap != 0.0).then(|| k.cap(ctx, &w.logits));
@@ -449,8 +451,9 @@ impl Dev {
             let fx = if v.ctrl_ffn.is_some() { &w.fmix } else { &w.fx };
             let k = &self.k;
             slot.bound[flip] = Some(SlotBound {
-                kv: k.kv[v.kind].bind(&self.ctx, &[&w.pj, &w.small, s, old, fresh, &slot.k, &slot.v, &d.step]),
-                att: k.att[v.kind].bind(&self.ctx, &[&w.pj, &w.small, s, &slot.k, &slot.v, &w.att, &d.step]),
+                kv: k.kv[v.kind].bind(&self.ctx, &[&w.pj, &w.taps, s, old, fresh, &slot.k, &slot.v, &d.step]),
+                att: k.att[v.kind].bind(&self.ctx, &[&w.pj, &w.ain, s, &slot.k, &slot.v, &w.att, &w.part, &d.step]),
+                join: k.att_join[v.kind].bind(&self.ctx, &[&w.pj, &w.part, &w.att, &d.step]),
                 fin: k.fin.bind(&self.ctx, &[&w.states, s, fx, &v.fin_par, &w.finp, &w.ao, w.stream(v.from), old, fresh, &d.step]),
                 fout: k.fout.bind(&self.ctx, &[s, &w.moe, &w.finp, old, fresh, w.stream(v.to), &d.step]),
             });
@@ -517,29 +520,43 @@ impl Dev {
         ink2::set_uniform(ctx, &w.route_par, &[routes.is_some_and(|r| r.imposing()) as u32, 0, 0, 0]);
         // Submissions: often enough that the device is never waiting for the host to finish encoding.
         let every = if t > 32 { 1 } else { 6 };
+        // Shares the longest-reaching query's keys are cut into, per sequence and layer kind.
+        let shares: Vec<[usize; 2]> = lens.iter().zip(caches.iter()).map(|(n, ch)| {
+            let keys = ch.pos + n - ch.dev.as_ref().expect("prepared").base;
+            [ink2::att_chunks(keys.min(c.n_swa)), ink2::att_chunks(keys)]
+        }).collect();
+        // Few rows: the messages of a whole pass fit side by side.
+        let own = t > MSG_ROWS || self.visits.iter().all(|v| v.msg.as_ref().is_none_or(|m| m.0.is_none()));
         let mut waited = 0f64;
         self.long.store(t > 8, std::sync::atomic::Ordering::Relaxed);
         for (vi, v) in self.visits.iter().enumerate() {
-            if let Some(b) = &v.msg { self.stage("msg", || k.mix.go(ctx, b, (t, 1, 1))); }
+            match &v.msg {
+                Some((_, b)) if own => self.stage("msg", || k.msg.go(ctx, b, (t, 1, 1))),
+                Some((Some((b, n)), _)) => self.stage("msg", || k.msg.go(ctx, b, (t, *n, 1))),
+                _ => {}
+            }
             self.stage("mix_in", || k.mix.go(ctx, &v.mix_in, (t, 1, 1)));
-            if let Some(b) = &v.ctrl_in { self.stage("ctrl_in", || b.go(ctx, k, t)); }
+            if let Some(b) = &v.ctrl_in { self.stage("ctrl_in", || b[own as usize].go(ctx, k, t)); }
             self.stage("proj", || match &v.proj {
                 Mul::Q8(q) => q.go(ctx, t),
                 Mul::Generic => self.generic(&self.layers[v.ip].proj, if v.n_in == 1 { &[0; 5] } else { &[0, 0, 0, 1, 2] }, &w.ain, 3, &w.pj, t),
             });
-            self.stage("small", || k.dense.go(ctx, &v.small, (v.small_rows, t, 1)));
+            if let Some(b) = &v.taps { self.stage("taps", || k.dense.go(ctx, b, (dims.tap_rows(), t, 1))); }
             let bound: Vec<&SlotBound> = caches.iter().map(|ch| {
                 let d = ch.dev.as_ref().expect("prepared");
                 d.slots[v.il].bound[d.flip].as_ref().expect("prepared")
             }).collect();
             self.stage("kv", || for (b, n) in bound.iter().zip(lens) { k.kv[v.kind].go(ctx, &b.kv, (dims.n_head_kv, *n, 1)); });
-            self.stage("att", || for (b, n) in bound.iter().zip(lens) { k.att[v.kind].go(ctx, &b.att, (dims.n_head, *n, 1)); });
+            self.stage("att", || for ((b, n), s) in bound.iter().zip(lens).zip(&shares) { k.att[v.kind].go(ctx, &b.att, (dims.n_head, *n, s[v.kind])); });
+            if shares.iter().any(|s| s[v.kind] > 1) {
+                self.stage("join", || for ((b, n), s) in bound.iter().zip(lens).zip(&shares) { if s[v.kind] > 1 { k.att_join[v.kind].go(ctx, &b.join, (dims.n_head, *n, 1)); } });
+            }
             self.stage("wo", || match &v.wo {
                 Mul::Q8(q) => q.go(ctx, t),
                 Mul::Generic => self.generic(std::slice::from_ref(&self.layers[v.ip].wo), &[0], &w.att, 1, &w.ao, t),
             });
             self.stage("fin", || for (b, n) in bound.iter().zip(lens) { k.fin.go(ctx, &b.fin, (*n, 1, 1)); });
-            if let Some(b) = &v.ctrl_ffn { self.stage("ctrl_ffn", || b.go(ctx, k, t)); }
+            if let Some(b) = &v.ctrl_ffn { self.stage("ctrl_ffn", || b[own as usize].go(ctx, k, t)); }
             if let Some(r) = routes.filter(|r| r.imposing()) { self.impose(r, w, vi, caches[0].pos, t, dims); }
             self.stage("router", || k.dense.go(ctx, &v.router, (c.n_expert, t, 1)));
             self.stage("pick", || k.pick.go(ctx, &v.pick, (t, 1, 1)));
@@ -608,10 +625,6 @@ impl Dev {
         let ain = ink2::read(ctx, &w.ain, t * 3 * d);
         let q: Vec<f32> = ain.chunks_exact(3 * d).flat_map(|r| r[..d].to_vec()).collect();
         m.tr("norm_q", il, &q, d);
-        let sm = self.k.dims.small_rows();
-        let nh = self.k.dims.n_head;
-        let s: Vec<f32> = ink2::read(ctx, &w.small, t * sm).chunks_exact(sm).flat_map(|r| r[..nh].to_vec()).collect();
-        m.tr("sinks", il, &s, nh);
         m.tr("ffn_inp", il, &ink2::read(ctx, &w.finp, t * d), d);
         m.tr("l_in", il, &ink2::read(ctx, w.stream(v.from), t * d), d);
         m.tr("ffn_norm", il, &ink2::read(ctx, &w.fx, t * d), d);

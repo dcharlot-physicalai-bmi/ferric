@@ -77,8 +77,10 @@ impl Dims {
     pub fn kd(&self) -> usize { self.head_dim * self.n_head_kv }
     /// Outputs of the stacked projection `q | rel | gate | k | v`.
     pub fn proj_rows(&self) -> usize { (2 * self.head_dim + self.n_rel) * self.n_head + 2 * self.kd() }
-    /// Outputs of the stacked small projection: a sink per head, then the K and V tap logits.
-    pub fn small_rows(&self) -> usize { self.n_head + 2 * self.conv * self.n_head_kv }
+    /// Outputs of a full layer's tap projection: K's, then V's.
+    pub fn tap_rows(&self) -> usize { 2 * self.conv * self.n_head_kv }
+    /// f32s of the shares attention keeps per (row, head) before they are joined.
+    pub fn att_part(&self) -> usize { ATT_CHUNKS * (self.head_dim + 4) }
     /// Channels of one visit's convolution history: K, V, the attention output, the expert output.
     pub fn conv_channels(&self) -> usize { 2 * self.kd() + 2 * self.d }
 
@@ -97,9 +99,10 @@ impl Dims {
         let rel_clip = q_clip + self.n_head * self.head_dim;
         let sel_bias = rel_clip + self.n_head * self.n_rel;
         let down_scale = sel_bias + self.n_expert;
-        let rel_bias = down_scale + self.n_expert;
+        let sink = down_scale + self.n_expert;
+        let rel_bias = sink + self.n_head * d;
         Offsets { attn_query, attn_norm, ffn_query, ffn_norm, post_conv, ffn_conv, k_conv, v_conv, q_clip, rel_clip,
-                  sel_bias, down_scale, rel_bias }
+                  sel_bias, down_scale, sink, rel_bias }
     }
     /// f32s of one controller in the controller buffer: `down [rank][2d]`, `gain [d][rank]`, `forget [d][rank]`.
     pub fn ctrl_len(&self) -> usize { 4 * self.d * self.gate_rank }
@@ -110,7 +113,7 @@ impl Dims {
 pub struct Offsets {
     pub attn_query: usize, pub attn_norm: usize, pub ffn_query: usize, pub ffn_norm: usize, pub post_conv: usize,
     pub ffn_conv: usize, pub k_conv: usize, pub v_conv: usize, pub q_clip: usize, pub rel_clip: usize,
-    pub sel_bias: usize, pub down_scale: usize, pub rel_bias: usize,
+    pub sel_bias: usize, pub down_scale: usize, pub sink: usize, pub rel_bias: usize,
 }
 
 /// A compiled kernel. Kept by the model, so a dispatch costs neither a shader hash nor a layout.
@@ -248,6 +251,8 @@ pub struct Kernels {
     pub dims: Dims,
     /// Depth mixing (+ norm).
     pub mix: Kernel,
+    /// The messages of a later pass's visits, workgroups (row, visit).
+    pub msg: Kernel,
     /// Convolution, residual, depth mixing (+ norm).
     pub fin: Kernel,
     /// Convolution and residual.
@@ -256,10 +261,12 @@ pub struct Kernels {
     pub ctrl_low: Kernel,
     pub ctrl_mix: Kernel,
     pub norm: Kernel,
-    /// Dense f32 rows: the sinks and tap logits, the router's logits.
+    /// Dense f32 rows: a full layer's tap logits, the router's logits.
     pub dense: Kernel,
     pub kv: [Kernel; 2],
     pub att: [Kernel; 2],
+    /// Joins what `att` left in shares.
+    pub att_join: [Kernel; 2],
     pub pick: Kernel,
     pub situ_nvfp4: Kernel,
     pub situ_q5k: Kernel,
@@ -271,7 +278,7 @@ pub struct Kernels {
     pub down_grouped: Kernel,
     pub sum: Kernel,
     /// `x * W^T` for Q8_0 matrices, one pipeline per shape.
-    q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Kernel>>>,
+    q8: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<[Kernel; 2]>>>,
     k_cap: Kernel,
 }
 
@@ -297,7 +304,7 @@ impl Kernels {
         format!("const D = {}u; const D4 = {}u; const HD = {}u; const HD4 = {}u; const NH = {}u; const NKV = {}u; const NR = {}u; const NR4 = {}u;\n\
                  const NC = {}u; const NC1 = {}u; const RANK = {}u; const RANK4 = {}u; const NE = {}u; const K = {}u; const FF = {}u; const NS = {}u;\n\
                  const NSWA = {}u; const KD4 = {}u; const W4 = {}u; const PR4 = {}u; const PG4 = {}u; const PK4 = {}u; const PV4 = {}u; const SM = {}u; const CH4 = {}u;\n\
-                 const O_PC = {}u; const O_FC = {}u; const O_KC = {}u; const O_VC = {}u; const O_QC = {}u; const O_RC = {}u; const O_EB = {}u; const O_DS = {}u; const O_RB = {}u;\n\
+                 const O_PC = {}u; const O_FC = {}u; const O_KC = {}u; const O_VC = {}u; const O_QC = {}u; const O_RC = {}u; const O_EB = {}u; const O_DS = {}u; const O_SK = {}u; const O_RB = {}u;\n\
                  const NONE = 0xffffffffu;\n\
                  fn c_eps() -> f32 {{ return {}; }} fn c_qk() -> f32 {{ return {}; }} fn c_rc() -> f32 {{ return {}; }}\n\
                  fn c_floor() -> f32 {{ return {}; }} fn c_alpha() -> f32 {{ return {}; }} fn c_qs() -> f32 {{ return {}; }} fn c_as() -> f32 {{ return {}; }}\n\
@@ -305,8 +312,8 @@ impl Kernels {
                 c.d, c.d / 4, c.head_dim, c.head_dim / 4, c.n_head, c.n_head_kv, c.n_rel, c.n_rel / 4,
                 c.conv, c.conv - 1, c.gate_rank, c.gate_rank / 4, c.n_expert, c.n_used, c.ff, c.n_state,
                 c.n_swa, c.kd() / 4, c.proj_rows() / 4, c.n_head * c.head_dim / 4, (c.head_dim + c.n_rel) * c.n_head / 4,
-                (2 * c.head_dim + c.n_rel) * c.n_head / 4, ((2 * c.head_dim + c.n_rel) * c.n_head + c.kd()) / 4, c.small_rows(), c.conv_channels() / 4,
-                o.post_conv / 4, o.ffn_conv / 4, o.k_conv / 4, o.v_conv / 4, o.q_clip / 4, o.rel_clip / 4, o.sel_bias / 4, o.down_scale / 4, o.rel_bias / 4,
+                (2 * c.head_dim + c.n_rel) * c.n_head / 4, ((2 * c.head_dim + c.n_rel) * c.n_head + c.kd()) / 4, c.tap_rows(), c.conv_channels() / 4,
+                o.post_conv / 4, o.ffn_conv / 4, o.k_conv / 4, o.v_conv / 4, o.q_clip / 4, o.rel_clip / 4, o.sel_bias / 4, o.down_scale / 4, o.sink / 4, o.rel_bias / 4,
                 f(c.eps), f(c.qk_clip), f(c.rel_clip), f(1.0 / c.log_scale_floor), f(c.log_scale_alpha), f(1.0 / (c.d as f32).sqrt()), f(1.0 / (c.head_dim as f32).sqrt()),
                 f(k(false)), f(k(true)))
     }
@@ -317,18 +324,22 @@ impl Kernels {
         // Values one mixing workgroup reduces: the square sum, and a score per (query, state). Lanes: as many as
         // leave the reduction inside 16 KB of workgroup memory (the WebGPU baseline).
         let nv = 1 + c.n_score;
-        let ml = [256usize, 192, 128, 64].into_iter().find(|l| (l + 1) * nv * 4 <= 16384).unwrap_or(64);
-        let mix = MIX_WGSL.replace("__NV__", &nv.to_string()).replace("__ML__", &ml.to_string());
+        let ml = [256usize, 192, 128, 64].into_iter().find(|l| (l * nv + l + nv) * 4 <= 16384).unwrap_or(64);
+        let mix = MIX_WGSL.replace("__NV__", &nv.to_string()).replace("__ML__", &ml.to_string()).replace("__NG__", &(ml / nv).max(1).to_string());
         let conv = |src: &str| PAST_WGSL.replace("__SRC__", src);
         let mix_plain = format!("{h}{}", mix.replace("__CURBIND__", MIX_CUR_BIND).replace("__CONVFN__", "").replace("__CONV__", "")
-            .replace("__ROW__", "wg.x"));
+            .replace("__ROW__", "wg.x").replace("__QUERY__", "P.query").replace("__OUTROW__", "row"));
+        // The messages of visit wg.y of a pass; `residual` is the rows apart they are kept.
+        let msg = format!("{h}{}", mix.replace("__CURBIND__", MIX_CUR_BIND).replace("__CONVFN__", "").replace("__CONV__", "")
+            .replace("__ROW__", "wg.x").replace("__QUERY__", "P.query + wg.y * 4u * D4").replace("__OUTROW__", "wg.y * P.residual + row"));
         let fin = format!("{h}{}", mix.replace("__CURBIND__", FIN_CUR_BIND).replace("__CONVFN__", &conv("src[row * D4 + i]"))
-            .replace("__CONV__", &FIN_CONV.replace("__ML__", &ml.to_string())).replace("__ROW__", "step.r0 + wg.x"));
+            .replace("__CONV__", &FIN_CONV.replace("__ML__", &ml.to_string())).replace("__ROW__", "step.r0 + wg.x")
+            .replace("__QUERY__", "P.query").replace("__OUTROW__", "row"));
         let fout = format!("{h}{}", FOUT_WGSL.replace("__CONVFN__", &conv("src[row * D4 + i]")));
         let kv = |full: bool| format!("{h}{}", KV_WGSL.replace("__MASK__", if full { "step.mask_f" } else { "step.mask_w" })
             .replace("__KS__", if full { "c_k2()" } else { "c_k1()" }).replace("__TAPS__", if full { KV_TAPS } else { "" })
             .replace("__SMALLUSE__", if full { "" } else { "_ = small[0];" }));
-        let att = |full: bool| format!("{h}{}", ATT_WGSL.replace("__MASK__", if full { "step.mask_f" } else { "step.mask_w" })
+        let att = |src: &str, full: bool| format!("{h}{}", src.replace("__COUNT__", ATT_COUNT).replace("__MASK__", if full { "step.mask_f" } else { "step.mask_w" })
             .replace("__EXT__", &format!("{}u", c.extent[full as usize]))
             .replace("__FIRST__", if full { "step.base" } else { "max(step.base, max(pos + 1u, step.window) - step.window)" })
             .replace("__TAU__", if full { "max((f32(pos) + 1.0) * c_floor(), 1.0)" } else { "1.0" }));
@@ -353,14 +364,14 @@ impl Kernels {
         let tiled = |src: &str, nblk: usize, want: usize| {
             // `down` never takes more lanes a slot than its ungrouped form (see there).
             let parts = if src == DOWN_TILED_WGSL { split(nblk, want).min(256 / c.n_used) } else { split(nblk, want) };
-            format!("{h}{NVFP4_VEC}{}", src.replace("__PARTS__", &parts.to_string()).replace("__OPW__", &(64 / parts).to_string())
-                .replace("__LANES__", &(64 / parts * parts).to_string()).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta)))
+            format!("{h}{NVFP4_VEC}{}", src.replace("__PARTS__", &parts.to_string()).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta)))
         };
         vec![
-            ("ink2.mix", mix_plain), ("ink2.fin", fin), ("ink2.fout", fout),
+            ("ink2.mix", mix_plain), ("ink2.msg", msg), ("ink2.fin", fin), ("ink2.fout", fout),
             ("ink2.ctrl_low", format!("{h}{CTRL_LOW_WGSL}")), ("ink2.ctrl_mix", format!("{h}{CTRL_MIX_WGSL}")), ("ink2.norm", format!("{h}{NORM_WGSL}")),
             ("ink2.dense", format!("{h}{DENSE_WGSL}")),
-            ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(false)), ("ink2.att_f", att(true)),
+            ("ink2.kv_w", kv(false)), ("ink2.kv_f", kv(true)), ("ink2.att_w", att(ATT_WGSL, false)), ("ink2.att_f", att(ATT_WGSL, true)),
+            ("ink2.join_w", att(ATT_JOIN_WGSL, false)), ("ink2.join_f", att(ATT_JOIN_WGSL, true)),
             ("ink2.pick", pick), ("ink2.group", format!("{h}{}", GROUP_WGSL.replace("__NEN__", &c.n_expert.to_string()))),
             ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, lanes(0, 9))), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, lanes(1, 6))),
             ("ink2.sum", format!("{h}{SUM_WGSL}")),
@@ -378,9 +389,9 @@ impl Kernels {
         };
         Ok(Kernels {
             dims: dims.clone(),
-            mix: k("ink2.mix"), fin: k("ink2.fin"), fout: k("ink2.fout"),
+            mix: k("ink2.mix"), msg: k("ink2.msg"), fin: k("ink2.fin"), fout: k("ink2.fout"),
             ctrl_low: k("ink2.ctrl_low"), ctrl_mix: k("ink2.ctrl_mix"), norm: k("ink2.norm"), dense: k("ink2.dense"),
-            kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], pick: k("ink2.pick"),
+            kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], att_join: [k("ink2.join_w"), k("ink2.join_f")], pick: k("ink2.pick"),
             situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"),
             down_nvfp4: k("ink2.down_nvfp4"), down_q8: k("ink2.down_q8"),
             group: k("ink2.group"), situ_grouped: k("ink2.situ_grouped"), down_grouped: k("ink2.down_grouped"), sum: k("ink2.sum"),
@@ -388,10 +399,11 @@ impl Kernels {
         })
     }
 
-    /// The pipeline multiplying by a Q8_0 matrix of `w`'s shape.
-    fn q8_kernel(&self, ctx: &Context, w: &Q8_0Weights) -> std::sync::Arc<Kernel> {
+    /// The pipelines multiplying by a Q8_0 matrix of `w`'s shape: for a few rows, and for many.
+    fn q8_kernels(&self, ctx: &Context, w: &Q8_0Weights) -> std::sync::Arc<[Kernel; 2]> {
         let mut m = self.q8.lock().expect("ink2 pipelines");
-        m.entry((w.rows, w.cols)).or_insert_with(|| std::sync::Arc::new(Kernel::new(ctx, "ink2.q8", &q8_source(w.rows, w.cols)))).clone()
+        m.entry((w.rows, w.cols)).or_insert_with(|| std::sync::Arc::new([
+            Kernel::new(ctx, "ink2.q8", &q8_source(w.rows, w.cols, false)), Kernel::new(ctx, "ink2.q8_flat", &q8_source(w.rows, w.cols, true))])).clone()
     }
 
     /// `out[t][o] = W[o] . x[t][src(o)]` for the rows `rows` (a uniform: `[row count, first row of x]`),
@@ -400,10 +412,10 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn q8(&self, ctx: &Context, w: &QMatrix, x: &Buffer, out: &Buffer, rows: &Buffer, stride: usize, split: [usize; 2]) -> Q8Mul {
         let w = q8_of(w).expect("a Q8_0 matrix");
-        let k = self.q8_kernel(ctx, w);
+        let k = self.q8_kernels(ctx, w);
         let par = uniform(ctx, &[stride as u32, split[0] as u32, split[1] as u32, 0]);
-        let bg = k.bind(ctx, &[x, &w.codes, &w.scales, out, rows, &par]);
-        Q8Mul { k, bg, groups: w.rows.div_ceil(64 / q8_parts(w.rows, w.cols)) }
+        let bg = [0, 1].map(|f| k[f].bind(ctx, &[x, &w.codes, &w.scales, out, rows, &par]));
+        Q8Mul { groups: [w.rows.div_ceil(64 / q8_parts(w.rows)), w.rows.div_ceil(64)], k, bg }
     }
 
     /// Bind the logit cap over a buffer of values.
@@ -430,10 +442,8 @@ impl Kernels {
     }
     /// The most groups of 8 rows of one expert that `t` rows can make.
     pub fn tiles(&self, t: usize) -> usize { let n = t * self.dims.n_used; n.min(n / 8 + self.dims.n_expert) }
-    pub fn situ_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.ff.div_ceil(64 / split(self.dims.d / 64, lanes(0, 9))), self.tiles(t), 1) }
-    pub fn down_grouped_groups(&self, t: usize) -> (usize, usize, usize) {
-        (self.dims.d.div_ceil(64 / split(self.dims.ff / 64, lanes(1, 6)).min(256 / self.dims.n_used)), self.tiles(t), 1)
-    }
+    pub fn situ_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.ff.div_ceil(64), self.tiles(t), 1) }
+    pub fn down_grouped_groups(&self, t: usize) -> (usize, usize, usize) { (self.dims.d.div_ceil(64), self.tiles(t), 1) }
 
     /// Bind the gate|up slab: activations of the picked experts, `[T][k][ff]`.
     pub fn situ(&self, ctx: &Context, w: SlabRef, x: &Buffer, selw: &Buffer, scale: &Buffer, out: &Buffer) -> Slab<'_> {
@@ -462,9 +472,12 @@ pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_
 pub struct Slab<'a> { pub k: &'a Kernel, pub bg: BindGroup }
 
 /// A bound Q8_0 multiply; see [`Kernels::q8`].
-pub struct Q8Mul { k: std::sync::Arc<Kernel>, bg: BindGroup, groups: usize }
+pub struct Q8Mul { k: std::sync::Arc<[Kernel; 2]>, bg: [BindGroup; 2], groups: [usize; 2] }
 impl Q8Mul {
-    pub fn go(&self, ctx: &Context, rows: usize) { self.k.go(ctx, &self.bg, (self.groups, rows.div_ceil(Q8_RB), 1)); }
+    pub fn go(&self, ctx: &Context, rows: usize) {
+        let f = (rows >= Q8_FLAT_FROM) as usize;
+        self.k[f].go(ctx, &self.bg[f], (self.groups[f], rows.div_ceil(Q8_RB), 1));
+    }
 }
 
 /// The per-sequence uniform of a pass: see `struct Step` in the shaders.
@@ -499,14 +512,15 @@ pub struct Mix {
     pub raw: bool,
     /// Vectors per row of the output buffer.
     pub stride: usize,
-    /// (`fin` only) Add the residual stream to the convolution's output.
-    pub residual: bool,
+    /// `fin`: 1 adds the residual stream to the convolution's output. `msg`: rows from one visit's messages to
+    /// the next one's.
+    pub residual: u32,
 }
 impl Mix {
     pub fn words(&self) -> [u32; 16] {
         let mut w = [0u32; 16];
         w[..8].copy_from_slice(&[self.blocks.len() as u32, self.n_query as u32, (self.query / 4) as u32,
-            self.weight.map_or(NONE, |o| (o / 4) as u32), self.store.unwrap_or(NONE), self.raw as u32, self.stride as u32, self.residual as u32]);
+            self.weight.map_or(NONE, |o| (o / 4) as u32), self.store.unwrap_or(NONE), self.raw as u32, self.stride as u32, self.residual]);
         assert!(self.blocks.len() <= 8 && self.n_query <= 4, "{self:?}");
         for (i, b) in self.blocks.iter().enumerate() { w[8 + i] = *b; }
         w
@@ -564,86 +578,90 @@ struct Par { nb: u32, nq: u32, query: u32, weight: u32, store: u32, raw: u32, st
 @group(0) @binding(3) var<uniform>            P: Par;
 __CURBIND__
 __CONVFN__
-const NV = __NV__u;
+const NV = __NV__u; const NG = __NG__u;
 var<workgroup> red: array<array<f32, __NV__>, __ML__>;
+var<workgroup> half: array<array<f32, __NV__>, __NG__>;
 var<workgroup> tot: array<f32, __NV__>;
 fn slot(s: u32) -> u32 { if (s < 4u) { return P.sl[s]; } return P.sl2[s - 4u]; }
-@compute @workgroup_size(__ML__)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let row = __ROW__;
-    let nb = P.nb; let nq = P.nq; let ns = nb + 1u;
-__CONV__
-    var part: array<f32, __NV__>;
-    for (var v = 0u; v < NV; v = v + 1u) { part[v] = 0.0; }
-    for (var i = t; i < D4; i = i + __ML__u) {
-        let c = cur(row, i);
-        part[0] = part[0] + dot(c, c);
-        if (P.raw == 0u) {
-            for (var q = 0u; q < nq; q = q + 1u) {
-                let qv = S[P.query + q * D4 + i];
-                for (var s = 0u; s < nb; s = s + 1u) {
-                    part[1u + q * ns + s] = part[1u + q * ns + s] + dot(states[(row * NS + slot(s)) * D4 + i], qv);
-                }
-                part[1u + q * ns + nb] = part[1u + q * ns + nb] + dot(c, qv);
-            }
-        }
-    }
-    for (var v = 0u; v < NV; v = v + 1u) { red[t][v] = part[v]; }
+// Sums `red[lane][v]` over the lanes into `tot[v]`, in two steps: NG shares, then the shares.
+fn total(t: u32, nv: u32) {
     workgroupBarrier();
-    if (t < 1u + nq * ns) {
+    let v = t % NV; let g = t / NV;
+    if (g < NG && v < nv) {
         var a = 0.0;
-        for (var j = 0u; j < __ML__u; j = j + 1u) { a = a + red[j][t]; }
+        for (var j = g; j < __ML__u; j = j + NG) { a = a + red[j][v]; }
+        half[g][v] = a;
+    }
+    workgroupBarrier();
+    if (t < nv) {
+        var a = 0.0;
+        for (var j = 0u; j < NG; j = j + 1u) { a = a + half[j][t]; }
         tot[t] = a;
     }
     workgroupBarrier();
-    let inv = 1.0 / sqrt(tot[0] / f32(D) + 1e-6);
-    var p: array<f32, __NV__>;
+}
+@compute @workgroup_size(__ML__)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x; let row = __ROW__; let query = __QUERY__; let ob = (__OUTROW__) * P.stride * D4;
+    let nb = P.nb; let nq = P.nq; let ns = nb + 1u;
+__CONV__
+    var c2 = 0.0;
+    for (var i = t; i < D4; i = i + __ML__u) { let c = cur(row, i); c2 = c2 + dot(c, c); }
+    red[t][0] = c2;
     if (P.raw == 0u) {
         for (var q = 0u; q < nq; q = q + 1u) {
-            var m = -3.4e38;
-            for (var s = 0u; s < ns; s = s + 1u) {
-                var v = tot[1u + q * ns + s];
-                if (s == nb) { v = v * inv; }
-                v = v * c_qs();
-                p[q * ns + s] = v; m = max(m, v);
+            let qb = query + q * D4;
+            for (var s = 0u; s < nb; s = s + 1u) {
+                let sb = (row * NS + slot(s)) * D4;
+                var a = 0.0;
+                for (var i = t; i < D4; i = i + __ML__u) { a = a + dot(states[sb + i], S[qb + i]); }
+                red[t][1u + q * ns + s] = a;
             }
-            var sum = 0.0;
-            for (var s = 0u; s < ns; s = s + 1u) { let e = exp(p[q * ns + s] - m); p[q * ns + s] = e; sum = sum + e; }
-            let k = 1.0 / sum;
-            for (var s = 0u; s < ns; s = s + 1u) { p[q * ns + s] = p[q * ns + s] * k; }
+            var a = 0.0;
+            for (var i = t; i < D4; i = i + __ML__u) { a = a + dot(cur(row, i), S[qb + i]); }
+            red[t][1u + q * ns + nb] = a;
         }
     }
-    var ms = vec4<f32>(0.0);
-    for (var i = t; i < D4; i = i + __ML__u) {
-        let c = cur(row, i);
-        let cn = c * inv;
-        if (P.store != NONE) { states[(row * NS + P.store) * D4 + i] = cn; }
-        for (var q = 0u; q < nq; q = q + 1u) {
+    total(t, select(1u, 1u + nq * ns, P.raw == 0u));
+    let inv = 1.0 / sqrt(tot[0] / f32(D) + 1e-6);
+    workgroupBarrier();
+    // Lane q turns query q's scores into its weights, in place.
+    if (P.raw == 0u && t < nq) {
+        let b = 1u + t * ns;
+        var m = -3.4e38;
+        for (var s = 0u; s < ns; s = s + 1u) {
+            var v = tot[b + s];
+            if (s == nb) { v = v * inv; }
+            v = v * c_qs();
+            tot[b + s] = v; m = max(m, v);
+        }
+        var sum = 0.0;
+        for (var s = 0u; s < ns; s = s + 1u) { let e = exp(tot[b + s] - m); tot[b + s] = e; sum = sum + e; }
+        let k = 1.0 / sum;
+        for (var s = 0u; s < ns; s = s + 1u) { tot[b + s] = tot[b + s] * k; }
+    }
+    workgroupBarrier();
+    if (P.store != NONE) { for (var i = t; i < D4; i = i + __ML__u) { states[(row * NS + P.store) * D4 + i] = cur(row, i) * inv; } }
+    for (var q = 0u; q < nq; q = q + 1u) {
+        var ms = 0.0;
+        for (var i = t; i < D4; i = i + __ML__u) {
+            let c = cur(row, i);
             var o = c;
             if (P.raw == 0u) {
                 o = vec4<f32>(0.0);
-                for (var s = 0u; s < nb; s = s + 1u) { o = o + p[q * ns + s] * states[(row * NS + slot(s)) * D4 + i]; }
-                o = o + p[q * ns + nb] * cn;
+                for (var s = 0u; s < nb; s = s + 1u) { o = o + tot[1u + q * ns + s] * states[(row * NS + slot(s)) * D4 + i]; }
+                o = o + tot[1u + q * ns + nb] * (c * inv);
             }
-            out[(row * P.stride + q) * D4 + i] = o;
-            ms[q] = ms[q] + dot(o, o);
+            out[ob + q * D4 + i] = o;
+            ms = ms + dot(o, o);
         }
+        red[t][q] = ms;
     }
     if (P.weight != NONE) {
-        for (var q = 0u; q < nq; q = q + 1u) { red[t][q] = ms[q]; }
-        workgroupBarrier();
-        if (t < nq) {
-            var a = 0.0;
-            for (var j = 0u; j < __ML__u; j = j + 1u) { a = a + red[j][t]; }
-            tot[t] = a;
-        }
-        workgroupBarrier();
+        total(t, nq);
         for (var q = 0u; q < nq; q = q + 1u) {
             let k = 1.0 / sqrt(tot[q] / f32(D) + c_eps());
-            for (var i = t; i < D4; i = i + __ML__u) {
-                let at = (row * P.stride + q) * D4 + i;
-                out[at] = out[at] * k * S[P.weight + q * D4 + i];
-            }
+            for (var i = t; i < D4; i = i + __ML__u) { out[ob + q * D4 + i] = out[ob + q * D4 + i] * k * S[P.weight + q * D4 + i]; }
         }
     }
 }
@@ -676,7 +694,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // 1. `low = down * [norm(cur); norm(message)]`: a workgroup per (gate input, controller, row). Each works out
 //    both norms again from the values it reads anyway.
 const CTRL_LOW_WGSL: &str = r#"
-struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
+struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, msg0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;    // [T][stride_in][D4]
 @group(0) @binding(1) var<storage,read>       msg: array<vec4<f32>>;  // [T][4][D4]
 @group(0) @binding(2) var<storage,read>       W: array<vec4<f32>>;    // [4]{ down [RANK][2 D4], gain [D][RANK4], forget [D][RANK4] }
@@ -687,7 +705,7 @@ var<workgroup> red: array<vec4<f32>, 64>;
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x; let r = wg.x; let row = wg.z; let c = P.first + wg.y;
     let xb = (row * P.stride_in + min(wg.y, P.n_in - 1u)) * D4;
-    let mb = (row * 4u + c) * D4;
+    let mb = ((P.msg0 + row) * 4u + c) * D4;
     let wb = c * RANK * D + r * 2u * D4;                 // a controller holds 4 d rank values = rank d vec4s
     var a = vec4<f32>(0.0);
     for (var i = t; i < D4; i = i + 64u) {
@@ -706,7 +724,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 "#;
 // 2. `(1 - tanh(forget * low)) * cur + tanh(gain * low) * message`: one thread per channel.
 const CTRL_MIX_WGSL: &str = r#"
-struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
+struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, msg0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<storage,read>       x: array<f32>;          // [T][stride_in][D]
 @group(0) @binding(1) var<storage,read>       msg: array<f32>;        // [T][4][D]
 @group(0) @binding(2) var<storage,read>       W: array<vec4<f32>>;
@@ -722,12 +740,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var g = 0.0; var f = 0.0;
     for (var k = 0u; k < RANK4; k = k + 1u) { let l = low[lb + k]; g = g + dot(W[gb + k], l); f = f + dot(W[fb + k], l); }
     let u = x[(row * P.stride_in + min(wg.y, P.n_in - 1u)) * D + ch];
-    out[(row * P.stride_out + wg.y) * D + ch] = (u - tanh(clamp(f, -15.0, 15.0)) * u) + tanh(clamp(g, -15.0, 15.0)) * msg[(row * 4u + c) * D + ch];
+    out[(row * P.stride_out + wg.y) * D + ch] = (u - tanh(clamp(f, -15.0, 15.0)) * u) + tanh(clamp(g, -15.0, 15.0)) * msg[((P.msg0 + row) * 4u + c) * D + ch];
 }
 "#;
 // 3. The norm that follows, in place: one workgroup per (controller, row).
 const NORM_WGSL: &str = r#"
-struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, p0: u32, p1: u32, p2: u32 }
+struct Par { first: u32, n_in: u32, stride_in: u32, stride_out: u32, weight: u32, msg0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<storage,read_write> v: array<vec4<f32>>;    // [T][stride_out][D4]
 @group(0) @binding(1) var<storage,read>       S: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform>            P: Par;
@@ -748,19 +766,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-// A dense f32 matrix of a few dozen rows: a workgroup per (matrix row, row of x). The sinks (from the Q
-// input) and, on a full-attention layer, the K and V tap logits (from the K and V inputs); the router.
+// A dense f32 matrix of a few dozen rows: a workgroup per (matrix row, row of x). A full-attention layer's K and
+// V tap logits (from its K and V inputs), and the router.
 const DENSE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       x: array<vec4<f32>>;   // [T][stride][D4]
 @group(0) @binding(1) var<storage,read>       W: array<vec4<f32>>;   // [rows][D4]
 @group(0) @binding(2) var<storage,read_write> out: array<f32>;       // [T][P.x]
-@group(0) @binding(3) var<uniform>            P: vec4<u32>;          // values per output row, stride, inputs (1: every output reads input 0)
+@group(0) @binding(3) var<uniform>            P: vec4<u32>;          // values per output row, stride, inputs (1: input 0; else the taps')
 var<workgroup> red: array<f32, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x; let o = wg.x;
     var j = 0u;
-    if (P.z > 1u && o >= NH) { j = select(2u, 1u, o < NH + NC * NKV); }
+    if (P.z > 1u) { j = select(2u, 1u, o < NC * NKV); }
     let xb = (wg.y * P.y + j) * D4;
     var a = 0.0;
     for (var i = t; i < D4; i = i + 64u) { a = a + dot(W[o * D4 + i], x[xb + i]); }
@@ -776,8 +794,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 const KV_TAPS: &str = r#"
     for (var lag = 0u; lag < NC; lag = lag + 1u) {
-        ks = ks + past(NC1 - lag, wg.y, PK4 + c, 0u) * small[row * SM + NH + wg.x * NC + lag];
-        vs = vs + past(NC1 - lag, wg.y, PK4 + c + KD4, 0u) * small[row * SM + NH + NC * NKV + wg.x * NC + lag];
+        ks = ks + past(NC1 - lag, wg.y, PK4 + c, 0u) * small[row * SM + wg.x * NC + lag];
+        vs = vs + past(NC1 - lag, wg.y, PK4 + c + KD4, 0u) * small[row * SM + NC * NKV + wg.x * NC + lag];
     }
 "#;
 
@@ -828,20 +846,35 @@ __TAPS__
 }
 "#;
 
+/// The most shares a query's keys are cut into. See [`att_chunks`].
+const ATT_CHUNKS: usize = 16;
+/// The third dimension of an attention dispatch whose longest query reaches `keys` keys: shares are 128 keys, and
+/// twice as many for every doubling past `128 * ATT_CHUNKS`, so a query's own key count decides how it is cut.
+pub fn att_chunks(keys: usize) -> usize { keys.div_ceil(128).clamp(1, ATT_CHUNKS) }
+
+// How many keys the query at `pos` reaches, from `first` on, and the size and number of its shares.
+const ATT_COUNT: &str = r#"
+    let first = __FIRST__; let cnt = pos + 1u - first;
+    var size = 128u;
+    for (var k = 0u; k < 24u; k = k + 1u) { if (size * 16u < cnt) { size = size * 2u; } }
+    let shares = (cnt + size - 1u) / size;
+"#;
+
 // score(i, j) = Q_i.K_j / sqrt(head width) + R_i.bias[i - j] - sink_i, softmax over the keys AND one extra
-// zero logit, V summed with the weights, times the sigmoid gate. Q and R are clipped here. One workgroup
-// per (head, row): keys in chunks of 2048 through a running maximum, which starts at the zero logit (so
-// its share is in the denominator and nowhere else). Key order is by position from the first key in
-// reach, whatever the cache's wrap.
+// zero logit, V summed with the weights, times the sigmoid gate. Q and R are clipped here and the sink worked out
+// here. One workgroup per (head, row, share of the keys): a share's softmax is taken against its own maximum and
+// left in `part` as (maximum, sum, weighted V), which `ATT_JOIN_WGSL` joins with the zero logit; a query of one
+// share is finished here. Shares are cut by position from the first key in reach, whatever the cache's wrap.
 const ATT_WGSL: &str = r#"
 struct Step { pos0: u32, n: u32, r0: u32, base: u32, mask_w: u32, mask_f: u32, window: u32, pad: u32 }
 @group(0) @binding(0) var<storage,read>       pj: array<vec4<f32>>;     // [T][W4]: q | rel | gate | ..
-@group(0) @binding(1) var<storage,read>       small: array<f32>;        // [T][SM]: sinks | ..
+@group(0) @binding(1) var<storage,read>       x: array<vec4<f32>>;      // [T][3][D4], the attention inputs
 @group(0) @binding(2) var<storage,read>       S: array<vec4<f32>>;
 @group(0) @binding(3) var<storage,read>       kc: array<vec4<f32>>;     // [capacity][KD4]
 @group(0) @binding(4) var<storage,read>       vc: array<vec4<f32>>;
 @group(0) @binding(5) var<storage,read_write> out: array<vec4<f32>>;    // [T][NH HD4]
-@group(0) @binding(6) var<uniform>            step: Step;
+@group(0) @binding(6) var<storage,read_write> part: array<vec4<f32>>;   // [T][NH][16][1 + HD4]
+@group(0) @binding(7) var<uniform>            step: Step;
 const L = 128u; const PART = L / HD4; const EXT = __EXT__;
 var<workgroup> qs: array<vec4<f32>, HD4>;
 var<workgroup> rs: array<vec4<f32>, NR4>;
@@ -852,21 +885,29 @@ var<workgroup> av: array<vec4<f32>, 128>;
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x; let h = wg.x; let row = step.r0 + wg.y; let pos = step.pos0 + wg.y;
+__COUNT__
+    if (wg.z >= shares) { return; }
     let kvh = h / (NH / NKV);
     if (t < HD4) { qs[t] = pj[row * W4 + h * HD4 + t] * S[O_QC + h * HD4 + t]; }
     if (t < NR4) { rs[t] = pj[row * W4 + PR4 + h * NR4 + t] * S[O_RC + h * NR4 + t]; }
+    var si = 0.0;
+    for (var i = t; i < D4; i = i + L) { si = si + dot(S[O_SK + h * D4 + i], x[row * 3u * D4 + i]); }
+    red[t] = si;
     workgroupBarrier();
+    if (t < 16u) { var m = red[t]; for (var j = t + 16u; j < L; j = j + 16u) { m = m + red[j]; } r16[t] = m; }
+    workgroupBarrier();
+    var sink = 0.0; for (var j = 0u; j < 16u; j = j + 1u) { sink = sink + r16[j]; }
     var nq = 0.0; for (var i = 0u; i < HD4; i = i + 1u) { nq = nq + dot(qs[i], qs[i]); }
     var nr = 0.0; for (var i = 0u; i < NR4; i = i + 1u) { nr = nr + dot(rs[i], rs[i]); }
     let tau = log(__TAU__) * c_alpha() + 1.0;
     let kq = (1.0 / max(sqrt(nq), c_qk())) * c_qk() * tau * c_as();
     let kr = (1.0 / max(sqrt(nr), c_rc())) * c_rc() * tau;
-    let sink = small[row * SM + h];
-    let first = __FIRST__; let cnt = pos + 1u - first;
-    let ko = kvh * HD4; let c = t % HD4; let part = t / HD4;
-    var m_run = 0.0; var l_run = 1.0; var acc = vec4<f32>(0.0);
-    for (var c0 = 0u; c0 < cnt; c0 = c0 + 2048u) {
-        let clen = min(2048u, cnt - c0);
+    let ko = kvh * HD4; let c = t % HD4; let sh = t / HD4;
+    let k1 = min(cnt, (wg.z + 1u) * size);
+    workgroupBarrier();
+    var m_run = -3.4e38; var l_run = 0.0; var acc = vec4<f32>(0.0);
+    for (var c0 = wg.z * size; c0 < k1; c0 = c0 + 2048u) {
+        let clen = min(2048u, k1 - c0);
         let p0 = first + c0;
         var cm = -3.4e38;
         for (var i = t; i < clen; i = i + L) {
@@ -899,7 +940,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         for (var j = 0u; j < 16u; j = j + 1u) { cs = cs + r16[j]; }
         l_run = l_run * corr + cs;
         var a = vec4<f32>(0.0);
-        for (var i = part; i < clen; i = i + PART) { a = a + sc[i] * vc[((p0 + i - step.base) & __MASK__) * KD4 + ko + c]; }
+        for (var i = sh; i < clen; i = i + PART) { a = a + sc[i] * vc[((p0 + i - step.base) & __MASK__) * KD4 + ko + c]; }
         acc = acc * corr + a;
         m_run = m_new;
         workgroupBarrier();
@@ -909,9 +950,44 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (t < HD4) {
         var o = vec4<f32>(0.0);
         for (var j = t; j < L; j = j + HD4) { o = o + av[j]; }
-        let g = pj[row * W4 + PG4 + h * HD4 + t];
-        out[row * NH * HD4 + h * HD4 + t] = o * (1.0 / l_run) * (1.0 / (1.0 + exp(-g)));
+        if (shares == 1u) {
+            let m = max(0.0, m_run); let k = exp(m_run - m);
+            let g = pj[row * W4 + PG4 + h * HD4 + t];
+            out[row * NH * HD4 + h * HD4 + t] = o * k * (1.0 / (exp(-m) + l_run * k)) * (1.0 / (1.0 + exp(-g)));
+        } else {
+            let at = ((row * NH + h) * 16u + wg.z) * (1u + HD4);
+            part[at + 1u + t] = o;
+            if (t == 0u) { part[at] = vec4<f32>(m_run, l_run, 0.0, 0.0); }
+        }
     }
+}
+"#;
+
+// The shares of a query and the zero logit: one workgroup per (head, row). Its share of the denominator is in
+// `l` from the start, and nowhere else.
+const ATT_JOIN_WGSL: &str = r#"
+struct Step { pos0: u32, n: u32, r0: u32, base: u32, mask_w: u32, mask_f: u32, window: u32, pad: u32 }
+@group(0) @binding(0) var<storage,read>       pj: array<vec4<f32>>;
+@group(0) @binding(1) var<storage,read>       part: array<vec4<f32>>;
+@group(0) @binding(2) var<storage,read_write> out: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>            step: Step;
+@compute @workgroup_size(HD4)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x; let h = wg.x; let row = step.r0 + wg.y; let pos = step.pos0 + wg.y;
+__COUNT__
+    if (shares == 1u) { return; }
+    let at = (row * NH + h) * 16u * (1u + HD4);
+    var m = 0.0;
+    for (var s = 0u; s < shares; s = s + 1u) { m = max(m, part[at + s * (1u + HD4)].x); }
+    var l = exp(-m); var o = vec4<f32>(0.0);
+    for (var s = 0u; s < shares; s = s + 1u) {
+        let ml = part[at + s * (1u + HD4)];
+        let k = exp(ml.x - m);
+        l = l + ml.y * k;
+        o = o + part[at + s * (1u + HD4) + 1u + t] * k;
+    }
+    let g = pj[row * W4 + PG4 + h * HD4 + t];
+    out[row * NH * HD4 + h * HD4 + t] = o * (1.0 / l) * (1.0 / (1.0 + exp(-g)));
 }
 "#;
 
@@ -1054,8 +1130,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 }
 "#;
 
-// `SITU_WGSL` for the rows of a tile: the same shares of a weight row, summed the same way, so a row's result is
-// the same bits as when it is computed alone. NVFP4 only.
+// `SITU_WGSL` for the rows of a tile. With 8 rows there is work enough for one thread per output: it adds up the
+// same shares of a weight row one after the other, so a row's result is the same bits as when it is computed
+// alone. NVFP4 only.
 const SITU_TILED_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>        x:      array<vec4<f32>>;   // [T][D4]
 @group(0) @binding(1) var<storage,read>        codes:  array<u32>;
@@ -1064,17 +1141,17 @@ const SITU_TILED_WGSL: &str = r#"
 @group(0) @binding(4) var<storage,read>        order:  array<u32>;
 @group(0) @binding(5) var<storage,read>        tiles:  array<vec4<u32>>;
 @group(0) @binding(6) var<storage,read>        escale: array<f32>;
-const PARTS = __PARTS__u; const OPW = __OPW__u; const NBLK = D / 64u;
-var<workgroup> red: array<array<vec2<f32>, 8>, __LANES__>;
-@compute @workgroup_size(__LANES__)
+const PARTS = __PARTS__u; const NBLK = D / 64u;
+@compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let part = t % PARTS; let o = wg.x * OPW + t / PARTS;
+    let o = wg.x * 64u + lid.x;
     let tile = tiles[wg.y]; let e = tile.x; let n = tile.y;
-    if (n == 0u) { return; }
-    if (o < FF) {
-        var xr: array<u32, 8>; var acc: array<vec2<f32>, 8>;
-        for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] / K) * D4; acc[i] = vec2<f32>(0.0); }
-        let bg = (e * (2u * FF) + o) * NBLK; let bu = bg + FF * NBLK;
+    if (n == 0u || o >= FF) { return; }
+    var xr: array<u32, 8>; var acc: array<vec2<f32>, 8>; var tot: array<vec2<f32>, 8>;
+    for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] / K) * D4; tot[i] = vec2<f32>(0.0); }
+    let bg = (e * (2u * FF) + o) * NBLK; let bu = bg + FF * NBLK;
+    for (var part = 0u; part < PARTS; part = part + 1u) {
+        for (var i = 0u; i < n; i = i + 1u) { acc[i] = vec2<f32>(0.0); }
         for (var blk = part; blk < NBLK; blk = blk + PARTS) {
             let sg = aux[bg + blk]; let su = aux[bu + blk];
             for (var sb = 0u; sb < 4u; sb = sb + 1u) {
@@ -1093,20 +1170,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 }
             }
         }
-        for (var i = 0u; i < n; i = i + 1u) { red[t][i] = acc[i]; }
+        for (var i = 0u; i < n; i = i + 1u) { tot[i] = tot[i] + acc[i]; }
     }
-    workgroupBarrier();
-    if (part == 0u && o < FF) {
-        for (var i = 0u; i < n; i = i + 1u) {
-            var s = vec2<f32>(0.0);
-            for (var j = 0u; j < PARTS; j = j + 1u) { s = s + red[t + j][i]; }
-            s = s * escale[e];
-            let g = s.x; var u = s.y;
-            let beta = __BETA__; let lb = __LB__;
-            let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
-            if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
-            out[order[tile.z + i] * FF + o] = a * u;
-        }
+    for (var i = 0u; i < n; i = i + 1u) {
+        let s = tot[i] * escale[e];
+        let g = s.x; var u = s.y;
+        let beta = __BETA__; let lb = __LB__;
+        let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
+        if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+        out[order[tile.z + i] * FF + o] = a * u;
     }
 }
 "#;
@@ -1119,17 +1191,17 @@ const DOWN_TILED_WGSL: &str = r#"
 @group(0) @binding(3) var<storage,read_write>  out:    array<f32>;         // [T K][D]
 @group(0) @binding(4) var<storage,read>        order:  array<u32>;
 @group(0) @binding(5) var<storage,read>        tiles:  array<vec4<u32>>;
-const PARTS = __PARTS__u; const OPW = __OPW__u; const NBLK = FF / 64u;
-var<workgroup> red: array<array<f32, 8>, __LANES__>;
-@compute @workgroup_size(__LANES__)
+const PARTS = __PARTS__u; const NBLK = FF / 64u;
+@compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let part = t % PARTS; let o = wg.x * OPW + t / PARTS;
+    let o = wg.x * 64u + lid.x;
     let tile = tiles[wg.y]; let n = tile.y;
-    if (n == 0u) { return; }
-    if (o < D) {
-        var xr: array<u32, 8>; var acc: array<f32, 8>;
-        for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] * FF) >> 2u; acc[i] = 0.0; }
-        let b0 = (tile.x * D + o) * NBLK;
+    if (n == 0u || o >= D) { return; }
+    var xr: array<u32, 8>; var acc: array<f32, 8>; var tot: array<f32, 8>;
+    for (var i = 0u; i < n; i = i + 1u) { xr[i] = (order[tile.z + i] * FF) >> 2u; tot[i] = 0.0; }
+    let b0 = (tile.x * D + o) * NBLK;
+    for (var part = 0u; part < PARTS; part = part + 1u) {
+        for (var i = 0u; i < n; i = i + 1u) { acc[i] = 0.0; }
         for (var blk = part; blk < NBLK; blk = blk + PARTS) {
             let sc = aux[b0 + blk];
             for (var sb = 0u; sb < 4u; sb = sb + 1u) {
@@ -1143,16 +1215,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 }
             }
         }
-        for (var i = 0u; i < n; i = i + 1u) { red[t][i] = acc[i]; }
+        for (var i = 0u; i < n; i = i + 1u) { tot[i] = tot[i] + acc[i]; }
     }
-    workgroupBarrier();
-    if (part == 0u && o < D) {
-        for (var i = 0u; i < n; i = i + 1u) {
-            var a = 0.0;
-            for (var j = 0u; j < PARTS; j = j + 1u) { a = a + red[t + j][i]; }
-            out[order[tile.z + i] * D + o] = a;
-        }
-    }
+    for (var i = 0u; i < n; i = i + 1u) { out[order[tile.z + i] * D + o] = tot[i]; }
 }
 "#;
 const SUM_WGSL: &str = r#"
@@ -1172,10 +1237,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // `row_dot(row, r, in_dim, first, step)`: weight row `row` of the slab times activation row `r`, over blocks
 // first, first + step, .. of the row. One per block format.
 
-// NVFP4, four values at a time and without a table: the eight magnitudes 0 1 2 3 4 6 8 12 are the nibbles
-// of one constant, bit 3 is the sign, and the UE4M3 scale is assembled from its bits (halved, as ggml does;
-// 0x7F is its NaN and reads as 0). A sub-block's 16 products are small integers times the activations,
-// summed before the scale. Same weights, bit for bit, as the parent module's `NVFP4_BODY`.
+// NVFP4, four codes at a time in the bytes of one word. A code's magnitude (0 1 2 3 4 6 8 12 for its low three
+// bits b2 b1 b0) is their value, plus b0 b2, plus twice (b0 b1 b2 + b1 b2); bit 3 is the sign, applied as two's
+// complement per byte with a guard bit, so that nothing carries into the byte above. The UE4M3 scale is assembled
+// from its bits (halved, as ggml does; 0x7F is its NaN and reads as 0). A sub-block's 16 products are small
+// integers times the activations, summed before the scale. Same weights, bit for bit, as the parent module's
+// `NVFP4_BODY`.
 const NVFP4_VEC: &str = r#"
 fn ue4m3(b: u32) -> f32 {
     let e = (b >> 3u) & 15u; let m = b & 7u;
@@ -1183,12 +1250,15 @@ fn ue4m3(b: u32) -> f32 {
     if (e == 0u) { return f32(m) * 0.0009765625; }
     return bitcast<f32>(((e + 119u) << 23u) | (m << 20u));
 }
-fn km(n: vec4<u32>) -> vec4<f32> {
-    let v = (vec4<u32>(0xC8643210u) >> ((n & vec4<u32>(7u)) << vec4<u32>(2u))) & vec4<u32>(15u);
-    return vec4<f32>(v) * (vec4<f32>(1.0) - 2.0 * vec4<f32>((n >> vec4<u32>(3u)) & vec4<u32>(1u)));
+fn km(n: u32) -> vec4<f32> {
+    let b2 = (n >> 2u) & 0x01010101u; let b1 = (n >> 1u) & 0x01010101u;
+    let b02 = n & b2;
+    let mag = (n & 0x07070707u) + b02 + (((b02 & b1) + (b1 & b2)) << 1u);
+    let neg = mag & (((n >> 3u) & 0x01010101u) * 255u);
+    return vec4<f32>(unpack4xI8((mag ^ neg) | ((0x80808080u - neg) ^ 0x80808080u)));
 }
-fn low4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(15u); }
-fn high4(w: u32) -> vec4<u32> { return (vec4<u32>(w) >> vec4<u32>(4u, 12u, 20u, 28u)) & vec4<u32>(15u); }
+fn low4(w: u32) -> u32 { return w & 0x0f0f0f0fu; }
+fn high4(w: u32) -> u32 { return (w >> 4u) & 0x0f0f0f0fu; }
 "#;
 const ROWDOT_NVFP4: &str = r#"
 fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
@@ -1244,23 +1314,29 @@ fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
 /// Rows of x one thread of the Q8_0 multiply serves: a weight is read once for that many.
 const Q8_RB: usize = 8;
 
-/// Lanes an output's row is split over: a matrix with few outputs needs them to fill the device for one
-/// row of x; one with many (the vocabulary head) does not. Fixed by the matrix alone, so that a row's sum
-/// is the same however many rows are computed.
-fn q8_parts(rows: usize, cols: usize) -> usize {
-    let want = lanes(if rows > cols { 2 } else { 3 }, 0);
+/// Lanes an output's row is split over for a few rows of x: a matrix with few outputs needs them to fill the
+/// device; one with many (the vocabulary head) does not. Fixed by the matrix alone, so that a row's sum is the same
+/// however many rows are computed: for many rows one thread adds up the same shares one after the other.
+fn q8_parts(rows: usize) -> usize {
+    let want = lanes(if rows > 4096 { 2 } else { 3 }, 0);
     if want > 0 && rows < 65536 { return want; }
-    (65536 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
+    (32768 / rows.max(1)).clamp(1, 16).next_power_of_two().min(16)
 }
-fn q8_source(rows: usize, cols: usize) -> String {
-    let parts = q8_parts(rows, cols);
+/// Rows of x from which the flat form is used.
+const Q8_FLAT_FROM: usize = 8;
+fn q8_source(rows: usize, cols: usize, flat: bool) -> String {
+    let parts = q8_parts(rows);
     Q8_WGSL.replace("__NOUT__", &format!("{rows}u")).replace("__NBLK__", &format!("{}u", cols / 32)).replace("__PARTS__", &format!("{parts}u"))
-        .replace("__OUT__", if parts == 1 { Q8_OUT_ONE } else { Q8_OUT_SPLIT })
-        .replace("__RED__", if parts == 1 { "" } else { "var<workgroup> red: array<array<f32, 8>, 64>;" })
+        .replace("__LANE__", if flat { "let o = wg.x * 64u + t;" } else { "let part = t % PARTS; let o = wg.x * (64u / PARTS) + t / PARTS;" })
+        .replace("__OPEN__", if flat { "for (var part = 0u; part < PARTS; part = part + 1u) {" } else { "{ " })
+        .replace("__CLOSE__", if flat { "for (var i = 0u; i < nr; i = i + 1u) { tot[i] = tot[i] + acc[i]; acc[i] = 0.0; }" }
+                              else { "for (var i = 0u; i < nr; i = i + 1u) { red[t][i] = acc[i]; }" })
+        .replace("__OUT__", if flat { Q8_OUT_FLAT } else { Q8_OUT_SPLIT })
+        .replace("__RED__", if flat { "" } else { "var<workgroup> red: array<array<f32, 8>, 64>;" })
+        .replace("__TOT__", if flat { "var tot: array<f32, 8>; for (var i = 0u; i < RB; i = i + 1u) { tot[i] = 0.0; }" } else { "" })
 }
-const Q8_OUT_ONE: &str = "    if (o >= NOUT) { return; }\n    for (var i = 0u; i < nr; i = i + 1u) { out[(r0 + i) * NOUT + o] = acc[i]; }";
+const Q8_OUT_FLAT: &str = "    if (o < NOUT) { for (var i = 0u; i < nr; i = i + 1u) { out[(r0 + i) * NOUT + o] = tot[i]; } }";
 const Q8_OUT_SPLIT: &str = r#"
-    for (var i = 0u; i < nr; i = i + 1u) { red[t][i] = acc[i]; }
     workgroupBarrier();
     if (part == 0u && o < NOUT) {
         for (var i = 0u; i < nr; i = i + 1u) {
@@ -1283,13 +1359,15 @@ __RED__
 fn b4(w: u32) -> vec4<f32> { return vec4<f32>(unpack4xI8(w)); }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x; let part = t % PARTS; let o = wg.x * (64u / PARTS) + t / PARTS;
+    let t = lid.x; __LANE__
     let r0 = wg.y * RB; let nr = min(RB, G.x - r0);
     var j = 0u;
     if (P.x > 1u) { j = select(select(2u, 1u, o < P.z), 0u, o < P.y); }
     var acc: array<f32, 8>;
     for (var i = 0u; i < RB; i = i + 1u) { acc[i] = 0.0; }
+    __TOT__
     let x0 = ((G.y + r0) * P.x + j) * IN4; let xs = P.x * IN4;
+    __OPEN__
     for (var b = part; b < NBLK && o < NOUT; b = b + PARTS) {
         let bi = o * NBLK + b;
         let sw = unpack2x16float(scales[bi >> 1u]);
@@ -1303,6 +1381,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             s = s + dot(x[xb + 4u], v4); s = s + dot(x[xb + 5u], v5); s = s + dot(x[xb + 6u], v6); s = s + dot(x[xb + 7u], v7);
             acc[i] = acc[i] + d * s;
         }
+    }
+    __CLOSE__
     }
 __OUT__
 }
@@ -1339,7 +1419,9 @@ mod tests {
         let d = mini();
         d.check().unwrap();
         let mut all = Kernels::sources(&d);
-        for (rows, cols) in [(d.proj_rows(), d.d), (d.d, d.n_head * d.head_dim), (200_058, d.d)] { all.push(("ink2.q8", q8_source(rows, cols))); }
+        for (rows, cols) in [(d.proj_rows(), d.d), (d.d, d.n_head * d.head_dim), (200_058, d.d)] {
+            for flat in [false, true] { all.push(("ink2.q8", q8_source(rows, cols, flat))); }
+        }
         for (label, src) in all {
             let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())

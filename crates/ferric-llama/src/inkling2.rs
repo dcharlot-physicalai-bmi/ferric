@@ -1649,8 +1649,8 @@ mod tests {
     }
 
     /// The device path against the host path on a model small enough to make up: every operator of the
-    /// family, both layer kinds, all three passes, a full layer's K/V rows growing twice and a window
-    /// layer's wrapping, positions past the log-scale floor. Expert choices are the host's on both sides
+    /// family, both layer kinds, all three passes, a full layer's K/V rows growing and its keys cut into
+    /// shares of two sizes (2300 positions), a window layer's rows wrapping, positions past the log-scale floor. Expert choices are the host's on both sides
     /// (a tie between two scores is no difference of arithmetic; see [`Routes`]), and the device's
     /// scores must have made nearly every one of them by itself.
     ///
@@ -1669,7 +1669,7 @@ mod tests {
         assert!(dev.on_device(), "FERRIC_INKLING2_HOST is set");
         let (nu, ne) = (host.cfg.n_expert_used, host.cfg.n_expert);
         let mut x = 0x1234_5678u32;
-        let ids: Vec<u32> = (0..600).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x % N_VOCAB as u32 }).collect();
+        let ids: Vec<u32> = (0..2300).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x % N_VOCAB as u32 }).collect();
 
         let rec = Sink::default();
         host.routes = Some(Routes { record: Some(std::sync::Mutex::new(Box::new(rec.clone()))), force: None });
@@ -1692,9 +1692,17 @@ mod tests {
         // The control: a comparison that could not see a wrong window or a wrong history shows nothing.
         dev.routes = None;
         let free = feed(&dev, &ids, ids.len());
-        for chunk in [1usize, 37, 256] {
-            let y = feed(&dev, &ids, chunk);
-            assert!(y.iter().zip(&free).all(|(a, b)| a.to_bits() == b.to_bits()), "pieces of {chunk}: {:?} differs from one prefill", worst(&y, &free));
+        for (chunk, n) in [(1usize, 300usize), (5, 300), (37, 1000), (256, 2300)] {
+            let y = feed(&dev, &ids[..n], chunk);
+            assert!(y.iter().zip(&free).all(|(a, b)| a.to_bits() == b.to_bits()), "pieces of {chunk}: {:?} differs from one prefill", worst(&y, &free[..y.len()]));
+        }
+        // One at a time across the place where a full layer's keys go into larger shares (2048).
+        let mut c = Cache::new(&dev.cfg);
+        dev.forward_last(&ids[..2030], &mut c).unwrap();
+        for i in 2030..2070 {
+            let y = dev.forward_last(&ids[i..i + 1], &mut c).unwrap();
+            let z = &free[i * N_VOCAB..(i + 1) * N_VOCAB];
+            assert!(y.iter().zip(z).all(|(a, b)| a.to_bits() == b.to_bits()), "position {i} alone: {:?}", worst(&y, z));
         }
         // Three sequences at different positions, stepped together and alone.
         let starts = [(0usize, 5usize), (40, 31), (100, 280)];
