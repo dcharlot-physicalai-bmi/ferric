@@ -25,7 +25,16 @@ pub struct ChatTemplate {
 
 /// Python's `json.dumps(x, ensure_ascii=False, indent=indent)`: `", "` and `": "` separators when not
 /// indenting, `","` + newline when indenting; non-ASCII kept; floats as Python writes them.
+#[cfg(test)]
 fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
+    let st = JsonStyle { item: if indent.is_none() { ", " } else { "," }, key: ": ", sort: false };
+    py_json_styled(v, indent, depth, out, &st)
+}
+
+/// `json.dumps`'s `separators=(item, key)` and `sort_keys`.
+struct JsonStyle<'a> { item: &'a str, key: &'a str, sort: bool }
+
+fn py_json_styled(v: &Value, indent: Option<usize>, depth: usize, out: &mut String, st: &JsonStyle) {
     let nl = |out: &mut String, d: usize| if let Some(n) = indent { out.push('\n'); out.push_str(&" ".repeat(n * d)); };
     match v {
         Value::Null => out.push_str("null"),
@@ -56,9 +65,9 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
             if a.is_empty() { out.push_str("[]"); return; }
             out.push('[');
             for (i, x) in a.iter().enumerate() {
-                if i > 0 { out.push(','); if indent.is_none() { out.push(' '); } }
+                if i > 0 { out.push_str(st.item); }
                 nl(out, depth + 1);
-                py_json(x, indent, depth + 1, out);
+                py_json_styled(x, indent, depth + 1, out, st);
             }
             nl(out, depth);
             out.push(']');
@@ -66,12 +75,14 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
         Value::Object(m) => {
             if m.is_empty() { out.push_str("{}"); return; }
             out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 { out.push(','); if indent.is_none() { out.push(' '); } }
+            let mut items: Vec<(&String, &Value)> = m.iter().collect();
+            if st.sort { items.sort_by(|a, b| a.0.cmp(b.0)); }
+            for (i, (k, x)) in items.into_iter().enumerate() {
+                if i > 0 { out.push_str(st.item); }
                 nl(out, depth + 1);
-                py_json(&Value::String(k.clone()), indent, depth + 1, out);
-                out.push_str(": ");
-                py_json(x, indent, depth + 1, out);
+                py_json_styled(&Value::String(k.clone()), indent, depth + 1, out, st);
+                out.push_str(st.key);
+                py_json_styled(x, indent, depth + 1, out, st);
             }
             nl(out, depth);
             out.push('}');
@@ -82,10 +93,22 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
 fn tojson(v: J, kwargs: minijinja::value::Kwargs) -> Result<J, Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
     let _: Option<bool> = kwargs.get("ensure_ascii")?; // HF's override accepts it; non-ASCII is always kept
+    // `sort_keys` and `separators=(item, key)`, as Python's json.dumps takes them (Inkling's template
+    // writes its tool list and its tool calls with `sort_keys=true, separators=(",", ":")`).
+    let sort: Option<bool> = kwargs.get("sort_keys")?;
+    let seps: Option<Vec<String>> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
+    if seps.as_ref().is_some_and(|s| s.len() != 2) {
+        return Err(Error::new(ErrorKind::InvalidOperation, "tojson: separators must be (item_separator, key_separator)"));
+    }
     let j: Value = serde_json::to_value(&v).map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
     let mut s = String::new();
-    py_json(&j, indent, 0, &mut s);
+    let st = JsonStyle {
+        item: seps.as_ref().map_or(if indent.is_none() { ", " } else { "," }, |s| s[0].as_str()),
+        key: seps.as_ref().map_or(": ", |s| s[1].as_str()),
+        sort: sort.unwrap_or(false),
+    };
+    py_json_styled(&j, indent, 0, &mut s, &st);
     Ok(J::from_safe_string(s))
 }
 
@@ -196,6 +219,24 @@ mod tests {
         let mut p = String::new();
         py_json(&json!({"a": [1, 2]}), Some(2), 0, &mut p);
         assert_eq!(p, "{\n  \"a\": [\n    1,\n    2\n  ]\n}");
+    }
+
+    /// The tool sections of Inkling's chat template, as it writes them: the declared tools with
+    /// `sort_keys=true, separators=(",", ":")`, and an assistant tool call with its arguments in key
+    /// order. The expected strings are what Python's `json.dumps` gives for those arguments.
+    #[test]
+    fn tojson_takes_sort_keys_and_separators_as_inklings_template_uses_them() {
+        let src = r#"{%- if tools -%}{%- set tool_state = namespace(specs=[]) -%}{%- for tool in tools -%}{%- set fn = tool.function if tool.function is defined else tool -%}{%- set spec = {"description": (fn.description if fn.description is defined and fn.description else ""), "name": fn.name, "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}), "type": (tool.type if tool.type is defined and tool.type else "function")} -%}{%- set tool_state.specs = tool_state.specs + [spec] -%}{%- endfor -%}{{- "<|message_system|>tool_declare<|content_xml|>" -}}{{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}{{- "<|end_message|>" -}}{%- endif -%}{%- for message in messages -%}{%- if message.role == "assistant" and message.tool_calls -%}{%- for tc in message.tool_calls -%}{%- set fn = tc.function -%}{%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}{{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}{{- "{" -}}{%- for key, value in args | dictsort(case_sensitive=true) -%}{{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}{%- if not loop.last -%},{%- endif -%}{%- endfor -%}{{- "}}<|end_message|>" -}}{%- endfor -%}{%- endif -%}{%- endfor -%}"#;
+        let t = ChatTemplate::compile(src, "", "").unwrap();
+        let tools = [json!({"type": "function", "function": {"name": "get_weather", "description": "Weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}})];
+        let msgs = [json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function",
+            "function": {"name": "get_weather", "arguments": {"days": [1, 2], "city": "Paris"}}}]})];
+        let out = t.render(&msgs, Some(&tools), false, &Default::default()).unwrap();
+        assert_eq!(out, concat!(
+            r#"<|message_system|>tool_declare<|content_xml|>[{"description":"Weather for a city","name":"get_weather","#,
+            r#""parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"},"type":"function"}]<|end_message|>"#,
+            r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris","days":[1,2]}}<|end_message|>"#));
     }
 
     #[test]
