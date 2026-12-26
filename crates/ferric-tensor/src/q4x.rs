@@ -16,7 +16,7 @@
 //! as the file lays them out (their blocks are whole words), so nothing is converted at load.
 use super::ink2::Kernel;
 pub use super::ink2::{read, set_uniform, submit, uniform, upload, weights, work, BindGroup, Buffer};
-use super::{QMatrix, QShard, Q4_K_HELPERS};
+use super::{QMatrix, QShard};
 use ferric_core::Context;
 
 /// The fabric whose defaults are left as they are (see `Qwen4Exp::wants_device`).
@@ -89,7 +89,7 @@ impl Mat {
 const W8: &str = "struct W8 { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, e: vec4<f32>, f: vec4<f32>, g: vec4<f32>, h: vec4<f32> }\n";
 
 /// The bindings of a matrix from slot `at` on, and `NAME(row, unit)`: weights `32 unit ..` of a row. `nu` is the units
-/// in a row. A matrix read as file blocks starts `BASE` words into its buffer.
+/// in a row. A matrix read as file blocks starts `BASE` vectors into its buffer (of 16 bytes; IQ4_XS: of 8).
 fn decoder(fmt: Fmt, name: &str, at: usize, nu: usize, base: &str) -> String {
     let four = |f: &str| "abcdefgh".chars().enumerate().map(|(i, _)| f.replace("#", &i.to_string())).collect::<Vec<_>>().join(", ");
     let src = match fmt {
@@ -106,32 +106,36 @@ fn decoder(fmt: Fmt, name: &str, at: usize, nu: usize, base: &str) -> String {
                 let p = N_w[2u * b]; let q = N_w[2u * b + 1u];\n\
                 return W8(d * vec4<f32>(unpack4xI8(p.x)), d * vec4<f32>(unpack4xI8(p.y)), d * vec4<f32>(unpack4xI8(p.z)), d * vec4<f32>(unpack4xI8(p.w)),\n\
                           d * vec4<f32>(unpack4xI8(q.x)), d * vec4<f32>(unpack4xI8(q.y)), d * vec4<f32>(unpack4xI8(q.z)), d * vec4<f32>(unpack4xI8(q.w))); }\n".to_string(),
+        // The K formats and IQ4 are read a vector at a time: a load costs the same whatever its width.
         // Half of a block is 128 values; unit j of it takes the low (j < 2) or high nibbles of 8 `ql` words, two bits
         // each of 8 `qh` words, and a scale per 16 values.
-        Fmt::Q6K => format!("@group(0) @binding(A0) var<storage,read> N_w: array<u32>;\n@group(0) @binding(A1) var<storage,read> N_s: array<u32>;\n\
+        Fmt::Q6K => format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n@group(0) @binding(A1) var<storage,read> N_s: array<u32>;\n\
             fn N_x(l: u32, h: u32, s: f32) -> vec4<f32> {{ return s * (vec4<f32>(unpack4xU8((l & 0x0f0f0f0fu) | ((h & 0x03030303u) << 4u))) - 32.0); }}\n\
             fn N(o: u32, u: u32) -> W8 {{ let b = (o * NU + u) >> 3u; let hf = (u >> 2u) & 1u; let j = u & 3u; let ab = b * 5u;\n\
                 let d = unpack2x16float(N_s[ab]).x; let sw = N_s[ab + 1u + 2u * hf + (j >> 1u)] >> (16u * (j & 1u));\n\
                 let s0 = d * f32(i32(sw << 24u) >> 24u); let s1 = d * f32(i32(sw << 16u) >> 24u);\n\
-                let l = b * 48u + 16u * hf + 8u * (j & 1u); let h = b * 48u + 32u + 8u * hf; let n = 4u * (j >> 1u); let t = 2u * j;\n\
-                return W8({}); }}\n", (0..8).map(|i| format!("N_x(N_w[l + {i}u] >> n, N_w[h + {i}u] >> t, s{})", i / 4)).collect::<Vec<_>>().join(", ")),
+                let l = b * 12u + 4u * hf + 2u * (j & 1u); let h = b * 12u + 8u + 2u * hf; let n = vec4<u32>(4u * (j >> 1u)); let t = vec4<u32>(2u * j);\n\
+                let l0 = N_w[l] >> n; let l1 = N_w[l + 1u] >> n; let h0 = N_w[h] >> t; let h1 = N_w[h + 1u] >> t;\n\
+                return W8({}); }}\n", (0..8).map(|i| format!("N_x(l{0}.{1}, h{0}.{1}, s{0})", i / 4, ["x", "y", "z", "w"][i % 4])).collect::<Vec<_>>().join(", ")),
+        // A block's first vector is `d | dmin`, then 12 bytes of 6-bit scales and minimums.
         Fmt::Q4K | Fmt::Q5K => {
             let five = fmt == Fmt::Q5K;
-            let (blk, codes) = if five { (44, 12) } else { (36, 4) };
-            let one = |i: usize| if five { format!("ds * vec4<f32>(unpack4xU8(((N_w[c + {i}u] >> n) & 0x0f0f0f0fu) | (((N_w[b + 4u + {i}u] >> s) & 0x01010101u) << 4u))) - dm") }
-                                 else { format!("ds * vec4<f32>(unpack4xU8((N_w[c + {i}u] >> n) & 0x0f0f0f0fu)) - dm") };
-            format!("@group(0) @binding(A0) var<storage,read> N_w: array<u32>;\n{}\
-                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {blk}u; let dd = unpack2x16float(N_w[b]); let sm = N_scmin(b, s);\n\
-                    let ds = dd.x * f32(sm.x); let dm = dd.y * f32(sm.y); let c = b + {codes}u + 8u * (s >> 1u); let n = 4u * (s & 1u);\n\
-                    return W8({}); }}\n",
-                Q4_K_HELPERS.replace("scbyte", "N_scbyte").replace("scmin", "N_scmin").replace("aux[", "N_w["), (0..8).map(one).collect::<Vec<_>>().join(", "))
+            let one = |i: usize| format!("ds * vec4<f32>(unpack4xU8(w{}.{})) - dm", i / 4, ["x", "y", "z", "w"][i % 4]);
+            let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + 1u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
+                                  else { format!("(N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)") };
+            format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n\
+                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {}u; let hd = N_w[b]; let dd = unpack2x16float(hd.x);\n\
+                    let j = 8u * (s & 3u); let p = hd.y >> j; let q = hd.z >> j; let r = hd.w >> j; var sc = p & 63u; var mn = q & 63u;\n\
+                    if (s >= 4u) {{ sc = (r & 15u) | ((p >> 2u) & 48u); mn = ((r >> 4u) & 15u) | ((q >> 2u) & 48u); }}\n\
+                    let ds = dd.x * f32(sc); let dm = dd.y * f32(mn); let c = b + {}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
+                    let w0 = {}; let w1 = {};\n return W8({}); }}\n", if five { 11 } else { 9 }, if five { 3 } else { 1 }, word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
         }
         // Low nibbles are values 0..16 of a sub-block, high nibbles 16..32. See `IQ4_POLY` for the codebook.
-        Fmt::Iq4Xs => format!("@group(0) @binding(A0) var<storage,read> N_w: array<u32>;\n{}\
-            fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * 34u; let h = N_w[b]; let d = unpack2x16float(h).x;\n\
-                let lo = (N_w[b + 1u] >> (4u * s)) & 15u; let hi = (h >> (16u + 2u * s)) & 3u; let ds = d * f32(i32(lo | (hi << 4u)) - 32);\n\
-                let c = b + 2u + 4u * s; let p = N_w[c]; let q = N_w[c + 1u]; let r = N_w[c + 2u]; let t = N_w[c + 3u];\n\
-                return W8(N_x(p, ds), N_x(q, ds), N_x(r, ds), N_x(t, ds), N_x(p >> 4u, ds), N_x(q >> 4u, ds), N_x(r >> 4u, ds), N_x(t >> 4u, ds)); }}\n",
+        Fmt::Iq4Xs => format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec2<u32>>;\n{}\
+            fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * 17u; let hd = N_w[b]; let d = unpack2x16float(hd.x).x;\n\
+                let lo = (hd.y >> (4u * s)) & 15u; let hi = (hd.x >> (16u + 2u * s)) & 3u; let ds = d * f32(i32(lo | (hi << 4u)) - 32);\n\
+                let c = b + 1u + 2u * s; let p = N_w[c]; let q = N_w[c + 1u];\n\
+                return W8(N_x(p.x, ds), N_x(p.y, ds), N_x(q.x, ds), N_x(q.y, ds), N_x(p.x >> 4u, ds), N_x(p.y >> 4u, ds), N_x(q.x >> 4u, ds), N_x(q.y >> 4u, ds)); }}\n",
             IQ4_POLY),
     };
     src.replace("A0", &at.to_string()).replace("A1", &(at + 1).to_string()).replace("NU", &format!("{nu}u")).replace("BASE", base).replace("N_", &format!("{name}_")).replace("fn N(", &format!("fn {name}("))
@@ -266,7 +270,7 @@ impl Pipes {
 pub struct Mul { k: [std::sync::Arc<Kernel>; 2], bg: [BindGroup; 2], groups: [usize; 2] }
 impl Mul {
     /// `shapes`: what a thread does in each form ([`Shape::plain`] with as many outputs as suit the form); they store the
-    /// same. `rows`: a uniform `[row count, first row of x, first word of the weights, first row of out]`.
+    /// same. `rows`: a uniform `[row count, first row of x, first vector of the weights, first row of out]`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 2], x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
         let k = [(Form::Few, shapes[0]), (Form::Many, shapes[1])].map(|(f, s)| pipes.get(ctx, label, mul_source(w.fmt, w.rows, w.cols, s, f)));
@@ -533,8 +537,8 @@ impl Kernels {
             x_out("[T K][FF / 4]", "[T][D]"), decoder(down.fmt, "A", 4, c.ff / 32, "0u"),
             DOWN_FEW.replace("__RUNS__", &format!("{}u", dn_cut.runs)).replace("__UNITS__", &format!("{units}u")).replace("__LOADS__", &loads("x", "xu"))
                 .replace("__DOTS__", &["x", "y", "z", "w"].iter().enumerate().map(|(j, v)| format!("let w{j} = A(e * D + 4u * wg.x + {j}u, u); a.{v} = a.{v} + ({});\n", dots("x", &format!("w{j}")))).collect::<String>()));
-        // rows gathered by expert: workgroups (tile, outputs)
-        let tile = |threads: &str| format!("let g = wg.y * 64u + lid.x; let tile = tiles[wg.x]; let n = tile.y; let e = tile.x; if (n == 0u || g >= {threads}) {{ return; }}\n");
+        // rows gathered by expert: workgroups (outputs, tile), so that neighbours in time read the same rows of x
+        let tile = |threads: &str| format!("let g = wg.x * 64u + lid.x; let tile = tiles[wg.y]; let n = tile.y; let e = tile.x; if (n == 0u || g >= {threads}) {{ return; }}\n");
         let glu_many = many(&format!("{h}{}{gather}{}", x_out("[T][D4]", "[T K][FF]"), two(4)), &Many { nu: c.d / 32, cut: gu_cut, each: 2,
             decode: "let w0 = A(e * FF + g, u); let w1 = B(e * FF + g, u);\n".into(), setup: tile("FF"),
             row_at: "(order[tile.z + min(#u, n - 1u)] / K) * D4".into(), post: "out[order[tile.z + #u] * FF + g] = xsilu(s0) * s1;".into() });
@@ -568,8 +572,8 @@ impl Kernels {
     /// Every pick's output into `each`, after [`Kernels::group`]; [`Kernels::sum`] weighs them.
     pub fn experts_many(&self, ctx: &Context, e: &Experts, t: usize) {
         let c = &self.dims;
-        e.many[0].0.go(ctx, &e.many[0].1, (self.tiles(t), c.ff.div_ceil(64), 1));
-        e.many[1].0.go(ctx, &e.many[1].1, (self.tiles(t), (c.d / self.many_each).div_ceil(64), 1));
+        e.many[0].0.go(ctx, &e.many[0].1, (c.ff.div_ceil(64), self.tiles(t), 1));
+        e.many[1].0.go(ctx, &e.many[1].1, ((c.d / self.many_each).div_ceil(64), self.tiles(t), 1));
     }
 }
 

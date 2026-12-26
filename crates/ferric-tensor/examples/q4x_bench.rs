@@ -12,7 +12,7 @@ use ferric_tensor::{batch, gpu_prof_start, gpu_prof_take, QMatrix, Tensor};
 use std::sync::Arc;
 
 fn main() {
-    let ts: Vec<usize> = std::env::args().nth(1).unwrap_or("1,8,512".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let ts: Vec<usize> = std::env::args().nth(1).unwrap_or("1,16,512".into()).split(',').map(|x| x.parse().unwrap()).collect();
     let eachs: Vec<usize> = std::env::args().nth(2).unwrap_or("1,2,4".into()).split(',').map(|x| x.parse().unwrap()).collect();
     let ctx = Arc::new(pollster::block_on(Context::new()).expect("gpu"));
     println!("adapter: {} [{:?}]", ctx.adapter_name, ctx.backend);
