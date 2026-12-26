@@ -15,8 +15,10 @@
 //! 4. with `--model`: the logits of the whole prompt, every position, and as many greedy steps as the
 //!    reference took, from ferric's own rows; the prompt from the reference's rows (the text model alone), and how far those logits
 //!    move when the rows are nudged by 1e-5, in ferric alone; the prompt fed in three pieces (before, picture, after),
-//!    which must not change a bit; and the blank and swapped picture. A prompt over 600 ids gets the
-//!    first of these only.
+//!    which must not change a bit; and the blank and swapped picture. A prompt over 600 ids gets no
+//!    controls. Where the reference's routing was recorded (`<name>.rt`), the logits are judged with it
+//!    imposed, and by itself ferric must give the same top token outside the picture and the same
+//!    greedy ids; what it would have chosen goes to `<name>.rt.ferric`.
 //!
 //! Exits 1 if the pixels differ, a stage is off by more than `STAGE_TOL` (relative RMS), a logit by more
 //! than `LOGIT_TOL` (median row `MEDIAN_TOL`), a top token or a greedy id differs, or a control does NOT
@@ -140,7 +142,7 @@ fn main() {
 
     if let Some(path) = model {
         let t = std::time::Instant::now();
-        let m = Inkling2::load_on(&ctx, &GgufFile::open(&path).expect("open")).expect("load");
+        let mut m = Inkling2::load_on(&ctx, &GgufFile::open(&path).expect("open")).expect("load");
         eprintln!("text model loaded in {:.1} s", t.elapsed().as_secs_f32());
         let (nv, d) = (m.cfg.n_vocab, m.cfg.d);
         assert_eq!(d, tower.cfg.proj_dim, "the projector was made for another text model");
@@ -153,9 +155,21 @@ fn main() {
             let n_img = ids.iter().filter(|&&i| i < 0).count();
             assert_eq!(n_img * d, job.rows.len(), "the prompt keeps another number of places than the picture has rows");
             let toks: Vec<u32> = ids.iter().map(|&i| i.max(0) as u32).collect();
-            let all = |rows: &[f32]| { let mut c = Cache::new(&m.cfg); (m.head(&m.forward_hidden_spliced(&toks, &[(at, rows)], &mut c).expect("forward")), c) };
             let want_gen: Vec<u32> = read_ids("gen").iter().map(|&i| i as u32).collect();
             let n_gen = want_gen.len();
+            // With the reference's routing on file, two questions are asked apart: the arithmetic (here, its
+            // experts imposed) and what ferric chooses by itself (below), where one near-tie among 48
+            // visits x every position sends that row, and all that read it, another way.
+            let rt = format!("{}/{}.rt", pos[1], job.name);
+            let imposed = std::path::Path::new(&rt).is_file().then(|| {
+                m.set_routes(Some(&format!("{rt}.ferric")), Some(&rt)).expect("routes");
+                let mut c = Cache::new(&m.cfg);
+                let mut lg = m.head(&m.forward_hidden_spliced(&toks, &[(at, &job.rows)], &mut c).expect("forward"));
+                for &id in &want_gen[..n_gen - 1] { lg.extend(m.forward_last(&[id], &mut c).expect("forward")); }
+                m.set_routes(None, None).expect("routes");
+                lg
+            });
+            let all = |rows: &[f32]| { let mut c = Cache::new(&m.cfg); (m.head(&m.forward_hidden_spliced(&toks, &[(at, rows)], &mut c).expect("forward")), c) };
             let greedy = |lg: &[f32], c: &mut Cache, mut each: Option<&mut Vec<f32>>| {
                 let mut out = vec![argmax(&lg[lg.len() - nv..])];
                 while out.len() < n_gen {
@@ -184,6 +198,7 @@ fn main() {
                 if let Some(tol) = worst_tol && (rows[worst].is_nan() || rows[worst] > tol || median > MEDIAN_TOL || all_same != n) {
                     bad.borrow_mut().push(format!("{}: {what}: max|d| {:.2e}, median {median:.2e}, top token {all_same}/{n}", job.name, rows[worst]));
                 }
+                su == nu
             };
             let t = std::time::Instant::now();
             let (mut lg, mut c) = all(&job.rows);
@@ -194,8 +209,12 @@ fn main() {
             let same = r#gen.iter().zip(&want_gen).take_while(|(a, b)| a == b).count();
             // Past the first other id the two continue different texts: those rows are not compared.
             lg.extend(&steps[..same.min(steps.len() / nv) * nv]);
-            report("ferric's rows, prompt + greedy", &want, &lg, Some(LOGIT_TOL));
+            let outside = report("ferric's rows, prompt + greedy", &want, &lg, imposed.is_none().then_some(LOGIT_TOL));
             println!("    greedy ids: {same}/{n_gen} the same");
+            if let Some(lg) = &imposed {
+                if !outside { bad.borrow_mut().push(format!("{}: a top token outside the picture differs", job.name)); }
+                report("  the same, its experts imposed", &want, lg, Some(LOGIT_TOL));
+            }
             if r#gen != want_gen { bad.borrow_mut().push(format!("{}: greedy ids differ", job.name)); }
             let refrows = f32s(&format!("{}/{}.rows.f32", pos[1], job.name));
             let from_ref = all(&refrows).0;

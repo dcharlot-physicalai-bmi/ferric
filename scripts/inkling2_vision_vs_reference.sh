@@ -12,8 +12,8 @@
 #   tool     build refgen/inkling2_vision_ref against the reference build in REF_BUILD / source REF_SRC
 #   ref      every stage, the logits and 32 greedy steps of the reference on the first four
 #   ferric   the same through examples/inkling2_vision, which compares and judges (see its header)
-#   large    both sides on the large picture, 64 greedy steps: a prompt past the 1024-token window (about
-#            a minute; its logits take 0.9 GB of OUT)
+#   large    both sides on the large picture, 64 greedy steps, the reference's routing recorded and
+#            imposed: a prompt past the 1024-token window (its logits take 0.9 GB of OUT)
 #
 # ⚠ The reference's BLAS device leaves a multiply with fewer than 32 rows to the host kernels, which
 # round activations to 8 bits. A picture of fewer than 32 rows (the photograph at its own 224x140: 24)
@@ -73,7 +73,9 @@ if has ref; then ref "$GEN" $(for n in $ASK; do job $n; done); fi
 rc=0
 if has ferric; then ${GPU:-} "$X" "$P" "$OUT" --model "$M" $(for n in $ASK; do echo "$n=$OUT/$n.ppm"; done) || rc=1; fi
 if has large; then
-  ref 64 "$(job large)"
+  ref 64 --router "$(job large)"
   ${GPU:-} "$X" "$P" "$OUT" --model "$M" "large=$OUT/large.ppm" || rc=1
+  # Every decision ferric would have made otherwise on the reference's state, with its margin.
+  python3 scripts/qwen4exp_router.py "$OUT/large.rt.ferric" "$OUT/large.rt" --imposed --k 8 --experts 128 --what "selection score" --label "  what ferric would have chosen" --list 6 || true
 fi
 exit $rc

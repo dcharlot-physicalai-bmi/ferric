@@ -13,6 +13,9 @@
 //                  and the gpu kernels round weights and activations to half precision
 //   --flash        the flash attention kernel in the tower (keys and values in half precision)
 //   --gen N        N greedy steps after the prompt
+//   --router       also record every routing decision of the text model in <name>.rt, in the layout of
+//                  inkling2_trace --router. Reading the scores splits the graph, so the logits move a
+//                  little; <name>.logits.f32 are then the logits that go with this routing
 //   --ngl N, --ubatch N   the text model's offload and micro-batch (default 99 and 16: the path that
 //                  keeps activations in float32, see scripts/inkling2_vs_reference.sh)
 //
@@ -66,6 +69,39 @@ static bool on_node(ggml_tensor * t, bool ask, void *) {
     return true;
 }
 
+// --router, as in inkling2_trace.cpp: the visit is counted (slot 0 opens an evaluation of consecutive
+// positions), because the cache slots of a looped model do not run in order.
+static FILE * g_router = nullptr;
+static int g_visit = -1, g_first = 0, g_t = 0;
+static std::vector<float> g_scores;
+static std::string g_scores_of;
+static bool on_router(ggml_tensor * t, bool ask, void *) {
+    if (!strncmp(t->name, "ffn_moe_probs_biased-", 21) && t->type == GGML_TYPE_F32) {
+        if (ask) return true;
+        g_scores.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, g_scores.data(), 0, ggml_nbytes(t));
+        g_scores_of = t->name + 21;
+        return true;
+    }
+    if (strncmp(t->name, "ffn_moe_topk-", 13) || t->type != GGML_TYPE_I32) return !ask;
+    if (ask) return true;
+    const int slot = atoi(t->name + 13), k = (int) t->ne[0], T = (int) t->ne[1];
+    if (slot == 0) { g_first += g_t; g_visit = -1; }
+    g_visit++;
+    g_t = T;
+    const int ne = T > 0 ? (int) (g_scores.size() / T) : 0;
+    if (g_scores_of != t->name + 13 || (size_t) ne * T != g_scores.size() || ne < k) { fprintf(stderr, "--router: no selection scores for %s\n", t->name); exit(6); }
+    std::vector<int32_t> ids(k);
+    for (int c = 0; c < T; c++) {
+        ggml_backend_tensor_get(t, ids.data(), (size_t) c * t->nb[1], (size_t) k * sizeof(int32_t));
+        const uint32_t head[2] = { (uint32_t) g_visit, (uint32_t) (g_first + c) };
+        fwrite(head, sizeof(uint32_t), 2, g_router);
+        fwrite(ids.data(), sizeof(int32_t), k, g_router);
+        fwrite(g_scores.data() + (size_t) c * ne, sizeof(float), ne, g_router);
+    }
+    return true;
+}
+
 static std::string slurp(const std::string & p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) { fprintf(stderr, "cannot read %s\n", p.c_str()); exit(9); }
@@ -84,7 +120,7 @@ static Ppm read_ppm(const std::string & path) {
 
 int main(int argc, char ** argv) {
     std::vector<std::string> pos;
-    int gen = 0, ngl = 99, ub = 16; bool tower_only = false, flash = false; std::string dev = "blas";
+    int gen = 0, ngl = 99, ub = 16; bool tower_only = false, flash = false, router = false; std::string dev = "blas";
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return std::string(argv[++i]); };
@@ -94,6 +130,7 @@ int main(int argc, char ** argv) {
         else if (a == "--dev") dev = val();
         else if (a == "--tower-only") tower_only = true;
         else if (a == "--flash") flash = true;
+        else if (a == "--router") router = true;
         else pos.push_back(a);
     }
     if (pos.size() < 4) { fprintf(stderr, "usage: %s model mmproj outdir [options] name=picture.ppm=prompt.txt ...\n", argv[0]); return 1; }
@@ -128,6 +165,7 @@ int main(int argc, char ** argv) {
         cp.n_ubatch = ub;
         cp.n_seq_max = 1;
         cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32;
+        if (router) cp.cb_eval = on_router;
         ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "context failed\n"); return 3; }
     }
@@ -174,6 +212,7 @@ int main(int argc, char ** argv) {
 
         if (ctx) {
             llama_memory_clear(llama_get_memory(ctx), true);
+            if (router) { g_router = fopen((base + ".rt").c_str(), "wb"); g_first = 0; g_t = 0; }
             FILE * f = fopen((base + ".logits.f32").c_str(), "wb");
             // Three decodes: the ids before the picture, its rows, the ids after it.
             const int cut[4] = { 0, (int) at, (int) (at + n_img), n };
@@ -206,6 +245,7 @@ int main(int argc, char ** argv) {
                 llama_batch_free(one);
             }
             fprintf(g, "\n"); fclose(g); fclose(f);
+            if (router) fclose(g_router);
         }
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bm);
