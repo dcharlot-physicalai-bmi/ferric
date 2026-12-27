@@ -129,8 +129,10 @@ and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, an
 The table was taken before the last fix (a conversation growing in the middle of a pass, below). After it, at a load of 50, where a
 speed says nothing, again with the same text everywhere: LFM3 1.13 GB within 1.25 and 0.91 within 1; Bonsai 4.76 within 5 and 2.83 within
 3; Qwen4 3.71 within 4 and 2.77 within 3; Inkling 7.42 within 8, 3.71 within 4 and 2.87 within 3. LFM3 with 5,320 tokens 1.20 within
-1.25, twice; Inkling with 1,638 tokens 3.71 within 4 and 4.67 within 5. Before it, and within N: Qwen4 with 4,032 tokens
-3.89 in 4 and with four requests at once 5.61 in 6, Bonsai with 2,016 tokens 2.88 in 3, Inkling with a picture 4.73 in 5.
+1.25, twice; Inkling with 1,638 tokens 3.71 within 4 and 4.67 within 5. Bonsai with 2,016 tokens 2.88
+within 3; Inkling with a picture 4.57 within 5; Qwen4 with four requests at once 5.62 within 6. With what is let go
+pushed out: LFM3 0.92 within 1 and 1.23 within 1.25, Inkling 2.87 within 3. Not taken again: Bonsai within 4, Qwen4 within 8, Inkling
+within 18, Bonsai and Qwen4 pushed out, and Qwen4 with 4,032 tokens (3.89 within 4 before the fix).
 
 ("None" is `--file-weights` with nothing bounded but working memory, which is what the server now does by itself. Its
 first figure for Bonsai was 33.5 GB before that, LFM3's 5.5.)
