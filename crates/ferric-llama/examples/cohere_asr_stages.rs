@@ -20,7 +20,7 @@ fn wav(path: &str) -> Vec<f32> {
         let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
         let d = &b[i + 8..(i + 8 + len).min(b.len())];
         if &b[i..i + 4] == b"fmt " { assert_eq!((d[0], d[2], u32::from_le_bytes(d[4..8].try_into().unwrap()), d[14]), (1, 1, 16000, 16), "{path}: 16 kHz mono 16-bit PCM is read"); }
-        if &b[i..i + 4] == b"data" { return d.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect(); }
+        if &b[i..i + 4] == b"data" { return d.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect(); }
         i += 8 + len + (len & 1);
     }
     panic!("{path}: no data")

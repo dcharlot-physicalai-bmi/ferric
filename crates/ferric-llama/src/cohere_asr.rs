@@ -109,7 +109,7 @@ impl Cfg {
             dither: r(f, "feature_extractor", "dither")?,
             piece_s: u(f, "feature_extractor", "max_audio_clip_s")?, search_s: u(f, "feature_extractor", "overlap_chunk_second")?,
         };
-        if c.enc_width % c.enc_heads != 0 || c.dec_width % c.dec_heads != 0 || c.dec_heads % c.dec_kv_heads != 0 || c.conv_taps % 2 != 1 || c.search_s >= c.piece_s {
+        if !c.enc_width.is_multiple_of(c.enc_heads) || !c.dec_width.is_multiple_of(c.dec_heads) || !c.dec_heads.is_multiple_of(c.dec_kv_heads) || c.conv_taps % 2 != 1 || c.search_s >= c.piece_s {
             return Err(format!("sizes that do not fit together: {c:?}"));
         }
         let dh = c.dec_width / c.dec_heads;
@@ -140,7 +140,7 @@ impl Folder {
     fn mat(&self, name: &str, rows: usize, cols: usize, bias: bool) -> Result<FileMat, String> {
         let w = format!("{name}.weight");
         let e = self.st.info(&w).ok_or_else(|| format!("the model has no tensor {w}"))?;
-        if cols % 64 != 0 { return Err(format!("{w} has {cols} inputs, not a multiple of 64")); }
+        if !cols.is_multiple_of(64) { return Err(format!("{w} has {cols} inputs, not a multiple of 64")); }
         let bias = if bias { Some(self.floats(&format!("{name}.bias"), rows)?) } else { None };
         let (map, at, len) = self.place(&w)?;
         match e.dtype.as_str() {

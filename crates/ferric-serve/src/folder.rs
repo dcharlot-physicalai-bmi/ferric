@@ -104,11 +104,9 @@ fn serve_on(listener: TcpListener, m: &dyn FolderModel, at: Served, api_key: Opt
 /// What does not need the model, answered on the connection's own thread. `false`: it does.
 fn shared(name: &str, key: Option<&str>, method: &str, path: &str, headers: &[(String, String)], s: &mut TcpStream) -> bool {
     if method == "OPTIONS" { write_preflight(s); return true; }
-    if let Some(key) = key {
-        if path != "/health" && !authorized(headers, key) {
-            write_json(s, 401, &json!({"error": {"message": "missing or wrong API key: send Authorization: Bearer <key> or x-api-key", "type": "authentication_error"}}));
-            return true;
-        }
+    if let Some(key) = key && path != "/health" && !authorized(headers, key) {
+        write_json(s, 401, &json!({"error": {"message": "missing or wrong API key: send Authorization: Bearer <key> or x-api-key", "type": "authentication_error"}}));
+        return true;
     }
     match (method, path) {
         ("GET", "/health") => write_json(s, 200, &json!({"status": "ok"})),
@@ -185,6 +183,20 @@ mod tests {
         assert!(ask(a, "POST", "/api/chat", "", "{}").1["error"].is_string(), "Ollama's clients read a string");
         let (code, v) = ask(a, "GET", "/v1/echo", "", "");
         assert_eq!((code, v["error"]["message"].as_str().unwrap()), (404, "parrot repeats what it is given and does not answer GET /v1/echo. It answers POST /v1/echo (any text)."));
+    }
+
+    #[test]
+    fn a_sender_that_asks_first_is_told_to_go_on() {
+        let mut s = TcpStream::connect(start(None)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        s.write_all(b"POST /v1/echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        let mut go = [0u8; 25];
+        s.read_exact(&mut go).unwrap();
+        assert_eq!(&go, b"HTTP/1.1 100 Continue\r\n\r\n", "before a byte of the body is sent");
+        s.write_all(b"hello").unwrap();
+        let mut r = String::new();
+        s.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains(r#""text":"hello""#), "{r}");
     }
 
     #[test]

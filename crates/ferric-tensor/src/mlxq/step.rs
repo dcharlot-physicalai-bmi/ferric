@@ -317,7 +317,7 @@ fn row_wgsl(kind: Kind, norm: bool, n: usize, then: RowThen) -> String {
             let v = bitcast<vec4<f32>>(vec4<u32>(l << 16u, l & 0xffff0000u, h << 16u, h & 0xffff0000u));\n"),
         });
         let _ = write!(s, "            let q = g * 16u + j; t = t + dot(v, {x});\n        }}\n    }}\n    return t;\n}}\n");
-        let _ = write!(s, "fn bias{i}(row: u32) -> f32 {{ let b = d[{}].z; if (b == 0xffffffffu) {{ return 0.0; }} return bitcast<f32>(s{i}[b + row]); }}\n", i + 1);
+        let _ = writeln!(s, "fn bias{i}(row: u32) -> f32 {{ let b = d[{}].z; if (b == 0xffffffffu) {{ return 0.0; }} return bitcast<f32>(s{i}[b + row]); }}", i + 1);
     }
     s.push_str("@compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {

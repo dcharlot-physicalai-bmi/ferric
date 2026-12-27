@@ -2659,6 +2659,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, Vec<
             headers.push((k, v));
         }
     }
+    // curl asks before it sends more than a megabyte, and waits a second for an answer.
+    if headers.iter().any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue")) { stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?; }
     let mut body = vec![0u8; content_length];
     if content_length > 0 { reader.read_exact(&mut body).ok()?; }
     Some((method, path, body, headers))

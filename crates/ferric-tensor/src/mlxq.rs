@@ -79,8 +79,8 @@ impl FileMat {
     #[allow(clippy::too_many_arguments)]
     pub fn affine8(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, scales: &[u8], biases: &[u8], bias: Option<&[f32]>, rows: usize, cols: usize) -> FileMat {
         assert!(scales.len() == rows * cols / GROUP * 2 && biases.len() == scales.len(), "one BF16 scale and bias for every {GROUP} inputs");
-        let pair = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u32;
-        let words = scales.chunks_exact(2).zip(biases.chunks_exact(2)).map(|(s, b)| pair(s) | pair(b) << 16).collect();
+        let pair = |b: &[u8; 2]| u16::from_le_bytes(*b) as u32;
+        let words = scales.as_chunks::<2>().0.iter().zip(biases.as_chunks::<2>().0).map(|(s, b)| pair(s) | pair(b) << 16).collect();
         Self::make(ctx, map, off, Kind::Affine8, words, bias, rows, cols)
     }
     /// BF16 numbers at byte `off` of the file.

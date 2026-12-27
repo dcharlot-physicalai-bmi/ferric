@@ -660,8 +660,18 @@ pub const REGISTRY: &[Arch] = &[
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
            note: "AR text tower only; loads from safetensors, not GGUF" },
-    Arch { name: "cohere_asr_v2", runtime: Runtime::CohereAsr, status: Status::Loads,
-           note: "Cohere Transcribe 2.0: speech, a waveform in and text out, not a chat model. @NOTE@" },
+    Arch { name: "cohere_asr_v2", runtime: Runtime::CohereAsr, status: Status::Verified,
+           note: "Cohere Transcribe 2.0: speech, a waveform in and text out, not a chat model. Opens the MLX \
+                  folder (8-bit affine, its other tensors BF16), its weights used from the file's own pages on \
+                  Metal. Compared on an M5 Max with mlx-audio 0.6.13 on mlx 0.33.0, eight recordings made with \
+                  macOS voices (4.5 to 75.5 s; English, French, German, Japanese; 2 s of silence at both ends): \
+                  prompt, greedy ids, text and the places a long recording is cut are identical. For the same \
+                  forced ids the logits are off by 5.3e-3 to 7.5e-3 of their length from its BF16 run, with the \
+                  same first choice on every row, and on the one recording also run there by 1.4e-4 from its f32 \
+                  run on the processor (3.5e-7 with FERRIC_MLX_PORTABLE=1, which leaves Metal 4's tensor units \
+                  alone). No natural speech, noise or accents were tried. Always punctuated. Not done here: word \
+                  times (the alignment heads are not read), streaming, a folder that is not quantized (its reader \
+                  is unit-tested, no such model was run)" },
 ];
 
 /// Why a checkpoint cannot be served.
