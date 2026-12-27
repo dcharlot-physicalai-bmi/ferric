@@ -25,6 +25,9 @@ pub struct Made {
     /// The most of it that has to be held at once: the largest single weight, since a multiply needs all of it, or
     /// what a runtime with places for experts says is the fewest it can do with (`dtype::q4x::slots`).
     pub largest: u64,
+    /// What this way of running takes on this machine past what every runtime does, as its author measured it: neither
+    /// weights nor buffers of its own ([`driver_takes`]).
+    pub driver: u64,
 }
 
 thread_local! { static MADE: RefCell<Vec<Made>> = const { RefCell::new(Vec::new()) }; }
@@ -76,6 +79,10 @@ pub(crate) fn left_in_file(bytes: u64, at_once: u64) { with(|m| { m.filed += byt
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_an_expert(bytes: u64) { with(|m| m.filed_chosen += bytes); }
 
+/// A path whose kernels cost the driver more than others' says so while it is surveyed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn driver_takes(bytes: u64) { with(|m| m.driver += bytes); }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,10 +97,11 @@ mod tests {
             assert_eq!((working(10), working(10_000)), (10, 4096));
             left_in_file(30, 30); left_in_file(20, 20); is_an_expert(20);
             read_straight(7);
+            driver_takes(5);
             let (deep, made) = survey(|| { first_row(&w, 4); depth() });
             assert_eq!((deep, made.copied, depth()), (2, 40, 1));
         });
-        assert_eq!(made, Made { copied: 40 + 20_000 + 40_040, straight: 7, filed: 50, filed_chosen: 20, largest: 30 });
+        assert_eq!(made, Made { copied: 40 + 20_000 + 40_040, straight: 7, filed: 50, filed_chosen: 20, largest: 30, driver: 5 });
         assert!(!on());
         assert!(std::panic::catch_unwind(|| survey(|| panic!("a loader that refuses its file"))).is_err());
         assert!(!on(), "a loader's panic ends the survey too");

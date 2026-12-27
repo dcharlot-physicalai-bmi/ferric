@@ -14,7 +14,7 @@
 //!   anything is loaded, and one sentence says why and how much it would take.
 use crate::Model;
 use ferric_gguf::{GgufFile, GgufSource};
-use ferric_llama::fit::{survey, Need, LEAST_WORK, PER_TOKEN, RUNTIME};
+use ferric_llama::fit::{stays, survey, Need, LEAST_WORK, RUNTIME};
 use ferric_llama::qwen4exp::{hold_whole, Held};
 use ferric_tensor::bound::{self, margin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -96,6 +96,8 @@ struct Facts<'a> {
     d: usize,
     /// The model's context, or less where `--ctx-size` asks for less.
     wanted: usize,
+    /// Its passes work in buffers made when it was loaded, which `need` counts.
+    own_work: bool,
     state: &'a dyn Fn(usize) -> u64,
 }
 
@@ -103,7 +105,7 @@ struct Facts<'a> {
 fn decide(f: &Facts, total: u64, asked: Option<usize>, most: usize) -> Result<Plan, (String, u64)> {
     // What can be given out: `bound` leaves the rest alone.
     let n = total.saturating_sub(margin(total));
-    let fixed = f.before + f.need.copied + RUNTIME + PER_TOKEN * f.n_vocab as u64;
+    let fixed = f.before + stays(&f.need, f.n_vocab);
     // A multiply needs its whole matrix; an eighth of the room is left for what is on its way out.
     let least_weights = f.need.filed.min((f.need.largest_filed / 7 * 8).max(128 * MB));
     let shortest = f.wanted.min(SHORTEST);
@@ -123,7 +125,8 @@ fn decide(f: &Facts, total: u64, asked: Option<usize>, most: usize) -> Result<Pl
         // The total that leaves this much once its own margin is taken: a 64th of it and something fixed.
         return Err((why, (least + margin(0)).div_ceil(63) * 64));
     }
-    let work = (n / 12).clamp(WORK.0, WORK.1).min(n - least + WORK.0);
+    let pass = (n / 12).clamp(WORK.0, WORK.1).min(n - least + WORK.0);
+    let work = if f.own_work { WORK.0 } else { pass };
     let state = (n - fixed - work).saturating_sub(least_weights);
     // The longest context `seqs` sequences can all reach.
     let longest = |seqs: usize| longest(f.wanted, state / seqs as u64, f.state);
@@ -135,8 +138,8 @@ fn decide(f: &Facts, total: u64, asked: Option<usize>, most: usize) -> Result<Pl
     Ok(Plan {
         context, sequences, kept: room.saturating_sub(sequences).min(8),
         // A row's widest tensors are the feed-forward's, some twelve times the model's width, and its logits.
-        rows: ((work / 4) as usize / (4 * 12 * f.d.max(1))).clamp(32, 512),
-        logit_rows: ((work / 4) as usize / (4 * f.n_vocab.max(1))).clamp(16, 512),
+        rows: ((pass / 4) as usize / (4 * 12 * f.d.max(1))).clamp(32, 512),
+        logit_rows: ((pass / 4) as usize / (4 * f.n_vocab.max(1))).clamp(16, 512),
         held: f.need.copied + f.need.filed.min(n - fixed - work), weights: f.need.weights(), work, fixed,
     })
 }
@@ -156,7 +159,7 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
         // A vision checkpoint is loaded whole, from safetensors; what a sequence takes is known once it is.
         let bytes = crate::models::model_bytes(std::path::Path::new(path));
         let need = Need { copied: bytes, largest_copied: 0, ..Need::default() };
-        let f = Facts { need, copies: Some("a checkpoint directory is loaded whole".into()), before, n_vocab: 160_000, d: 4096, wanted: SHORTEST, state: &|_| 256 * MB };
+        let f = Facts { need, copies: Some("a checkpoint directory is loaded whole".into()), before, n_vocab: 160_000, d: 4096, wanted: SHORTEST, own_work: false, state: &|_| 256 * MB };
         let p = decide(&f, n, asked, most).map_err(refuse)?;
         begin(ctx, n, &p);
         return Ok(None);
@@ -170,12 +173,15 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
         ferric_llama::qwen35::set_file_weights("on");
         r
     };
+    let of_qwen4 = |m: &Model| if let Model::Qwen4(m) = m { Some(m.held()) } else { None };
     let trained = crate::trained_context(&g, &arch);
     let words = crate::vision::image_words(&g);
     let weigh = |model: &Model, need: Need, copies: Option<String>| -> Result<Result<Plan, (String, u64)>, String> {
         let (tower, made) = ferric_tensor::survey::survey(|| crate::vision::projector(ctx, model, &words));
         tower.map_err(|e| format!("load the projector: {e}"))?;
         Ok(decide(&Facts { need, copies, before: before + made.copied, n_vocab: model.n_vocab(), d: model.n_embd(), wanted: crate::ctx_cap(trained),
+                           // A picture tower's passes do not.
+                           own_work: made.copied == 0 && of_qwen4(model).is_some_and(|h| matches!(h, Held::Whole | Held::Experts)),
                            state: &|n| model.state_bytes(n) }, n, asked, most))
     };
     // Asked for below where it is needed; another model may have been loaded with it.
@@ -183,7 +189,6 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     hold_whole(None);
     let (mut model, mut need) = run("on")?;
     let (mut copies, mut mode) = (None, "on");
-    let of_qwen4 = |m: &Model| if let Model::Qwen4(m) = m { Some(m.held()) } else { None };
     // Qwen4's loader has decided for itself (`Qwen4Exp::choose`), and copies its experts where it must.
     if !in_place(ctx, &g) && of_qwen4(&model) != Some(Held::Experts) {
         // This machine would copy every weight it is told to read from the file, so it had better pack them.
@@ -294,8 +299,8 @@ mod tests {
     fn state(n: usize) -> u64 { 20 * MB + 50_000 * n as u64 }
     /// About Qwen4-35B-A3B: 21.6 GB of weights, nearly all of it left in the file.
     fn mixture() -> Facts<'static> {
-        Facts { need: Need { copied: 90 * MB, filed: 21 * G + G / 2, filed_experts: 19 * G, largest_filed: 520 * MB, largest_copied: 2 * MB },
-                copies: None, before: 60 * MB, n_vocab: 248_320, d: 2048, wanted: 1 << 20, state: &state }
+        Facts { need: Need { copied: 90 * MB, filed: 21 * G + G / 2, filed_experts: 19 * G, largest_filed: 520 * MB, largest_copied: 2 * MB, driver: 0 },
+                copies: None, before: 60 * MB, n_vocab: 248_320, d: 2048, wanted: 1 << 20, own_work: false, state: &state }
     }
 
     /// Whatever is decided adds up to no more than N: what is there anyway, working memory, every sequence at

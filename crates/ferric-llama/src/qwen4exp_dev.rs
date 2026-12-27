@@ -277,6 +277,10 @@ impl Dev {
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str, picked: bool) -> Result<Dev, String> {
         let dims = dims(c)?;
         let k = Kernels::new(ctx, &dims)?; // first: if the device cannot run them, nothing has been read yet
+        // Metal charges a buffer when it is first used, and its driver takes this beside what these kernels and buffers add up
+        // to: measured on an M3 Ultra, 22.95 GB with everything in memory and 4.28 with the experts as picked, theirs aside.
+        #[cfg(not(target_arch = "wasm32"))]
+        if cfg!(target_os = "macos") { ferric_tensor::survey::driver_takes(if picked { 680 << 20 } else { 340 << 20 }); }
         let mut layers = Vec::with_capacity(c.n_layer);
         // Every matrix of the blocks and the head (their vectors are too small to matter).
         let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().filter(|n| !(picked && n.ends_with("_exps"))).map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])

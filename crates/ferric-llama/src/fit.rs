@@ -28,6 +28,8 @@ pub struct Need {
     /// The largest weight left in the file, and the largest tensor read into memory at once.
     pub largest_filed: u64,
     pub largest_copied: u64,
+    /// What the driver takes for this way of running past [`RUNTIME`].
+    pub driver: u64,
 }
 impl Need {
     /// Every weight the model uses, wherever it is.
@@ -46,8 +48,10 @@ pub const PER_TOKEN: u64 = 420;
 /// The least working memory a forward pass is given.
 pub const LEAST_WORK: u64 = 64 * MB;
 
-/// What a model takes once it runs, the weights it leaves in the file aside, with sequences of `state` bytes.
-pub fn takes(need: &Need, n_vocab: usize, state: u64) -> u64 { need.copied + RUNTIME + PER_TOKEN * n_vocab as u64 + LEAST_WORK + state }
+/// What stays in memory once a model has run, sequences and the weights it leaves in the file aside.
+pub fn stays(need: &Need, n_vocab: usize) -> u64 { need.copied + RUNTIME + need.driver + PER_TOKEN * n_vocab as u64 }
+/// And while it runs, with sequences of `state` bytes.
+pub fn takes(need: &Need, n_vocab: usize, state: u64) -> u64 { stays(need, n_vocab) + LEAST_WORK + state }
 
 /// A source with a file's names, shapes and metadata and none of its weights.
 pub struct Dry<'a, G> { of: &'a G, read: Cell<u64>, largest: Cell<u64>, /** The survey it was made for. */ depth: usize }
@@ -76,7 +80,7 @@ impl<'a, G: GgufSource> Dry<'a, G> {
     /// is taken and not their sum. What went past this source is beside both.
     fn need(&self, made: Made) -> Need {
         Need { copied: self.read.get().max(made.copied) + made.straight, filed: made.filed, filed_experts: made.filed_chosen,
-               largest_filed: made.largest, largest_copied: self.largest.get() }
+               largest_filed: made.largest, largest_copied: self.largest.get(), driver: made.driver }
     }
 }
 

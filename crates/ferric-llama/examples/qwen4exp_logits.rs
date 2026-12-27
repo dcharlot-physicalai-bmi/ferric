@@ -41,9 +41,16 @@ fn main() {
     let gb = (1u64 << 30) as f64;
     if bound > 0.0 {
         ferric_tensor::filew::watch(&ctx);
-        assert!(ferric_tensor::bound::set(Some(ferric_tensor::bound::Bound { total: (bound * gb) as u64, work: 512 << 20, settled: 0 })), "this system does not say what a process takes");
+        ferric_tensor::bound::ask((bound * gb) as u64);
     }
     let g = GgufFile::open(&a[1]).expect("open");
+    if bound > 0.0 {
+        // What it settles at is counted as the server counts it.
+        let before = ferric_tensor::filew::footprint().unwrap_or(0);
+        let (m, need) = ferric_llama::fit::survey(&g, |dry| Qwen4Exp::load(&ctx, dry)).expect("load");
+        let settled = before + ferric_llama::fit::stays(&need, m.cfg.n_vocab);
+        assert!(ferric_tensor::bound::set(Some(ferric_tensor::bound::Bound { total: (bound * gb) as u64, work: 512 << 20, settled })), "this system does not say what a process takes");
+    }
     let t0 = std::time::Instant::now();
     let m = Qwen4Exp::load(&ctx, &g).expect("load");
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
