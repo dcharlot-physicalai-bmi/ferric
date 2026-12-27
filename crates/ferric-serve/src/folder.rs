@@ -37,7 +37,9 @@ pub(crate) trait FolderModel {
 
 type Load = fn(&Arc<Context>, &Path) -> Result<Box<dyn FolderModel>, String>;
 /// `model_type` of `config.json`, and what loads such a folder.
-const FAMILIES: &[(&str, Load)] = &[];
+const FAMILIES: &[(&str, Load)] = &[
+    (crate::depth::KIND, crate::depth::load),
+];
 
 /// Load `path` when it is a folder of one of [`FAMILIES`]. `Ok(None)`: it is not, and the chat server goes on.
 pub(crate) fn open(path: &str) -> Result<Option<Box<dyn FolderModel>>, String> {
@@ -54,7 +56,9 @@ pub(crate) fn open(path: &str) -> Result<Option<Box<dyn FolderModel>>, String> {
 
 fn model_type(dir: &Path) -> Option<String> {
     let c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    Some(c["model_type"].as_str()?.to_string())
+    // Depth Pro 2's settings do not name it; they are known by what only they have.
+    let unnamed = ferric_llama::depthpro2::is_family(&c).then_some(crate::depth::KIND);
+    Some(c["model_type"].as_str().or(unnamed)?.to_string())
 }
 
 /// Serve `m` on `host:port` until the process ends.

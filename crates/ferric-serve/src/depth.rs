@@ -10,12 +10,33 @@
 //! With a focal length the values are metres along the camera's view. Without one no model can know the scale, and
 //! they are inverse depth: larger is nearer, and `unit` says `relative`.
 use crate::audio::multipart;
+use crate::folder::{FolderModel, Served};
 use crate::{images, write_json};
+use ferric_core::Context;
 use ferric_llama::depthpro2::{DepthPro2, focal_px, metres};
 use ferric_tensor::image::Rgb8;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+
+/// What this reader calls such a folder.
+pub(crate) const KIND: &str = "depthpro2";
+
+pub(crate) fn load(ctx: &Arc<Context>, dir: &Path) -> Result<Box<dyn FolderModel>, String> { Ok(Box::new(DepthPro2::open(ctx, dir)?)) }
+
+impl FolderModel for DepthPro2 {
+    fn what(&self) -> &'static str { "says how far away everything in a picture is" }
+    fn answers(&self) -> &'static [(&'static str, &'static str)] {
+        &[("POST /v1/images/depth", "multipart/form-data: image, a PNG or JPEG; focal_px or focal_35mm for metres; response_format json, npy or png")]
+    }
+    fn answer(&self, at: &Served, method: &str, path: &str, body: &[u8], headers: &[(String, String)], stream: &mut TcpStream) -> bool {
+        if (method, path) != ("POST", "/v1/images/depth") { return false; }
+        depth(self, &at.name, body, headers, stream);
+        true
+    }
+}
 
 /// What a request asked for.
 struct Asked { frames: Vec<Rgb8>, focal: Option<f32>, format: String }
@@ -81,7 +102,7 @@ fn range(values: &[f32]) -> Option<[f32; 3]> {
     Some([*v.first()?, v[v.len() / 2], *v.last()?])
 }
 
-pub(crate) fn depth(model: &DepthPro2, name: &str, body: &[u8], headers: &[(String, String)], stream: &mut TcpStream) {
+fn depth(model: &DepthPro2, name: &str, body: &[u8], headers: &[(String, String)], stream: &mut TcpStream) {
     let bad = |s: &mut TcpStream, code: u16, m: &str| {
         let kind = if code == 400 { "invalid_request_error" } else { "server_error" };
         write_json(s, code, &json!({"error": {"message": m, "type": kind}}));
