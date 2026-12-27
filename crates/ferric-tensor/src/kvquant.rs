@@ -717,6 +717,7 @@ macro_rules! quant_wgsl {
 @group(0) @binding(3) var<uniform>            info:   array<vec4<u32>, 2>;
 fn rnd(x: f32) -> f32 { return sign(x) * floor(abs(x) + 0.5); }
 "#,
+            crate::dtype::f16_wgsl!(),
             $body
         )
     };
@@ -751,7 +752,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (h == 0u) { sw.x = d; } else { sw.y = d; }
     }
-    scales[w] = pack2x16float(sw);
+    scales[w] = pack_f16(sw);
 }
 "#);
 
@@ -793,7 +794,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (h == 0u) { sw.x = d; } else { sw.y = d; }
     }
-    scales[w] = pack2x16float(sw);
+    scales[w] = pack_f16(sw);
 }
 "#);
 
@@ -832,7 +833,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             codes[b * 4u + k] = word;
         }
-        scales[b] = pack2x16float(vec2<f32>(d, mn));
+        scales[b] = pack_f16(vec2<f32>(d, mn));
     }
 }
 "#);
@@ -951,7 +952,7 @@ pub mod reference {
 
     use super::{KvqFmt, QK};
 
-    /// f32 → IEEE binary16 bits, round-to-nearest-even. Matches WGSL `pack2x16float`.
+    /// f32 → IEEE binary16 bits, round-to-nearest-even, as the kernels do ([`crate::dtype::f16_wgsl`]).
     ///
     /// Written out rather than pulled from `half`, which this crate only depends on for macOS
     /// targets; the tests below check this against `half` exhaustively over the f16 grid.
@@ -1847,6 +1848,26 @@ mod tests {
         }
     }
 
+    /// Every place a rounding can go: each f16 but the last, a bit above and below it, halfway to the next and a bit around that.
+    #[test]
+    fn the_device_rounds_to_the_nearest_f16() {
+        let Some(ctx) = ctx() else { return };
+        let up = |h: u16| f32::from_bits(match h >> 10 { 0 => (f32::from(h) * 2f32.powi(-24)).to_bits(), e => (u32::from(e) + 112) << 23 | u32::from(h & 0x3ff) << 13 });
+        let mut x = Vec::new();
+        for h in 0..0x7bffu16 {
+            let (a, b) = (up(h), up(h + 1));
+            let mid = a + (b - a) / 2.0;
+            for v in [a, mid, f32::from_bits(mid.to_bits() + 1), f32::from_bits(mid.to_bits() - 1), -mid, -a] { x.push(v); }
+        }
+        x.extend([65519.0, 65520.0, 1e9, -1e9]);
+        let half = Tensor::from_vec(&ctx, &x, &[x.len()]).to_half(crate::dtype::DType::F16);
+        let got = pollster::block_on(half.dequant().to_vec());
+        for (v, g) in x.iter().zip(&got) {
+            let want = reference::f32_to_f16_bits(*v);
+            assert_eq!(reference::f32_to_f16_bits(*g), want, "{v:e} became {g:e}");
+        }
+    }
+
     /// The decode case: append one row at a time and require the result to be identical, word for
     /// word, to quantizing the whole slab at once.
     ///
@@ -2065,7 +2086,10 @@ mod tests {
                     inc.append(&ctx, &row);
                 }
                 let got = pollster::block_on(inc.dequantize(&ctx).to_vec());
-                let want = reference::roundtrip(&x, rows, width, fmt);
+                // The same rows put in at once, with no growth, on the same device: a division may be a bit off there
+                // (WGSL allows 2.5 ULP), which has nothing to do with what is asked here.
+                let whole = QKvCache::from_tensor(&ctx, &Tensor::from_vec(&ctx, &x, &[rows, width]), fmt);
+                let want = pollster::block_on(whole.dequantize(&ctx).to_vec());
                 assert_eq!(got.len(), want.len());
                 let bad = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits());
                 if let Some(i) = bad {

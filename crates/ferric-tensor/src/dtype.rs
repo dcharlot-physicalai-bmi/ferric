@@ -5895,7 +5895,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-const QUANTIZE_WGSL: &str = r#"
+/// f32 to the bits of the nearest f16, ties to even, and two of them in a word. WGSL leaves the rounding of its own
+/// `pack2x16float` open, and AMD's cuts: the last bit of a scale was then another one there than everywhere else.
+macro_rules! f16_wgsl { () => { r#"
+fn f16_bits(x: f32) -> u32 {
+    let b = bitcast<u32>(x); let sign = (b >> 16u) & 0x8000u; let a = b & 0x7fffffffu;
+    if (a >= 0x7f800000u) { return sign | 0x7c00u | select(0u, 0x200u, a > 0x7f800000u); }
+    if (a >= 0x38800000u) { return sign | min(((a + 0xfffu + ((a >> 13u) & 1u)) >> 13u) - 0x1c000u, 0x7c00u); }
+    let e = a >> 23u;
+    if (e < 102u) { return sign; }
+    let m = (a & 0x7fffffu) | 0x800000u; let s = 126u - e;
+    let r = m >> s; let rem = m & ((1u << s) - 1u); let half = 1u << (s - 1u);
+    return sign | (r + select(0u, 1u, rem > half || (rem == half && (r & 1u) == 1u)));
+}
+fn pack_f16(v: vec2<f32>) -> u32 { return f16_bits(v.x) | (f16_bits(v.y) << 16u); }
+"# } }
+pub(crate) use f16_wgsl;
+
+const QUANTIZE_WGSL: &str = concat!(f16_wgsl!(), r#"
 @group(0) @binding(0) var<storage,read>        inp: array<f32>;
 @group(0) @binding(1) var<storage,read_write>  out: array<u32>; // packed 2x16
 @group(0) @binding(2) var<storage,read>        info: array<u32>; // n, kind, row_stride
@@ -5915,12 +5932,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var x1 = 0.0;
     if (i1 < n) { x1 = inp[i1]; }
     if (kind == 0u) {
-        out[w] = pack2x16float(vec2<f32>(x0, x1));
+        out[w] = pack_f16(vec2<f32>(x0, x1));
     } else {
         out[w] = bf16_rne(x0) | (bf16_rne(x1) << 16u);
     }
 }
-"#;
+"#);
 
 /// **Every format the loader can READ must be explicitly classified as packed or deliberately dense.**
 ///
