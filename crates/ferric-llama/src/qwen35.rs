@@ -1509,6 +1509,15 @@ impl Qwen35 {
     /// re-running the whole prefix, because both the attention K/V and the gated-delta-net
     /// recurrence resume exactly where they left off.
     pub fn forward_cached(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        ferric_tensor::pass(&self.ctx, || self.forward_cached_in_pass(tokens, cache, n))
+    }
+    /// Logits `[1, n_vocab]` of the last of `tokens`, the only row a generation step reads. On Metal every row goes through the
+    /// head as it always did there: how many rows a multiply has chooses its kernel, and so its last bits.
+    pub fn forward_cached_last(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        if tokens.len() > 1 && !ferric_tensor::as_measured_on_metal(&self.ctx) { return self.forward_spec_k(tokens, cache, n, 1).0; }
+        self.forward_cached(tokens, cache, n).narrow(0, tokens.len() - 1, 1).contiguous()
+    }
+    fn forward_cached_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
         // Batch each layer's ~10 dispatches into one submission — cutting ~640 submits/token to
         // ~70 and removing most of the per-op encoder+submit overhead (measured ~38 ms/token).
         // Batching is *per layer*, not whole-forward: one command buffer must retain every bind
@@ -1576,6 +1585,9 @@ impl Qwen35 {
     /// The pre-lm-head hidden state `x` [T, n_embd] (before the final norm) — for head-stage debugging
     /// and, later, embedding-style pooling. Same layer loop as `forward_cached`, no head.
     pub fn forward_hidden_cached(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        ferric_tensor::pass(&self.ctx, || self.forward_hidden_in_pass(tokens, cache, n))
+    }
+    fn forward_hidden_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
         use ferric_tensor::batch;
         let mut x = self.embed(tokens);
         let pos = cache.pos;
@@ -1612,6 +1624,9 @@ impl Qwen35 {
     /// last k+1 rows (one truth-check per draft + the trailing continuation). Rows are the LAST `keep`,
     /// so row 0 of the returned logits is absolute position `T - min(T, keep)`.
     pub fn forward_spec_k(&self, tokens: &[u32], cache: &mut Cache, n: usize, keep: usize) -> (Tensor, Tensor) {
+        ferric_tensor::pass(&self.ctx, || self.forward_spec_k_in_pass(tokens, cache, n, keep))
+    }
+    fn forward_spec_k_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize, keep: usize) -> (Tensor, Tensor) {
         use ferric_tensor::{batch, prof};
         let mut x = self.embed(tokens);
         prof(&self.ctx, "embed");
@@ -2031,16 +2046,18 @@ impl Qwen35 {
         assert!(self.batching_supported(), "forward_batch is not solo-equivalent on this model");
         assert_eq!(tokens.len(), caches.len(), "one token per sequence");
         assert!(!tokens.is_empty(), "forward_batch needs at least one sequence");
-        let mut x = self.embed(tokens);
-        for (il, l) in self.layers.iter().enumerate() {
-            x = self.apply_layer_batch(&x, l, caches, il);
-        }
-        // AFTER the layers: `attn_batch`/`lag_attn_batch` read `c.pos` as this token's own absolute
-        // position. Bumping first would rope every row one step into the future.
-        for c in caches.iter_mut() { c.pos += 1; }
-        #[cfg(not(target_arch = "wasm32"))]
-        ferric_tensor::filew::tick(tokens.len());
-        batch(&self.ctx, || self.lm_head.mm(&x.rmsnorm(&self.out_norm, self.cfg.eps)))
+        ferric_tensor::pass(&self.ctx, || {
+            let mut x = self.embed(tokens);
+            for (il, l) in self.layers.iter().enumerate() {
+                x = self.apply_layer_batch(&x, l, caches, il);
+            }
+            // AFTER the layers: `attn_batch`/`lag_attn_batch` read `c.pos` as this token's own absolute
+            // position. Bumping first would rope every row one step into the future.
+            for c in caches.iter_mut() { c.pos += 1; }
+            #[cfg(not(target_arch = "wasm32"))]
+            ferric_tensor::filew::tick(tokens.len());
+            batch(&self.ctx, || self.lm_head.mm(&x.rmsnorm(&self.out_norm, self.cfg.eps)))
+        })
     }
 }
 

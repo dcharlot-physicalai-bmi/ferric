@@ -48,6 +48,7 @@ for a run whose output must match another fabric bit-for-bit.
 | flag | effect |
 |---|---|
 | `FERRIC_GPUPROF` | `1` asks for the device's timestamp queries, for `ferric_tensor::gpu_prof_start` (used by `qwen4exp_speed --kernels` and `q4x_bench`): every dispatch gets a pass and a read of its own while measuring, so time a run without it. Output unchanged. |
+| `FERRIC_MATMUL=each` | Off Metal, every format's own multiply, attention, norm and delta-net kernels instead of the shared ones (`q4x::shard`, `attn.rs`, `lanes.rs`): for comparing the two. The same sums within a few parts in 10⁷. |
 | `FERRIC_SUBMIT_MS` | Budget for one submission, in milliseconds at a slow device's rate: 100 by default outside Metal, 0 turns the bounding off. Output is bit-identical whatever it is. ⛔ Do not turn it off on AMD: amdgpu on Linux 7.0 resets the GPU under a submission of more than 2,000 ms, and without the bounding a LM head over every row of a prompt is one (Ternary-Bonsai-2.5-27B at about 30 tokens beside another job, Qwen3.8-27B at 3). `examples/submit_times.rs` (ferric-llama) measures it safely. |
 
 ## B — Measured negatives (documented dead ends — do not enable)
