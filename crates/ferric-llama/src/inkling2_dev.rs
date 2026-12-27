@@ -17,7 +17,7 @@ use super::{prof_add, Cache, Cfg, Inkling2, Layer, LoopLayer, Routes, P_ENCODE, 
 use ferric_core::Context;
 use ferric_tensor::dtype::ink2::{self, BindGroup, Buffer, Dims, Kernels, Mix, Q8Mul, SlabRef, Step, FULL, NONE, WINDOW};
 use ferric_tensor::dtype::Nvfp4Weights;
-use ferric_tensor::{Q5_KWeights, Q8_0Weights, QMatrix, Tensor};
+use ferric_tensor::{Iq4NlWeights, Iq4XsWeights, Q5_KWeights, Q8_0Weights, QMatrix, Tensor};
 use std::sync::{Arc, Mutex};
 
 /// The most rows one pass carries. The window layers' K/V rows must hold a window and one pass.
@@ -38,9 +38,14 @@ struct Experts {
     /// `[n_expert]`, the gate|up scale. The down scale is folded into the routing weights.
     scale: Buffer,
 }
-enum Slab { Nvfp4(Nvfp4Weights), Q5K(Q5_KWeights), Q8(Q8_0Weights) }
+enum Slab { Nvfp4(Nvfp4Weights), Q5K(Q5_KWeights), Q8(Q8_0Weights), Iq4Nl(Iq4NlWeights), Iq4Xs(Iq4XsWeights) }
 impl Slab {
-    fn as_ref(&self) -> SlabRef<'_> { match self { Slab::Nvfp4(w) => SlabRef::Nvfp4(w), Slab::Q5K(w) => SlabRef::Q5K(w), Slab::Q8(w) => SlabRef::Q8(w) } }
+    fn as_ref(&self) -> SlabRef<'_> {
+        match self {
+            Slab::Nvfp4(w) => SlabRef::Nvfp4(w), Slab::Q5K(w) => SlabRef::Q5K(w), Slab::Q8(w) => SlabRef::Q8(w),
+            Slab::Iq4Nl(w) => SlabRef::Iq4Nl(w), Slab::Iq4Xs(w) => SlabRef::Iq4Xs(w),
+        }
+    }
 }
 
 impl Experts {
@@ -50,18 +55,21 @@ impl Experts {
     fn build(ctx: &Arc<Context>, gate_up: &[u8], gate_up_ty: u32, down: &[u8], down_ty: u32, scale: &[f32],
              (n_expert, ff, d): (usize, usize, usize)) -> Option<Experts> {
         // (bytes per block, bytes of it in the largest device buffer)
-        let codes = |ty: u32| match ty { 40 => Some((36, 32)), 13 => Some((176, 160)), 8 => Some((34, 32)), _ => None };
+        let codes = |ty: u32| match ty { 40 => Some((36, 32)), 13 => Some((176, 160)), 8 => Some((34, 32)), 20 => Some((18, 16)), 23 => Some((136, 128)), _ => None };
         let fits = |raw: &[u8], ty: u32| codes(ty).is_some_and(|(blk, big)| ((raw.len() / blk * big) as u64) < ctx.max_binding);
         if !fits(gate_up, gate_up_ty) || !fits(down, down_ty) { return None; }
         let gate_up = match gate_up_ty {
             40 => Slab::Nvfp4(Nvfp4Weights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
             13 if d.is_multiple_of(256) => Slab::Q5K(Q5_KWeights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
             8 => Slab::Q8(Q8_0Weights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
+            20 => Slab::Iq4Nl(Iq4NlWeights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
+            23 if d.is_multiple_of(256) => Slab::Iq4Xs(Iq4XsWeights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
             _ => return None,
         };
         let down = match down_ty {
             40 => Slab::Nvfp4(Nvfp4Weights::from_bytes(ctx, down, n_expert * d, ff)),
             8 => Slab::Q8(Q8_0Weights::from_bytes(ctx, down, n_expert * d, ff)),
+            20 => Slab::Iq4Nl(Iq4NlWeights::from_bytes(ctx, down, n_expert * d, ff)),
             _ => return None,
         };
         Some(Experts { gate_up, down, scale: ink2::weights(ctx, scale) })

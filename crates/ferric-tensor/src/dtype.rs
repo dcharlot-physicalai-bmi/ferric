@@ -4579,6 +4579,7 @@ impl Iq4XsWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Iq4XsWeights {
         assert_eq!(cols % 256, 0, "IQ4_XS cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 136, "unexpected IQ4_XS byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 32];
         let mut aux: Vec<u32> = vec![0; nblk * 3];
@@ -4594,7 +4595,7 @@ impl Iq4XsWeights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Iq4XsWeights { ctx: ctx.clone(), codes: mk("iq4xs.codes", &codes), aux: mk("iq4xs.aux", &aux), rows, cols }
+        Iq4XsWeights { ctx: ctx.clone(), codes: mk("iq4xs.codes", &codes), aux: mk("iq4xs.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 136 }
 }
@@ -4660,6 +4661,7 @@ impl Iq4NlWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Iq4NlWeights {
         assert_eq!(cols % 32, 0, "IQ4_NL cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 18, "unexpected IQ4_NL byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 4];
         let mut aux: Vec<u32> = vec![0; nblk];
@@ -4674,7 +4676,7 @@ impl Iq4NlWeights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Iq4NlWeights { ctx: ctx.clone(), codes: mk("iq4nl.codes", &codes), aux: mk("iq4nl.aux", &aux), rows, cols }
+        Iq4NlWeights { ctx: ctx.clone(), codes: mk("iq4nl.codes", &codes), aux: mk("iq4nl.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 18 }
 }

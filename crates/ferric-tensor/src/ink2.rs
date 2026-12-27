@@ -17,7 +17,7 @@
 //!   6 ms to read. So a row is split over lanes of a workgroup, a few steps each, and summed at the end.
 //! - `vec4` storage throughout: every width (`d`, the head width, the bias width, the gate rank) must
 //!   be a multiple of 4 ([`Dims::check`]).
-use super::{Q5_KWeights, Q8_0Weights, Nvfp4Weights, QMatrix, QShard, Q4_K_HELPERS, Q5_K_INNER};
+use super::{Iq4NlWeights, Iq4XsWeights, Q5_KWeights, Q8_0Weights, Nvfp4Weights, QMatrix, QShard, Q4_K_HELPERS, Q5_K_INNER};
 use ferric_core::Context;
 use wgpu::util::DeviceExt;
 pub use wgpu::{BindGroup, Buffer};
@@ -259,6 +259,9 @@ pub struct Kernels {
     pub situ_q8: Kernel,
     pub down_nvfp4: Kernel,
     pub down_q8: Kernel,
+    pub situ_iq4nl: Kernel,
+    pub situ_iq4xs: Kernel,
+    pub down_iq4nl: Kernel,
     /// The same experts for many rows at once: rows gathered by expert, a weight read once for 8 of them.
     pub group: Kernel,
     pub situ_grouped: Kernel,
@@ -337,6 +340,8 @@ impl Kernels {
         let nvfp4 = ("vec4<f32>", format!("{NVFP4_VEC}{ROWDOT_NVFP4}"), 64usize);
         let q8 = ("vec4<f32>", ROWDOT_Q8.to_string(), 32);
         let q5k = ("vec4<f32>", format!("{Q4_K_HELPERS}{}", ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER)), 256);
+        let iq4nl = ("vec4<f32>", format!("{IQ4_VEC}{ROWDOT_IQ4_NL}"), 32);
+        let iq4xs = ("vec4<f32>", format!("{IQ4_VEC}{ROWDOT_IQ4_XS}"), 256);
         let situ = |(x, dot, blk): &(&str, String, usize)| {
             let parts = split(c.d / blk, SITU_LANES);
             format!("{h}{}", SITU_WGSL.replace("__XTYPE__", x).replace("__ROWDOT__", dot).replace("__BETA__", &f(c.situ_beta))
@@ -363,6 +368,7 @@ impl Kernels {
             ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, SITU_LANES)), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, DOWN_LANES)),
             ("ink2.sum", format!("{h}{SUM_WGSL}")),
             ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.situ_q8", situ(&q8)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
+            ("ink2.situ_iq4nl", situ(&iq4nl)), ("ink2.situ_iq4xs", situ(&iq4xs)), ("ink2.down_iq4nl", down(&iq4nl)),
             ("ink2.cap", format!("{ACCURATE_WGSL}{CAP_WGSL}").replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
     }
@@ -381,6 +387,7 @@ impl Kernels {
             kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], att_join: [k("ink2.join_w"), k("ink2.join_f")], pick: k("ink2.pick"),
             situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"), situ_q8: k("ink2.situ_q8"),
             down_nvfp4: k("ink2.down_nvfp4"), down_q8: k("ink2.down_q8"),
+            situ_iq4nl: k("ink2.situ_iq4nl"), situ_iq4xs: k("ink2.situ_iq4xs"), down_iq4nl: k("ink2.down_iq4nl"),
             group: k("ink2.group"), situ_grouped: k("ink2.situ_grouped"), down_grouped: k("ink2.down_grouped"), sum: k("ink2.sum"),
             q8: Default::default(), k_cap: k("ink2.cap"),
         })
@@ -432,6 +439,8 @@ impl Kernels {
             SlabRef::Nvfp4(w) => (SlabKernel::SituNvfp4, &w.codes, &w.aux),
             SlabRef::Q5K(w) => (SlabKernel::SituQ5K, &w.codes, &w.aux),
             SlabRef::Q8(w) => (SlabKernel::SituQ8, &w.codes, &w.scales),
+            SlabRef::Iq4Nl(w) => (SlabKernel::SituIq4Nl, &w.codes, &w.aux),
+            SlabRef::Iq4Xs(w) => (SlabKernel::SituIq4Xs, &w.codes, &w.aux),
         };
         Slab { bg: self.slab(form).bind(ctx, &[x, a, b, out, selw, scale]), form }
     }
@@ -440,7 +449,8 @@ impl Kernels {
         let (form, a, b) = match w {
             SlabRef::Nvfp4(w) => (SlabKernel::DownNvfp4, &w.codes, &w.aux),
             SlabRef::Q8(w) => (SlabKernel::DownQ8, &w.codes, &w.scales),
-            SlabRef::Q5K(_) => unreachable!("no down kernel for Q5_K slabs"),
+            SlabRef::Iq4Nl(w) => (SlabKernel::DownIq4Nl, &w.codes, &w.aux),
+            SlabRef::Q5K(_) | SlabRef::Iq4Xs(_) => unreachable!("no down kernel for slabs of 256 values a block"),
         };
         Slab { bg: self.slab(form).bind(ctx, &[act, a, b, out, selw]), form }
     }
@@ -448,6 +458,7 @@ impl Kernels {
         match form {
             SlabKernel::SituNvfp4 => &self.situ_nvfp4, SlabKernel::SituQ5K => &self.situ_q5k, SlabKernel::SituQ8 => &self.situ_q8,
             SlabKernel::DownNvfp4 => &self.down_nvfp4, SlabKernel::DownQ8 => &self.down_q8,
+            SlabKernel::SituIq4Nl => &self.situ_iq4nl, SlabKernel::SituIq4Xs => &self.situ_iq4xs, SlabKernel::DownIq4Nl => &self.down_iq4nl,
         }
     }
     /// Run a bound slab over `t` rows.
@@ -455,9 +466,9 @@ impl Kernels {
         let c = &self.dims;
         let g = match s.form {
             SlabKernel::SituNvfp4 => (c.ff.div_ceil(64 / split(c.d / 64, SITU_LANES)), c.n_used, t),
-            SlabKernel::SituQ5K => (c.ff.div_ceil(64 / split(c.d / 256, SITU_LANES)), c.n_used, t),
-            SlabKernel::SituQ8 => (c.ff.div_ceil(64 / split(c.d / 32, SITU_LANES)), c.n_used, t),
-            SlabKernel::DownNvfp4 | SlabKernel::DownQ8 => (c.d, t, 1),
+            SlabKernel::SituQ5K | SlabKernel::SituIq4Xs => (c.ff.div_ceil(64 / split(c.d / 256, SITU_LANES)), c.n_used, t),
+            SlabKernel::SituQ8 | SlabKernel::SituIq4Nl => (c.ff.div_ceil(64 / split(c.d / 32, SITU_LANES)), c.n_used, t),
+            SlabKernel::DownNvfp4 | SlabKernel::DownQ8 | SlabKernel::DownIq4Nl => (c.d, t, 1),
         };
         self.slab(s.form).go(ctx, &s.bg, g);
     }
@@ -465,10 +476,10 @@ impl Kernels {
 
 /// An expert slab in one of the block formats the slab kernels read.
 #[derive(Clone, Copy)]
-pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights) }
+pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights), Iq4Nl(&'a Iq4NlWeights), Iq4Xs(&'a Iq4XsWeights) }
 
 #[derive(Clone, Copy)]
-enum SlabKernel { SituNvfp4, SituQ5K, SituQ8, DownNvfp4, DownQ8 }
+enum SlabKernel { SituNvfp4, SituQ5K, SituQ8, SituIq4Nl, SituIq4Xs, DownNvfp4, DownQ8, DownIq4Nl }
 /// A bound expert slab.
 pub struct Slab { form: SlabKernel, bg: BindGroup }
 
@@ -481,6 +492,8 @@ pub struct Slab { form: SlabKernel, bg: BindGroup }
 //   NVFP4   nine words: a block's four scales in the first, its codes in the other eight
 //   Q5_K    44 words: scale and offset, three of sub-block scales, eight of high bits, 32 of codes
 //   Q8_0    34 bytes: a 16-bit scale, then the codes, so every other block is two bytes off the word grid
+//   IQ4_NL  18 bytes, the same way
+//   IQ4_XS  34 words: scale and the sub-blocks' high bits in the first, their low bits in the second, 32 of codes
 //
 // What it costs is that the choice has to come back to the host before the spans it names can be bound.
 
@@ -490,7 +503,12 @@ fn swap(s: &str, from: &str, to: &str) -> String {
     s.replace(from, to)
 }
 
-/// `row_dot` over an expert's span: `w` is its binding, `at` where it starts (a word; for Q8_0 a byte), `i` a suffix.
+/// `word_{i}`: the word at byte `p` of binding `w`, `p` even.
+fn word_fn(w: &str, i: usize) -> String {
+    format!("fn word_{i}(p: u32) -> u32 {{ let o = p >> 2u; if ((p & 3u) == 0u) {{ return {w}[o]; }} return ({w}[o] >> 16u) | ({w}[o + 1u] << 16u); }}")
+}
+
+/// `row_dot` over an expert's span: `w` is its binding, `at` where it starts (a word; for [`by_byte`] a byte), `i` a suffix.
 fn row_dot_in_file(form: u32, w: &str, at: &str, i: usize) -> String {
     let s = match form {
         40 => {
@@ -507,7 +525,17 @@ fn row_dot_in_file(form: u32, w: &str, at: &str, i: usize) -> String {
             let s = swap(ROWDOT_Q8, "let sw = unpack2x16float(aux[bi >> 1u]);", &format!("let bb = {at} + bi * 34u;"));
             let s = swap(&s, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", &format!("let d = unpack2x16float(({w}[bb >> 2u] >> (8u * (bb & 3u))) & 0xffffu).x;"));
             let s = swap(&s, "codes[bi * 8u + w]", &format!("word_{i}(bb + 2u + 4u * w)"));
-            format!("fn word_{i}(p: u32) -> u32 {{ let o = p >> 2u; if ((p & 3u) == 0u) {{ return {w}[o]; }} return ({w}[o] >> 16u) | ({w}[o + 1u] << 16u); }}{s}")
+            format!("{}{s}", word_fn(w, i))
+        }
+        20 => {
+            let s = swap(ROWDOT_IQ4_NL, "let d = unpack2x16float(aux[bi]).x;",
+                         &format!("let bb = {at} + bi * 18u; let d = unpack2x16float(({w}[bb >> 2u] >> (8u * (bb & 3u))) & 0xffffu).x;"));
+            format!("{}{}", word_fn(w, i), swap(&s, "codes[bi * 4u + w]", &format!("word_{i}(bb + 2u + 4u * w)")))
+        }
+        23 => {
+            let s = swap(ROWDOT_IQ4_XS, "let d = unpack2x16float(aux[bi * 3u]).x; let high = aux[bi * 3u + 1u]; let low = aux[bi * 3u + 2u];",
+                         &format!("let bb = {at} + bi * 34u; let d = unpack2x16float({w}[bb]).x; let high = {w}[bb] >> 16u; let low = {w}[bb + 1u];"));
+            swap(&s, "codes[bi * 32u + sb * 4u + w]", &format!("{w}[bb + 2u + sb * 4u + w]"))
         }
         t => unreachable!("no expert kernel for ggml type {t}"),
     };
@@ -515,7 +543,16 @@ fn row_dot_in_file(form: u32, w: &str, at: &str, i: usize) -> String {
 }
 
 /// The forms a layer's experts may have in the file: ggml types of gate|up and down.
-pub const FILE_FORMS: [(u32, u32); 3] = [(40, 40), (13, 8), (8, 8)];
+pub const FILE_FORMS: [(u32, u32); 5] = [(40, 40), (13, 8), (8, 8), (20, 20), (23, 20)];
+/// The values in a block of each.
+const FILE_BLOCKS: [(usize, usize); FILE_FORMS.len()] = [(64, 64), (256, 32), (32, 32), (32, 32), (256, 32)];
+/// Which of [`FILE_FORMS`] the experts of a layer are in, their rows whole blocks.
+pub fn file_form(up: (u32, usize), down: (u32, usize)) -> Option<usize> {
+    let at = FILE_FORMS.iter().position(|f| *f == (up.0, down.0))?;
+    (up.1.is_multiple_of(FILE_BLOCKS[at].0) && down.1.is_multiple_of(FILE_BLOCKS[at].1)).then_some(at)
+}
+/// Blocks that are not whole words, so that a span is indexed by the byte.
+fn by_byte(form: u32) -> bool { matches!(form, 8 | 20) }
 
 /// The kernels for experts in the file. `row`: a row's K experts in one dispatch, as the slab kernels run
 /// them, each expert's span a binding; one pair for each of [`FILE_FORMS`] in use. `tiled`: one NVFP4 expert
@@ -528,10 +565,10 @@ pub type ExpertSpans = [(std::sync::Arc<Buffer>, u32); 2];
 impl FileKernels {
     /// Lanes a gate|up and a down row are split over: the slab kernels' choice, which decides the order of a sum.
     fn parts(c: &Dims, form: usize) -> (usize, usize) {
-        let (up, down) = [(64, 64), (256, 32), (32, 32)][form];
+        let (up, down) = FILE_BLOCKS[form];
         (split(c.d / up, SITU_LANES), split(c.ff / down, DOWN_LANES).min(256 / c.n_used))
     }
-    fn header(c: &Dims) -> String { format!("{}{NVFP4_VEC}", Kernels::header(c)) }
+    fn header(c: &Dims) -> String { format!("{}{NVFP4_VEC}{IQ4_VEC}", Kernels::header(c)) }
     fn finish(c: &Dims, src: &str, parts: usize) -> String {
         src.replace("__PARTS__", &parts.to_string()).replace("__BETA__", &f(c.situ_beta)).replace("__LB__", &f(c.situ_linear_beta))
     }
@@ -557,7 +594,8 @@ impl FileKernels {
         let down = swap(&s, "wg.y", "F[2].x").replace("__XTYPE__", "vec4<f32>").replace("__ROWDOT__", &dots(down_ty, 4))
             .replace("__LANES__", &(down_parts * c.n_used).to_string());
         let h = Self::header(c);
-        let labels = [["ink2.situ_file_nvfp4", "ink2.down_file_nvfp4"], ["ink2.situ_file_q5k", "ink2.down_file_q8"], ["ink2.situ_file_q8", "ink2.down_file_q8"]][form];
+        let labels = [["ink2.situ_file_nvfp4", "ink2.down_file_nvfp4"], ["ink2.situ_file_q5k", "ink2.down_file_q8"], ["ink2.situ_file_q8", "ink2.down_file_q8"],
+                      ["ink2.situ_file_iq4nl", "ink2.down_file_iq4nl"], ["ink2.situ_file_iq4xs", "ink2.down_file_iq4nl"]][form];
         [(labels[0], Self::finish(c, &format!("{h}{situ}"), situ_parts)), (labels[1], Self::finish(c, &format!("{h}{down}"), down_parts))]
     }
     /// One NVFP4 expert: `F` is its span's first word and its first tile.
@@ -589,7 +627,7 @@ impl FileKernels {
         let (situ, down) = self.row[form].as_ref().expect("made for the forms the model has");
         for (part, u) in at.iter().enumerate() {
             let mut first = [0u32; 12];
-            let bytes = [FILE_FORMS[form].0, FILE_FORMS[form].1][part] == 8;
+            let bytes = by_byte([FILE_FORMS[form].0, FILE_FORMS[form].1][part]);
             for (w, e) in first.iter_mut().zip(experts) { *w = if bytes { e[part].1 } else { e[part].1 / 4 }; }
             first[8] = row as u32;
             set_uniform(ctx, u, &first);
@@ -1496,6 +1534,45 @@ fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
 }
 "#;
 
+/// The sixteen values a code of IQ4_NL and IQ4_XS may stand for, looked up for the four codes in the low halves of a
+/// word's bytes.
+const IQ4_VEC: &str = r#"
+const KV4 = array<f32, 16>(-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+fn kv4(n: u32) -> vec4<f32> { return vec4<f32>(KV4[n & 15u], KV4[(n >> 8u) & 15u], KV4[(n >> 16u) & 15u], KV4[(n >> 24u) & 15u]); }
+"#;
+const ROWDOT_IQ4_NL: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
+    let nblk = in_dim / 32u;
+    var acc = 0.0;
+    for (var blk = first; blk < nblk; blk = blk + step) {
+        let bi = row * nblk + blk;
+        let d = unpack2x16float(aux[bi]).x;
+        let xb = (r * in_dim + blk * 32u) >> 2u;
+        var s = 0.0;
+        for (var w = 0u; w < 4u; w = w + 1u) { let c = codes[bi * 4u + w]; s = s + dot(x[xb + w], kv4(c)) + dot(x[xb + w + 4u], kv4(c >> 4u)); }
+        acc = acc + d * s;
+    }
+    return acc;
+}
+"#;
+const ROWDOT_IQ4_XS: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32, first: u32, step: u32) -> f32 {
+    let nblk = in_dim / 256u;
+    var acc = 0.0;
+    for (var blk = first; blk < nblk; blk = blk + step) {
+        let bi = row * nblk + blk;
+        let d = unpack2x16float(aux[bi * 3u]).x; let high = aux[bi * 3u + 1u]; let low = aux[bi * 3u + 2u];
+        for (var sb = 0u; sb < 8u; sb = sb + 1u) {
+            let xb = ((r * in_dim + blk * 256u) >> 2u) + sb * 8u;
+            var s = 0.0;
+            for (var w = 0u; w < 4u; w = w + 1u) { let c = codes[bi * 32u + sb * 4u + w]; s = s + dot(x[xb + w], kv4(c)) + dot(x[xb + w + 4u], kv4(c >> 4u)); }
+            acc = acc + d * f32(i32(((low >> (4u * sb)) & 15u) | (((high >> (2u * sb)) & 3u) << 4u)) - 32) * s;
+        }
+    }
+    return acc;
+}
+"#;
+
 /// Rows of x one thread of the Q8_0 multiply serves: a weight is read once for that many.
 const Q8_RB: usize = 8;
 
@@ -1634,6 +1711,83 @@ mod tests {
         assert!(worst[0] <= 1.5 && worst[1] <= 2.5 && worst[2] <= 2.5, "{worst:?}");
     }
 
+    /// Experts in IQ4_NL and IQ4_XS against their weights multiplied out here, from slabs and from a file's bytes, which
+    /// must give the slabs' bits.
+    #[test]
+    fn iq4_experts_are_the_weights_they_say() {
+        let Ok(ctx) = pollster::block_on(Context::new()) else {
+            eprintln!("SKIPPED iq4_experts_are_the_weights_they_say: no GPU. NOTHING was checked.");
+            return;
+        };
+        let ctx = std::sync::Arc::new(ctx);
+        let (d, ff, ne, k) = (256usize, 64usize, 4usize, 2usize);
+        let c = Dims { d, ff, n_expert: ne, n_used: k, ..mini() };
+        let kv: Vec<f64> = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113].map(f64::from).to_vec();
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        // Blocks and what they stand for: `n` weights, a scale of 2^-10 or 2^-11, and in IQ4_XS eight of six bits below it.
+        let mut nl = |n: usize| {
+            let (mut raw, mut w) = (Vec::new(), vec![0f64; n]);
+            for b in w.chunks_exact_mut(32) {
+                let e = 10 + (rnd() & 1) as i32;
+                raw.extend((((15 - e) as u16) << 10).to_le_bytes());
+                for j in 0..16 { let q = (rnd() >> 11) as u8; raw.push(q); b[j] = 2f64.powi(-e) * kv[(q & 15) as usize]; b[j + 16] = 2f64.powi(-e) * kv[(q >> 4) as usize]; }
+            }
+            (raw, w)
+        };
+        let (up_nl, up_nl_w) = nl(ne * 2 * ff * d);
+        let (down, down_w) = nl(ne * d * ff);
+        let (mut up_xs, mut up_xs_w) = (Vec::new(), vec![0f64; ne * 2 * ff * d]);
+        for b in up_xs_w.chunks_exact_mut(256) {
+            let six: Vec<u32> = (0..8).map(|_| (rnd() >> 9) & 63).collect();
+            up_xs.extend((3u16 << 10).to_le_bytes()); // 2^-12
+            up_xs.extend((six.iter().enumerate().fold(0u32, |a, (i, s)| a | (s >> 4) << (2 * i)) as u16).to_le_bytes());
+            up_xs.extend(six.iter().enumerate().fold(0u32, |a, (i, s)| a | (s & 15) << (4 * i)).to_le_bytes());
+            for (sub, s) in b.chunks_exact_mut(32).zip(&six) {
+                let dl = 2f64.powi(-12) * (f64::from(*s) - 32.0);
+                for j in 0..16 { let q = (rnd() >> 11) as u8; up_xs.push(q); sub[j] = dl * kv[(q & 15) as usize]; sub[j + 16] = dl * kv[(q >> 4) as usize]; }
+            }
+        }
+        let x: Vec<f32> = (0..d).map(|i| (i as f32 * 0.7).sin() * 3.0).collect();
+        let (sel, scale) = ([0.75f32, 0.25, 3.0, 1.0], [1.0f32, 0.5, 2.0, 1.5]);
+        let (beta, lb) = (f64::from(c.situ_beta), f64::from(c.situ_linear_beta));
+        let kernels = Kernels::new(&ctx, &c).unwrap();
+        let (xb, selw, sc) = (weights(&ctx, &x), weights(&ctx, &sel), weights(&ctx, &scale));
+        let down_slab = Iq4NlWeights::from_bytes(&ctx, &down, ne * d, ff);
+        let (nl_slab, xs_slab) = (Iq4NlWeights::from_bytes(&ctx, &up_nl, ne * 2 * ff, d), Iq4XsWeights::from_bytes(&ctx, &up_xs, ne * 2 * ff, d));
+        for (up, raw, w, form) in [(SlabRef::Iq4Nl(&nl_slab), &up_nl, &up_nl_w, 3), (SlabRef::Iq4Xs(&xs_slab), &up_xs, &up_xs_w, 4)] {
+            let mut want = vec![0f64; d];
+            for s in 0..k {
+                let e = sel[k + s] as usize;
+                let dot = |row: usize| (0..d).map(|i| w[(e * 2 * ff + row) * d + i] * f64::from(x[i])).sum::<f64>() * f64::from(scale[e]);
+                let act: Vec<f64> = (0..ff).map(|o| { let (g, u) = (dot(o), dot(ff + o)); (g / beta).tanh() * beta / (1.0 + (-g).exp()) * (u / lb).tanh() * lb }).collect();
+                for (o, t) in want.iter_mut().enumerate() { *t += f64::from(sel[s]) * (0..ff).map(|i| down_w[(e * d + o) * ff + i] * act[i]).sum::<f64>(); }
+            }
+            let (act, out) = (work(&ctx, k * ff), work(&ctx, d));
+            kernels.slab_go(&ctx, &kernels.situ(&ctx, up, &xb, &selw, &sc, &act), 1);
+            kernels.slab_go(&ctx, &kernels.down(&ctx, SlabRef::Iq4Nl(&down_slab), &act, &selw, &out), 1);
+            let got = read(&ctx, &out, d);
+            let most = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let worst = got.iter().zip(&want).fold(0f64, |m, (a, b)| m.max((f64::from(*a) - b).abs()));
+            println!("form {form}: largest {most:.3}, worst difference {worst:.1e}");
+            assert!(most > 0.1 && worst < 3e-6 * most, "form {form}: {worst:e} of {most}");
+
+            // The same from the file: each expert a span that starts one word in.
+            let mut forms = [false; FILE_FORMS.len()]; forms[form] = true;
+            let fk = FileKernels::new(&ctx, &c, forms);
+            let span = |raw: &[u8], e: usize| {
+                let one = raw.len() / ne;
+                let mut b = vec![0xA5u8; 4]; b.extend(&raw[e * one..(e + 1) * one]);
+                let words: Vec<f32> = b.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                (std::sync::Arc::new(weights(&ctx, &words)), 4u32)
+            };
+            let spans: Vec<ExpertSpans> = (0..k).map(|s| { let e = sel[k + s] as usize; [span(raw, e), span(&down, e)] }).collect();
+            let (act, out) = (work(&ctx, k * ff), work(&ctx, d));
+            fk.row(&ctx, &c, form, 0, &spans, &xb, &sc, &selw, &act, &out, &[uniform(&ctx, &[0; 12]), uniform(&ctx, &[0; 12])]);
+            assert!(read(&ctx, &out, d).iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "form {form}: from the file it is another sum");
+        }
+    }
+
     /// The kernels for experts in the file have no slab to read (that they read the file right is
     /// `scripts/inkling2_file_check.sh`'s to say).
     #[test]
@@ -1641,7 +1795,7 @@ mod tests {
         let d = mini();
         for (label, src) in (0..FILE_FORMS.len()).flat_map(|i| FileKernels::row_sources(&d, i)).chain(FileKernels::tiled_sources(&d)) {
             assert!(!src.contains("aux[") && !src.contains(" aux:"), "{label} still reads a slab's scales");
-            assert!(!src.contains("* 8u +") && !src.contains("* 40u"), "{label} still reads a slab's codes");
+            assert!(!src.contains("* 8u +") && !src.contains("* 40u") && !src.contains("codes[bi"), "{label} still reads a slab's codes");
         }
     }
 

@@ -1596,7 +1596,7 @@ mod tests {
     const N_VOCAB: usize = 96;
     /// 8 layers in blocks of 2, layers 2..6 run three times, a window of 24, every third layer full,
     /// log-scaled positions from 100 on; experts in NVFP4, except layer 3's in Q8_0,
-    /// layer 4's gate|up in BF16 (no slab kernel: the host computes them on both paths) and layer 5's down in Q8_0.
+    /// layer 4's gate|up in BF16 (no slab kernel: the host computes them on both paths), layer 5's down in Q8_0 and layer 7's in IQ4_NL.
     fn small_model() -> Mem {
         let (d, hd, nh, nkv, n_rel, nc, n_layer, ne, ff, rank) = (64usize, 16usize, 4usize, 2usize, 4usize, 4usize, 8usize, 16usize, 64usize, 16usize);
         let (n_swa, extent, start, end) = (24usize, 40usize, 2usize, 6usize);
@@ -1628,6 +1628,10 @@ mod tests {
                 8 => (0..n / 32).flat_map(|_| {
                     let s = half::f16::from_f32(amp / 127.0).to_le_bytes();
                     s.into_iter().chain((0..32).map(|_| (v() / amp * 127.0) as i8 as u8).collect::<Vec<_>>()).collect::<Vec<u8>>()
+                }).collect(),
+                20 => (0..n / 32).flat_map(|_| {
+                    let s = half::f16::from_f32(amp / 127.0).to_le_bytes();
+                    s.into_iter().chain((0..16).map(|_| (v() / amp * 127.0) as i8 as u8).collect::<Vec<_>>()).collect::<Vec<u8>>()
                 }).collect(),
                 // Four scales near 0.02, then 64 four-bit codes.
                 40 => (0..n / 64).flat_map(|_| (0..36).map(|j| {
@@ -1666,8 +1670,8 @@ mod tests {
             b("ffn_norm.weight", &[d], 0, 1.5);
             b("ffn_gate_inp.weight", &[d, ne], 0, w);
             b("exp_probs_b.bias", &[ne], 0, 0.05);
-            b("ffn_gate_up_exps.weight", &[d, 2 * ff, ne], match il { 3 => 8, 4 => 30, _ => 40 }, w);
-            b("ffn_down_exps.weight", &[ff, d, ne], if il == 3 || il == 5 { 8 } else { 40 }, w);
+            b("ffn_gate_up_exps.weight", &[d, 2 * ff, ne], match il { 3 => 8, 4 => 30, 7 => 20, _ => 40 }, w);
+            b("ffn_down_exps.weight", &[ff, d, ne], match il { 3 | 5 => 8, 7 => 20, _ => 40 }, w);
             if il != 6 { b("ffn_gate_up_exps.scale", &[ne], 0, 1.5); b("ffn_down_exps.scale", &[ne], 0, 1.5); }
             if (start..end).contains(&il) {
                 b("loop_msg_query.weight", &[d, 4], 0, 1.0);
