@@ -19,6 +19,10 @@ pub use super::ink2::{read, set_uniform, submit, uniform, upload, weights, work,
 use super::{QMatrix, QShard};
 use ferric_core::Context;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "q4x_slots.rs"]
+pub mod slots;
+
 /// The fabric whose defaults are left as they are (see `Qwen4Exp::wants_device`).
 pub const METAL: wgpu::Backend = wgpu::Backend::Metal;
 
@@ -46,6 +50,9 @@ impl Fmt {
     pub fn of_file(ggml_type: u32) -> Option<Fmt> {
         match ggml_type { 0 => Some(Fmt::F32), 12 => Some(Fmt::Q4K), 13 => Some(Fmt::Q5K), 23 => Some(Fmt::Iq4Xs), 30 => Some(Fmt::Bf16), 1 => Some(Fmt::F16), _ => None }
     }
+    /// Weights in a block.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn per(self) -> usize { if matches!(self, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs | Fmt::Q6K) { 256 } else { 32 } }
     pub fn label(self) -> &'static str {
         match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs" }
     }
@@ -120,6 +127,29 @@ struct Pool { buf: Option<Buffer>, used: u64, left: u64 }
 #[cfg(not(target_arch = "wasm32"))]
 const POOL: u64 = 1 << 30;
 
+/// How the blocks of a file's format are stored: the format here, and the bytes of a block in the file, in the first
+/// buffer and in the second. `None`: a format these kernels do not take.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored(ggml_type: u32) -> Option<(Fmt, (usize, usize, usize))> {
+    Some(match (ggml_type, Fmt::of_file(ggml_type)) {
+        (_, Some(f)) => { let n = match f { Fmt::Q4K => 144, Fmt::Q5K => 176, Fmt::Iq4Xs => 136, Fmt::F32 => 128, _ => 64 }; (f, (n, n, 0)) }
+        (8, _) => (Fmt::Q8, (34, 32, 2)),
+        (14, _) => (Fmt::Q6K, (210, 192, 20)),
+        _ => return None,
+    })
+}
+/// The file's blocks `raw` of a format with two buffers, each block's bytes to its place in the one and the other.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_apart(fmt: Fmt, (blk, a, b): (usize, usize, usize), raw: &[u8], da: &mut [u8], db: &mut [u8]) {
+    for ((r, x), y) in raw.chunks_exact(blk).zip(da.chunks_exact_mut(a)).zip(db.chunks_exact_mut(b)) {
+        match fmt {
+            Fmt::Q8 => { y.copy_from_slice(&r[..2]); x.copy_from_slice(&r[2..]); }
+            // `ql qh | scales d` as `Q6_KWeights` has them: codes, then d and the scales
+            _ => { x.copy_from_slice(&r[..192]); y[..4].copy_from_slice(&[r[208], r[209], 0, 0]); y[4..].copy_from_slice(&r[192..208]); }
+        }
+    }
+}
+
 /// A place in upload memory that several threads write, each its own part.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
@@ -166,15 +196,9 @@ impl<'a> Loader<'a> {
     /// The tensors `parts`, all of one format and width, stacked on the output side. `Ok(None)`: a format or a size these
     /// kernels do not take.
     pub fn mat(&self, parts: &[FilePart], ggml_type: u32, rows: usize, cols: usize) -> Result<Option<Mat>, String> {
-        // (bytes of a block in the file, in the first buffer, in the second)
-        let (fmt, blk, a, b) = match (ggml_type, Fmt::of_file(ggml_type)) {
-            (_, Some(f)) => { let n = match f { Fmt::Q4K => 144, Fmt::Q5K => 176, Fmt::Iq4Xs => 136, Fmt::F32 => 128, _ => 64 }; (f, n, n, 0) }
-            (8, _) => (Fmt::Q8, 34, 32, 2),
-            (14, _) => (Fmt::Q6K, 210, 192, 20),
-            _ => return Ok(None),
-        };
+        let Some((fmt, (blk, a, b))) = stored(ggml_type) else { return Ok(None) };
         let bytes: u64 = parts.iter().map(|p| p.2).sum();
-        let per = if matches!(fmt, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs | Fmt::Q6K) { 256 } else { 32 };
+        let per = fmt.per();
         // Two blocks of Q8_0 share a word of scales.
         let even = |n: u64| n.is_multiple_of(2 * blk as u64);
         if !cols.is_multiple_of(per) || bytes != (rows * (cols / per) * blk) as u64 || !parts.iter().all(|p| even(p.2)) { return Ok(None); }
@@ -243,13 +267,7 @@ impl<'a> Loader<'a> {
                 if b == 0 { f.read_exact(da).map_err(say)?; continue; }
                 let raw = &mut raw[..m * blk];
                 f.read_exact(raw).map_err(say)?;
-                for ((r, x), y) in raw.chunks_exact(blk).zip(da.chunks_exact_mut(a)).zip(db.chunks_exact_mut(b)) {
-                    match fmt {
-                        Fmt::Q8 => { y.copy_from_slice(&r[..2]); x.copy_from_slice(&r[2..]); }
-                        // `ql qh | scales d` as `Q6_KWeights` has them: codes, then d and the scales
-                        _ => { x.copy_from_slice(&r[..192]); y[..4].copy_from_slice(&[r[208], r[209], 0, 0]); y[4..].copy_from_slice(&r[192..208]); }
-                    }
-                }
+                take_apart(fmt, (blk, a, b), raw, da, db);
             }
         };
         std::thread::scope(|s| {
@@ -876,10 +894,12 @@ impl Kernels {
         e.few[1].0.go(ctx, &e.few[1].1, (c.d / 4, t, 1));
     }
     /// Every pick's output into `each`, after [`Kernels::group`]; [`Kernels::sum`] weighs them.
-    pub fn experts_many(&self, ctx: &Context, e: &Experts, t: usize) {
+    pub fn experts_many(&self, ctx: &Context, e: &Experts, t: usize) { self.experts_tiled(ctx, e, self.tiles(t)); }
+    /// As [`Self::experts_many`], for the first `n` groups of picks.
+    pub fn experts_tiled(&self, ctx: &Context, e: &Experts, n: usize) {
         let (c, l) = (&self.dims, self.tune.experts);
-        e.many[0].0.go(ctx, &e.many[0].1, ((c.ff / (l.each / 2).max(1)).div_ceil(64 / many_lanes(cut(c.ff, c.d / 32), l.share)), self.tiles(t), 1));
-        e.many[1].0.go(ctx, &e.many[1].1, ((c.d / l.each).div_ceil(64 / many_lanes(cut(c.d, c.ff / 32), l.share)), self.tiles(t), 1));
+        e.many[0].0.go(ctx, &e.many[0].1, ((c.ff / (l.each / 2).max(1)).div_ceil(64 / many_lanes(cut(c.ff, c.d / 32), l.share)), n, 1));
+        e.many[1].0.go(ctx, &e.many[1].1, ((c.d / l.each).div_ceil(64 / many_lanes(cut(c.d, c.ff / 32), l.share)), n, 1));
     }
 }
 

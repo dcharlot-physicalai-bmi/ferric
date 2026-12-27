@@ -909,9 +909,9 @@ impl Qwen4Exp {
         })
     }
 
-    /// Whether the forward pass is to run on the device ([`dev`]): off Metal, unless the weights stay in the model file,
-    /// where the experts' choice has to come back to the host. A fabric that cannot read the file's pages in place would
-    /// copy them all the same (`--file-weights`), so there it is the device, unless the experts are held to a budget.
+    /// Whether the forward pass is to run on the device ([`dev`]): off Metal, unless the weights stay in the model file
+    /// and are read there in place. A fabric that cannot do that copies them, all of them or, held to a bound, the
+    /// experts as they are picked, and the device path does either.
     /// `FERRIC_Q4_HOST=1` keeps it on the host path anywhere, `FERRIC_Q4_HOST=0` takes the device anywhere.
     fn wants_device(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
         match std::env::var("FERRIC_Q4_HOST").as_deref() {

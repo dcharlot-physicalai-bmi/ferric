@@ -35,20 +35,20 @@ enum MixW {
 struct SelW { q: Mat, k: Mat, norms: Buffer }
 struct PleW { kv: Mat, norms: Buffer, taps: Buffer }
 /// One block's weights.
-pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, /** Its rows, then the shared expert's gate. */ router: Vec<f32>, experts: [Mat; 3], shared: [Mat; 2], ple: Option<PleW> }
+pub(super) struct DevLayer { attn: Side, ffn: Side, mixer: MixW, /** Its rows, then the shared expert's gate. */ router: Vec<f32>, /** Not here: they are copied as they are picked. */ experts: Option<[Mat; 3]>, shared: [Mat; 2], ple: Option<PleW> }
 
 /// The matrices of a block, in the merged form or apart.
 const BLOCK_MATS: [&str; 26] = ["hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_up",
     "attn_qkv_gate", "attn_qkv", "attn_gate", "ssm_beta_alpha", "ssm_beta", "ssm_alpha", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output",
     "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ple_key"];
 /// Where the weights come from: the file, read past the source where it says where a tensor lies.
-pub(super) struct From<'a, G: GgufSource> { ctx: &'a Arc<Context>, g: &'a G, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader<'a> }
+pub(super) struct From<'a, G: GgufSource> { ctx: &'a Arc<Context>, g: &'a G, /** The experts stay in the file. */ picked: bool, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader<'a> }
 impl<'a, G: GgufSource> From<'a, G> {
     /// `expected`: about how many bytes of weights are to come.
-    fn new(ctx: &'a Arc<Context>, g: &'a G, expected: u64) -> Self {
+    fn new(ctx: &'a Arc<Context>, g: &'a G, expected: u64, picked: bool) -> Self {
         #[cfg(target_arch = "wasm32")]
         let _ = expected;
-        From { ctx, g, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader::new(ctx, expected) }
+        From { ctx, g, picked, #[cfg(not(target_arch = "wasm32"))] files: q4x::Loader::new(ctx, expected) }
     }
     /// Tensors of one format and width stacked on the output side.
     fn mat(&self, names: &[&str]) -> Result<Mat, String> {
@@ -148,7 +148,7 @@ impl DevLayer {
         let slab = |n: &str, rows: usize, cols: usize| expect(src.mat(&[&b(n)])?, n, ne * rows, cols);
         Ok(DevLayer {
             attn: side("attn")?, ffn: side("ffn")?, mixer, ple, router,
-            experts: [slab("ffn_gate_exps.weight", ff, d)?, slab("ffn_up_exps.weight", ff, d)?, slab("ffn_down_exps.weight", d, ff)?],
+            experts: if src.picked { None } else { Some([slab("ffn_gate_exps.weight", ff, d)?, slab("ffn_up_exps.weight", ff, d)?, slab("ffn_down_exps.weight", d, ff)?]) },
             shared: [expect(src.mat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?, "shared expert", 2 * c.shared_ff, d)?,
                      expect(src.mat(&[&b("ffn_down_shexp.weight")])?, "shared expert down", d, c.shared_ff)?],
         })
@@ -192,7 +192,7 @@ impl Work {
 }
 
 /// One block's dispatches over the model's own buffers. What touches a sequence's state is bound in its cache.
-struct Block { ple: Option<(Mul, BindGroup)>, attn: [Mul; 2], mixer: MixB, mixed: BindGroup, ffn: [Mul; 2], router: Mul, experts: Experts, shared: [Mul; 2], fed: BindGroup }
+struct Block { ple: Option<(Mul, BindGroup)>, attn: [Mul; 2], mixer: MixB, mixed: BindGroup, ffn: [Mul; 2], router: Mul, experts: Option<Experts>, shared: [Mul; 2], fed: BindGroup }
 enum MixB { Gdn([Mul; 2]), Attn { proj: Mul, out: Mul, sel: Option<[Mul; 2]> } }
 
 /// The device half of a sequence's cache. Copies of a cache share it until one of them is fed.
@@ -253,6 +253,24 @@ pub(super) struct Dev {
     /// Rotary frequencies, as the reference's kernels compute them.
     freq: Vec<f32>,
     w: Mutex<Work>,
+    /// The experts' places, where they are copied as they are picked.
+    #[cfg(not(target_arch = "wasm32"))]
+    slots: Option<Mutex<Slots>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+use q4x::slots::Slots;
+/// The buffers an expert's kernels work on.
+fn expert_bufs(w: &Work) -> ExpertBufs<'_> { ExpertBufs { x: &w.h, selw: &w.selw, act: &w.act, out: &w.moe, each: &w.each, order: &w.order, tiles: &w.tiles, rows: &w.rows } }
+/// Where each block's gate, up and down experts lie in the file.
+#[cfg(not(target_arch = "wasm32"))]
+fn expert_files(g: &impl GgufSource, c: &Cfg) -> Result<Vec<q4x::slots::BlockFiles>, String> {
+    let at = |il: usize, what: &str, rows: usize, cols: usize| {
+        let name = format!("blk.{il}.{what}.weight");
+        let t = g.tensor(&name).ok_or_else(|| format!("no tensor '{name}'"))?;
+        if t.dims != [cols as u64, rows as u64, c.n_expert as u64] { return Err(format!("{name} is {:?}, expected [{cols}, {rows}, {}]", t.dims, c.n_expert)); }
+        Ok((g.tensor_file_range(&name).ok_or_else(|| format!("{name}: this source cannot say where it lies on disk"))?, t.ggml_type, rows, cols))
+    };
+    (0..c.n_layer).map(|il| Ok([at(il, "ffn_gate_exps", c.expert_ff, c.d)?, at(il, "ffn_up_exps", c.expert_ff, c.d)?, at(il, "ffn_down_exps", c.d, c.expert_ff)?])).collect()
 }
 
 impl Dev {
@@ -261,9 +279,13 @@ impl Dev {
         let k = Kernels::new(ctx, &dims)?; // first: if the device cannot run them, nothing has been read yet
         let mut layers = Vec::with_capacity(c.n_layer);
         // Every matrix of the blocks and the head (their vectors are too small to matter).
-        let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])
+        #[cfg(not(target_arch = "wasm32"))]
+        let picked = crate::qwen35::experts_when_picked();
+        #[cfg(target_arch = "wasm32")]
+        let picked = false;
+        let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().filter(|n| !(picked && n.ends_with("_exps"))).map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])
             .filter_map(|n| g.tensor(&n).and_then(|t| ferric_gguf::type_size(t.ggml_type, t.dims.iter().product::<u64>() as usize).ok())).sum::<usize>() as u64;
-        let src = From::new(ctx, g, expected);
+        let src = From::new(ctx, g, expected, picked);
         for il in 0..c.n_layer { layers.push(DevLayer::load(&src, c, il)?); ctx.flush(); }
         let w = Work::new(ctx, &dims, c.n_vocab, c.ple.as_ref().map_or(0, |p| p.n_heads() * p.dim));
         let head_side = Side { low: src.mat(&["output_hc_down.weight"])?, up: src.mat(&["output_hc_up.weight"])?, norm: vecs(ctx, g, &["output_hc_norm.weight".into()], dims.wide())? };
@@ -279,12 +301,11 @@ impl Dev {
                     proj: k.mul(ctx, "q4x.attn_proj", proj, &w.h, dims.d, &w.pj, dims.proj(), &w.rows), out: k.mul(ctx, "q4x.attn_out", out, &w.ao, dims.n_head * dims.head_dim, &w.y, dims.d, &w.rows),
                     sel: sel.as_ref().map(|s| [k.mul(ctx, "q4x.sel_k", &s.k, &w.h, dims.d, &w.ik, dims.idx_dim, &w.rows), k.mul(ctx, "q4x.sel_q", &s.q, &w.h, dims.d, &w.iq, dims.idx_heads * dims.idx_dim, &w.rows)]) },
             };
-            let bufs = ExpertBufs { x: &w.h, selw: &w.selw, act: &w.act, out: &w.moe, each: &w.each, order: &w.order, tiles: &w.tiles, rows: &w.rows };
             blocks.push(Block {
                 ple: l.ple.as_ref().map(|p| (k.mul(ctx, "q4x.ple_kv", &p.kv, &w.pemb, p.kv.cols, &w.pk, dims.wide() + dims.d, &w.rows),
                                              k.ple_gate.as_ref().expect("a model with an n-gram block").bind(ctx, &[&w.pk, &w.x, &p.norms, &w.pg, &w.pn]))),
                 attn: side(&l.attn), mixer, mixed: k.comb(ctx, Add::Mixer, &w.x, &w.xn, &l.ffn.norm, &w.low, &w.y, [&w.sh, &w.rt]), ffn: side(&l.ffn),
-                router: k.router(ctx, &k.router_mat(ctx, l.router.clone()), &w.h, &w.rt, &w.rows), experts: k.experts(ctx, &l.experts[0], &l.experts[1], &l.experts[2], &bufs)?,
+                router: k.router(ctx, &k.router_mat(ctx, l.router.clone()), &w.h, &w.rt, &w.rows), experts: match &l.experts { Some([gate, up, down]) => Some(k.experts(ctx, gate, up, down, &expert_bufs(&w))?), None => None },
                 shared: [k.glu(ctx, &l.shared[0], &w.h, &w.sact, &w.rows), k.mul(ctx, "q4x.shared_down", &l.shared[1], &w.sact, dims.shared_ff, &w.sh, dims.d, &w.rows)],
                 fed: k.comb(ctx, Add::Experts, &w.x, &w.xn, next, &w.low, &w.moe, [&w.sh, &w.rt]),
             });
@@ -298,6 +319,8 @@ impl Dev {
             head_mix: side(&head_side), lm_head: k.mul(ctx, "q4x.head", &lm, &w.h, dims.d, &w.logits, c.n_vocab, &w.head_rows),
             freq: (0..c.n_rot / 2).map(|i| c.rope_base.powf(theta * i as f32)).collect(),
             ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), blocks, layers, n_vocab: c.n_vocab, w: Mutex::new(w), k,
+            #[cfg(not(target_arch = "wasm32"))]
+            slots: if picked { Some(Mutex::new(Slots::new(ctx, &expert_files(g, c)?, c.n_expert, c.n_expert_used)?)) } else { None },
         })
     }
 
@@ -307,14 +330,77 @@ impl Dev {
         let c = &self.k.dims;
         let cap = n.next_power_of_two().max(CELLS);
         let cells = cap + if cap > CELLS { cap / 2 } else { 0 };
-        let layers: usize = self.layers.iter().map(|l| match l.mixer {
-            MixW::Gdn { .. } => c.inner() * c.dh + 2 * (c.conv - 1) * c.qkv(),
-            MixW::Attn { .. } => cells * (2 * c.n_head_kv * c.head_dim + if c.kpool > 0 { c.idx_dim } else { 0 }) + cells.checked_div(c.kpool).map_or(0, |b| b * c.idx_dim),
-        }).sum();
-        let ple = 2 * c.ple_hist() * c.wide();
         // Scores of the selector, and a bit a block, for the rows of the widest pass.
         let kept = cap.checked_div(c.kpool).map_or(0, |b| ROWS * (b + b.div_ceil(32)));
-        ((layers + ple + kept) * 4) as u64
+        self.fixed_state() + self.cells_state(cells) + (kept * 4) as u64
+    }
+    /// Bytes of a sequence that do not grow with it.
+    fn fixed_state(&self) -> u64 {
+        let c = &self.k.dims;
+        let gdn = self.layers.iter().filter(|l| matches!(l.mixer, MixW::Gdn { .. })).count();
+        ((gdn * (c.inner() * c.dh + 2 * (c.conv - 1) * c.qkv()) + 2 * c.ple_hist() * c.wide()) * 4) as u64
+    }
+    /// Bytes of room for `cells` of them: K and V rows, the selector's keys and its pooled ones.
+    fn cells_state(&self, cells: usize) -> u64 {
+        let c = &self.k.dims;
+        let attn = self.layers.iter().filter(|l| matches!(l.mixer, MixW::Attn { .. })).count();
+        (attn * (cells * (2 * c.n_head_kv * c.head_dim + if c.kpool > 0 { c.idx_dim } else { 0 }) + cells.checked_div(c.kpool).map_or(0, |b| b * c.idx_dim)) * 4) as u64
+    }
+
+    // ---- experts copied as they are picked ---------------------------------------------------
+
+    /// Before a pass of `lens[j]` rows of `caches[j]`: no more of the experts are held than there is room for beside
+    /// what [`Dev::prepare`] is about to allocate.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_room(&self, w: &Work, lens: &[usize], caches: &[&mut Cache]) {
+        let Some(slots) = &self.slots else { return };
+        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+        let grows = |n: usize, cache: &Cache| {
+            let mine = cache.dev.as_ref().filter(|d| d.model == self.id);
+            let cap = mine.map_or(0, |d| d.cap);
+            let copied = if mine.is_some_and(|d| Arc::strong_count(d) == 1) { 0 } else { self.fixed_state() + self.cells_state(cap) };
+            copied + if cache.pos + n > cap { self.cells_state((cache.pos + n).next_power_of_two().max(CELLS)) } else { 0 }
+        };
+        let mut takes: u64 = lens.iter().zip(caches).map(|(n, c)| grows(*n, c)).sum();
+        // A conversation that begins will go on for a while: places made now need not go at its next step.
+        let begins = caches.iter().all(|c| c.pos == 0);
+        if begins { takes = takes.max(self.state_bytes(2 * CELLS)); }
+        slots.fit(&self.ctx, &self.k, &expert_bufs(w), ferric_tensor::filew::room_beside(takes), begins).unwrap_or_else(|e| panic!("qwen4exp: {e}"));
+    }
+
+    /// The routed experts of block `il` for `t` rows whose picks have been made: they come back to the host, what is
+    /// not there is read from the file, and the kernels are told where it is. The same kernels as for experts that
+    /// are all there, over the same bytes; for many rows the picks are gathered by expert here instead of on the device.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn experts_as_picked(&self, slots: &mut Slots, w: &Work, il: usize, t: usize) {
+        let (ctx, k, n) = (&self.ctx, &self.k, self.k.dims.n_used);
+        let fail = |e: String| -> () { panic!("qwen4exp: block {il}'s experts: {e}") };
+        let mut selw = q4x::read(ctx, &w.selw, t * 2 * n);
+        let ids: Vec<u32> = selw.chunks_exact(2 * n).flat_map(|r| r[n..].iter().map(|e| *e as u32)).collect();
+        assert!(ids.iter().all(|e| (*e as usize) < k.dims.n_expert), "qwen4exp: block {il} picked {ids:?}: a job was lost");
+        let turns = slots.turns(il, &ids);
+        if t < Kernels::GROUP_FROM && let [all] = turns.as_slice() {
+            slots.load(ctx, il, all).unwrap_or_else(fail);
+            for (r, ids) in selw.chunks_exact_mut(2 * n).zip(ids.chunks_exact(n)) { for (to, e) in r[n..].iter_mut().zip(ids) { *to = slots.place(il, *e) as f32; } }
+            q4x::upload(ctx, &w.selw, 0, &selw);
+            k.experts_few(ctx, slots.bound(il), t);
+            return;
+        }
+        let mut picks = vec![Vec::new(); k.dims.n_expert];
+        for (i, e) in ids.iter().enumerate() { picks[*e as usize].push(i as u32); }
+        for turn in &turns {
+            slots.load(ctx, il, turn).unwrap_or_else(fail);
+            let (mut order, mut tiles) = (Vec::with_capacity(ids.len()), Vec::new());
+            for e in turn {
+                let at = slots.place(il, *e as u32);
+                for g in picks[*e as usize].chunks(8) { tiles.extend([at, g.len() as u32, order.len() as u32, 0]); order.extend_from_slice(g); }
+            }
+            q4x::submit(ctx); // the turn before reads the lists it was given
+            ferric_tensor::dtype::ink2::upload_words(ctx, &w.order, &order);
+            ferric_tensor::dtype::ink2::upload_words(ctx, &w.tiles, &tiles);
+            k.experts_tiled(ctx, slots.bound(il), tiles.len() / 4);
+        }
+        k.sum.go(ctx, &self.sum, (k.dims.d.div_ceil(256), t, 1));
     }
 
     /// Selections in which the score of the last block kept equalled that of one left out.
@@ -409,6 +495,8 @@ impl Dev {
         let t: usize = lens.iter().sum();
         assert!(t > 0 && t <= ROWS && lens.len() == caches.len(), "qwen4exp: a pass of {t} rows");
         q4x::submit(ctx); // the uniforms and uploads below take effect before the next submission
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut slots = { self.make_room(w, lens, caches); self.slots.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())) };
         // Per sequence: how it stands before the pass.
         struct At { n: usize, shares: usize, blocks: usize, select: bool }
         let (mut at, mut r0, mut cs, mut bcs) = (Vec::with_capacity(lens.len()), 0, Vec::with_capacity(t * c.n_rot), vec![0f32; t * c.n_rot]);
@@ -503,11 +591,15 @@ impl Dev {
                 b.router.go(ctx, t);
                 k.pick.go(ctx, &self.pick, (t, 1, 1));
                 if let Some(pos) = one && super::routes_logged() { self.record(w, il, pos, t); }
-                if t >= Kernels::GROUP_FROM {
-                    k.group.go(ctx, &self.group, (1, 1, 1));
-                    k.experts_many(ctx, &b.experts, t);
-                    k.sum.go(ctx, &self.sum, (c.d.div_ceil(256), t, 1));
-                } else { k.experts_few(ctx, &b.experts, t); }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(s) = &mut slots { self.experts_as_picked(s, w, il, t); }
+                if let Some(e) = &b.experts {
+                    if t >= Kernels::GROUP_FROM {
+                        k.group.go(ctx, &self.group, (1, 1, 1));
+                        k.experts_many(ctx, e, t);
+                        k.sum.go(ctx, &self.sum, (c.d.div_ceil(256), t, 1));
+                    } else { k.experts_few(ctx, e, t); }
+                }
                 for m in &b.shared { m.go(ctx, t); }
                 self.trace("ffn_moe", il, &w.moe, &[t, c.d]);
                 k.comb_go(ctx, Add::Experts, &b.fed, t);
@@ -516,6 +608,8 @@ impl Dev {
             }
             if head { for m in &self.head_mix { m.go(ctx, t); } }
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(t);
         for (n, cache) in lens.iter().zip(caches.iter_mut()) {
             cache.pos += n;
             Arc::get_mut(cache.dev.as_mut().expect("prepared")).expect("the only one").flip ^= 1;

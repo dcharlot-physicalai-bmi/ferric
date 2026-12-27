@@ -20,7 +20,8 @@ pub struct Made {
     /// mixture's experts, adopted when a router picks them.
     pub filed: u64,
     pub filed_chosen: u64,
-    /// The largest single weight left in the file: a multiply needs all of it.
+    /// The most of it that has to be held at once: the largest single weight, since a multiply needs all of it, or
+    /// what a runtime with places for experts says is the fewest it can do with (`dtype::q4x::slots`).
     pub largest: u64,
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn working(n: usize) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_straight(bytes: u64) { with(|m| m.copied += bytes); }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn left_in_file(bytes: u64) { with(|m| { m.filed += bytes; m.largest = m.largest.max(bytes); }); }
+pub(crate) fn left_in_file(bytes: u64, at_once: u64) { with(|m| { m.filed += bytes; m.largest = m.largest.max(at_once); }); }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_an_expert(bytes: u64) { with(|m| m.filed_chosen += bytes); }
 
@@ -83,7 +84,7 @@ mod tests {
             assert_eq!(first_row(&w, 4), (&w[..10], 1));
             assert_eq!(first_page(&[0f32; 5000]).len(), 4096);
             assert_eq!((working(10), working(10_000)), (10, 4096));
-            left_in_file(30); left_in_file(20); is_an_expert(20);
+            left_in_file(30, 30); left_in_file(20, 20); is_an_expert(20);
             read_straight(7);
         });
         assert_eq!(made, Made { copied: 40 + 20_000 + 40_040 + 7, filed: 50, filed_chosen: 20, largest: 30 });

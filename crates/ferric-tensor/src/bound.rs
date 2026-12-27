@@ -118,6 +118,16 @@ fn note() -> u64 {
     PEAK.fetch_max(now + crate::filew::in_memory_now(), Relaxed);
     now
 }
+/// Whether it is worth asking the system again when nothing in particular has happened. It takes a microsecond on
+/// macOS and some fifty elsewhere, where a mixture reads its router's choice back forty times a token.
+fn due() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if cfg!(target_os = "macos") { return true; }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(10));
+    if due { *last = Some(std::time::Instant::now()); }
+    due
+}
 
 /// What is left alone of a bound of `total` bytes: for what the driver takes, and what reading weights back in
 /// takes, between one look and the next.
@@ -167,7 +177,7 @@ pub(crate) fn drain(ctx: &Context, most: u64, ahead: u64) {
 /// The device has nothing to do (the host has just waited for it): everything nothing refers to is freed.
 pub(crate) fn idle() {
     landed();
-    if !on() { return; }
+    if !on() || !due() { return; }
     STAYS.store(note().max(SETTLED.load(Relaxed)), Relaxed);
     // What was allocated since the last time may be here to stay.
     crate::filew::shrink_to_room(0);
