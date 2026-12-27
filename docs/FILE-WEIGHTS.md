@@ -397,7 +397,8 @@ tokens each: **every logit identical to the packed path's, bit for bit** (126,23
 
 The four layers whose experts are Q8_0 in both tensors had no kernel for that until 27 December 2026. They ran on the host, two round
 trips a visit, from 4 GB that stayed in memory, so UD-Q4_K_XL was refused at 6 GB and made 11 tokens/s on an M5 Max with nothing bounded.
-With one (`ink2.situ_q8`, and its form for a span of the file) it makes 65 there. `output.weight` (0.46 GB) is still
+With one (`ink2.situ_q8`, and its form for a span of the file) it makes 65 there. (IQ4_NL gains little from it: its other 20 expert
+layers are IQ4_NL, which has no expert kernel here, so they still run on the host and it makes about 2.5 tokens/s on an M3 Ultra.) `output.weight` (0.46 GB) is still
 copied: every token multiplies by all of it, so left in the file it would be held all the time, and N counts what is held.
 `token_embd.weight` is read from the file a row at a time, as before.
 
