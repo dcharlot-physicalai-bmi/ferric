@@ -37,7 +37,8 @@
 //! llama.cpp, not the authors' code: the registry note for `inkling2_loop` and
 //! `scripts/inkling2_vision_vs_reference.sh`.
 //!
-//! Limits, refused by name: one image per request (the verified path; Qwen3-VL's deepstack features land
+//! Qwen4 and Inkling 2 take as many images as the context holds, wherever they stand in the conversation.
+//! Limits, refused by name: one image per request on a checkpoint directory (Qwen3-VL's deepstack features land
 //! at one image's rows), no video, no remote URLs (the server does not fetch: send a `data:` URL).
 use crate::{byte_decoder, genopts, images, ollama, template, Engine, Model, Shared};
 use ferric_llama::qwen3::{Cache, Qwen3};
@@ -69,9 +70,11 @@ enum Kind {
     Inkling(Box<inkling2_vision::VisionTower>),
 }
 
-/// One request's image, decoded and planned: what the prefill splices in.
+/// One request's images in the order of its prompt, decoded and planned: what the prefill splices in.
+pub(crate) type MmInput = Vec<Placed>;
+
 #[derive(Debug)]
-pub(crate) struct MmInput {
+pub(crate) struct Placed {
     pic: Picture,
     /// Where its run of image tokens starts in the prompt, and how long it is.
     start: usize,
@@ -222,8 +225,34 @@ fn split_images(messages: &[Value]) -> Result<(Vec<Value>, Vec<Vec<u8>>), String
     Ok((out, imgs))
 }
 
+impl Vision {
+    /// An image as its tower takes it, and how many tokens it will fill.
+    fn plan(&self, img: &ferric_tensor::image::Rgb8) -> Result<(Picture, usize), String> {
+        Ok(match &self.kind {
+            Kind::Qwen { pcfg, .. } => {
+                let (px, plan) = preprocess(img, pcfg, KEYS_DEFAULT)?;
+                (Picture::Patches { px, gh: plan.grid_h, gw: plan.grid_w }, plan.tokens(pcfg.merge))
+            }
+            Kind::Inkling(t) => { let p = inkling2_vision::preprocess(img, &t.cfg)?; let n = p.tokens(&t.cfg); (Picture::Pixels(p), n) }
+        })
+    }
+}
+
+/// The prompt with its `k`th image token drawn out to `runs[k]` of them, and where each run starts.
+fn with_runs(ids: &[u32], img_tok: u32, runs: &[usize]) -> (Vec<u32>, Vec<usize>) {
+    let mut out = Vec::with_capacity(ids.len() + runs.iter().sum::<usize>());
+    let mut starts = Vec::with_capacity(runs.len());
+    for &id in ids {
+        if id == img_tok && let Some(&n) = runs.get(starts.len()) {
+            starts.push(out.len());
+            out.extend(std::iter::repeat_n(img_tok, n));
+        } else { out.push(id); }
+    }
+    (out, starts)
+}
+
 impl Engine {
-    /// A chat prompt on a vision model: the template renders one `<|image_pad|>` per image, and that one
+    /// A chat prompt on a vision model: the template renders one `<|image_pad|>` per image, and each such
     /// token becomes the run of `n` the tower's output fills. `Ok(None)` = the conversation has no image
     /// (then it takes the text path unchanged).
     pub(crate) fn vision_prompt(&self, messages: &[Value], tools: Option<&[Value]>, kwargs: &serde_json::Map<String, Value>)
@@ -238,36 +267,28 @@ impl Engine {
             return Err(format!("{} does not read images; serve a vision model ({}) from its checkpoint directory",
                                self.name, VL_TYPES.join(", ")));
         };
-        if imgs.len() > 1 {
-            return Err(format!("{} images in this conversation: one image per request is served (the verified path)", imgs.len()));
+        if imgs.len() > 1 && matches!(self.model, Model::Dense(_)) {
+            return Err(format!("{} images in this conversation: {} is served with one (the verified path)", imgs.len(), self.name));
         }
         let t = self.chat_template.as_ref().ok_or("this checkpoint has no chat template to place the image")?;
         let msgs: Vec<Value> = msgs.iter().map(crate::prepare_for_template).collect();
         let ids = self.encode_special(&t.render(&msgs, tools, true, kwargs)?);
-        let at: Vec<usize> = ids.iter().enumerate().filter(|(_, x)| **x == v.img_tok).map(|(i, _)| i).collect();
-        if at.len() != 1 {
-            return Err(format!("the chat template placed {} image tokens for 1 image", at.len()));
+        let asked = ids.iter().filter(|x| **x == v.img_tok).count();
+        if asked != imgs.len() { return Err(format!("the chat template placed {asked} image tokens for {} images", imgs.len())); }
+        let mut placed = Vec::with_capacity(imgs.len());
+        for (i, b) in imgs.iter().enumerate() {
+            let one = images::decode(b).and_then(|img| v.plan(&img));
+            placed.push(one.map_err(|e| if imgs.len() > 1 { format!("image {} of {}: {e}", i + 1, imgs.len()) } else { e })?);
         }
-        let img = images::decode(&imgs[0])?;
-        let (pic, n) = match &v.kind {
-            Kind::Qwen { pcfg, .. } => {
-                let (px, plan) = preprocess(&img, pcfg, KEYS_DEFAULT)?;
-                (Picture::Patches { px, gh: plan.grid_h, gw: plan.grid_w }, plan.tokens(pcfg.merge))
-            }
-            Kind::Inkling(t) => { let p = inkling2_vision::preprocess(&img, &t.cfg)?; let n = p.tokens(&t.cfg); (Picture::Pixels(p), n) }
-        };
-        let mut out = Vec::with_capacity(ids.len() + n);
-        out.extend_from_slice(&ids[..at[0]]);
-        out.extend(std::iter::repeat_n(v.img_tok, n));
-        out.extend_from_slice(&ids[at[0] + 1..]);
-        Ok(Some((out, Arc::new(MmInput { pic, start: at[0], n }))))
+        let (out, starts) = with_runs(&ids, v.img_tok, &placed.iter().map(|p| p.1).collect::<Vec<_>>());
+        Ok(Some((out, Arc::new(placed.into_iter().zip(starts).map(|((pic, n), start)| Placed { pic, start, n }).collect()))))
     }
 
     /// The prefill of an image prompt: the tower, the splice, the authors' mRoPE positions. Returns the
     /// last row's logits and `delta`, the offset every later position carries.
     pub(crate) fn vision_prefill(&self, ids: &[u32], mm: &MmInput, cache: &mut Cache) -> Result<(Vec<f32>, i64), String> {
-        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, img_tok }), Model::Dense(m), Picture::Patches { px, gh, gw }) =
-            (&self.vision, &self.model, &mm.pic) else { return Err("not a vision model".into()) };
+        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, img_tok }), Model::Dense(m), [Placed { pic: Picture::Patches { px, gh, gw }, start, n }]) =
+            (&self.vision, &self.model, &mm[..]) else { return Err("not a vision model with one image".into()) };
         let (gh, gw) = (*gh, *gw);
         let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
         let pxt = Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]);
@@ -275,14 +296,14 @@ impl Engine {
             Tower::Qwen25(t) => (t.encode_patches(&pxt, gh, gw, &mut Vec::new())?, Vec::new()),
             Tower::Qwen3(t) => { let (p, d, _) = t.encode_patches(&pxt, gh, gw)?; (p, d) }
         };
-        if rows.shape[0] != mm.n { return Err(format!("the tower gave {} rows for {} image tokens", rows.shape[0], mm.n)); }
+        if rows.shape[0] != *n { return Err(format!("the tower gave {} rows for {n} image tokens", rows.shape[0])); }
         let types: Vec<u8> = ids.iter().map(|&x| (x == *img_tok) as u8).collect();
         let ri = ferric_llama::qwen3vl_rope::rope_index(&types, &[(1, gh, gw)], pcfg.merge)?;
         let mut mrope: Vec<u32> = Vec::with_capacity(4 * ids.len());
         for c in [&ri.t, &ri.h, &ri.w] { mrope.extend(c.iter().map(|&x| x as u32)); }
         mrope.extend(std::iter::repeat_n(0u32, ids.len()));
-        let x = m.splice_image_embeds(&m.embed_tokens(ids), mm.start, &rows);
-        let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, mm.start, &mut Vec::new());
+        let x = m.splice_image_embeds(&m.embed_tokens(ids), *start, &rows);
+        let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, *start, &mut Vec::new());
         let last = h.narrow(0, ids.len() - 1, 1).contiguous();
         Ok((pollster::block_on(m.logits_from_normed(&last).to_vec()), ri.delta))
     }
@@ -291,24 +312,32 @@ impl Engine {
     /// cache keeps where the image lies, so every step after this is an ordinary one. Returns the last
     /// row's logits.
     pub(crate) fn vision_prefill_qwen4(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
-        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, .. }), Model::Qwen4(m), Picture::Patches { px, gh, gw }) =
-            (&self.vision, &self.model, &mm.pic) else { return Err("not a vision model".into()) };
+        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, .. }), Model::Qwen4(m)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
         let Tower::Qwen3(t) = &**tower else { return Err("not a Qwen4 projector".into()) };
         let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
-        let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]), *gh, *gw)?;
-        let pic = ferric_llama::qwen4exp::Picture { start: mm.start, rows: &rows, lines: gh / pcfg.merge, cols: gw / pcfg.merge };
-        let h = m.forward_pictures(ids, &[pic], cache)?;
+        let mut seen = Vec::with_capacity(mm.len());
+        for p in mm {
+            let Picture::Patches { px, gh, gw } = &p.pic else { return Err("not an image for this tower".into()) };
+            let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]), *gh, *gw)?;
+            seen.push((p.start, rows, gh / pcfg.merge, gw / pcfg.merge));
+        }
+        let pics: Vec<_> = seen.iter().map(|(start, rows, lines, cols)| ferric_llama::qwen4exp::Picture { start: *start, rows, lines: *lines, cols: *cols }).collect();
+        let h = m.forward_pictures(ids, &pics, cache)?;
         Ok(pollster::block_on(m.logits(&h.narrow(0, ids.len() - 1, 1).contiguous()).to_vec()))
     }
 
     /// The prefill of an image prompt on Inkling 2: the tower's rows in place of the image tokens, every
     /// position its index. Returns the last row's logits; decoding goes on as after text.
     pub(crate) fn vision_prefill_inkling(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::inkling2::Cache) -> Result<Vec<f32>, String> {
-        let (Some(Vision { kind: Kind::Inkling(t), .. }), Model::Inkling2(m, _), Picture::Pixels(p)) = (&self.vision, &self.model, &mm.pic)
-            else { return Err("not a vision model".into()) };
-        let rows = t.encode_host(p)?;
-        if rows.len() != mm.n * m.cfg.d { return Err(format!("the tower gave {} values for {} image tokens", rows.len(), mm.n)); }
-        let h = m.forward_hidden_spliced(ids, &[(mm.start, &rows)], cache)?;
+        let (Some(Vision { kind: Kind::Inkling(t), .. }), Model::Inkling2(m, _)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
+        let mut seen = Vec::with_capacity(mm.len());
+        for p in mm {
+            let Picture::Pixels(px) = &p.pic else { return Err("not an image for this tower".into()) };
+            let rows = t.encode_host(px)?;
+            if rows.len() != p.n * m.cfg.d { return Err(format!("the tower gave {} values for {} image tokens", rows.len(), p.n)); }
+            seen.push((p.start, rows));
+        }
+        let h = m.forward_hidden_spliced(ids, &seen.iter().map(|(at, rows)| (*at, &rows[..])).collect::<Vec<_>>(), cache)?;
         Ok(m.head(&h[h.len() - m.cfg.d..]))
     }
 
@@ -481,6 +510,12 @@ mod tests {
         assert!(check_mmproj(&text).unwrap_err().contains("not a vision projector"));
         assert!(check_mmproj("/nonexistent/x.gguf").is_err());
         for p in [ok, other, text] { std::fs::remove_file(p).ok(); }
+    }
+
+    #[test]
+    fn each_image_token_becomes_its_own_run() {
+        assert_eq!(with_runs(&[1, 9, 2, 9, 9, 3], 9, &[2, 1, 3]), (vec![1, 9, 9, 2, 9, 9, 9, 9, 3], vec![1, 4, 5]));
+        assert_eq!(with_runs(&[9], 9, &[1]), (vec![9], vec![0]));
     }
 
     #[test]

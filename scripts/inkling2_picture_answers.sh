@@ -18,7 +18,7 @@ S="$1"; M="$2"; P="$3"; R="${4:-}"
 cd "$(dirname "$0")/.."
 FP="${FERRIC_PORT:-18475}"; RP="${REF_PORT:-18476}"
 D="$(mktemp -d)"; O="${OUT:-$D}"; mkdir -p "$O"
-ASK="${ASK:-circle page photo large circle-thinking text}"
+ASK="${ASK:-circle page photo large circle-thinking text two two-turned three-turns}"
 PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null; wait $p 2>/dev/null; done; rm -rf "$D"' EXIT
 up() { # port pid log: /health answers 200 once the model is loaded
@@ -40,6 +40,7 @@ jobs = [("circle", fx + "/inkling2_vision/red_circle.png", "What shape is in thi
         ("photo", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 300, "none"),
         ("large", fx + "/qwen25vl/probe.ppm", "What is in this photograph? Answer in one or two sentences.", 300, "none"),
         ("circle-thinking", fx + "/inkling2_vision/red_circle.png", "What shape is in this picture, and what colour is it?", 300, None)]
+pics = {}
 for name, path, q, n, effort in jobs:
     im = Image.open(path).convert("RGB")
     if name == "large": im = im.resize((2240, 1400), Image.BICUBIC)
@@ -51,9 +52,14 @@ for name, path, q, n, effort in jobs:
     json.dump(r, open(f"{out}/{name}.req", "w"))
     if name == "circle":  # after the pictures, a question without one: nothing of them may be left
         json.dump({**r, "max_tokens": 80, "messages": [{"role": "user", "content": "What is the capital of France? Answer in one word."}]}, open(f"{out}/text.req", "w"))
-    if name == "circle":  # two pictures in one conversation: refused by name, not answered about one
-        r["messages"][0]["content"].insert(0, r["messages"][0]["content"][0])
-        json.dump(r, open(f"{out}/two.req", "w"))
+    if name in ("circle", "page"): pics[name] = r["messages"][0]["content"][0]
+# Several pictures in one conversation: beside each other in both orders, and one a turn with words between.
+which = {"type": "text", "text": "Which of these two pictures has words in it, the first or the second? Answer with one word."}
+ask = lambda name, messages: json.dump({"model": "check", "max_tokens": 80, "temperature": 0, "chat_template_kwargs": {"reasoning_effort": "none"}, "messages": messages}, open(f"{out}/{name}.req", "w"))
+ask("two", [{"role": "user", "content": [pics["circle"], pics["page"], which]}])
+ask("two-turned", [{"role": "user", "content": [pics["page"], pics["circle"], which]}])
+ask("three-turns", [{"role": "user", "content": [pics["circle"], {"type": "text", "text": "What is this?"}]}, {"role": "assistant", "content": "A shape."},
+    {"role": "user", "content": [pics["page"], {"type": "text", "text": "On which day is the market here, and what colour was the shape in the picture before?"}]}])
 PY
 ask() { for q in $ASK; do
   curl -s -m 600 "http://127.0.0.1:$1/v1/chat/completions" -H 'content-type: application/json' -d @"$D/$q.req" > "$O/$q.$2.json"; done; }
@@ -61,7 +67,6 @@ ask() { for q in $ASK; do
 "$S" "$M" --mmproj "$P" --name check --host 127.0.0.1 --port "$FP" >"$O/ferric.log" 2>&1 & FPID=$!; PIDS="$FPID"
 up "$FP" "$FPID" "$O/ferric.log" || exit 1
 ask "$FP" ferric
-curl -s -m 60 -w ' HTTP %{http_code}' "http://127.0.0.1:$FP/v1/chat/completions" -H 'content-type: application/json' -d @"$D/two.req" > "$O/two.ferric.txt"
 kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null; PIDS=""
 if [ -n "$R" ]; then
   "$R" -m "$M" --mmproj "$P" --alias check --host 127.0.0.1 --port "$RP" --jinja -c 8192 -np 1 ${REF_ARGS:--ngl 99 -ub 16 --mmproj-device BLAS} >"$O/ref.log" 2>&1 & RPID=$!; PIDS="$RPID"
@@ -72,11 +77,8 @@ fi
 python3 - "$O" "${R:+ref}" "$ASK" <<'PY'
 import json, sys
 out, ref, asked = sys.argv[1:]
-must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "large": ["bed"], "circle-thinking": ["red", "circle"], "text": ["paris"]}
+must = {"circle": ["red", "circle"], "page": ["market day", "saturday", "basket"], "photo": ["bed"], "large": ["bed"], "circle-thinking": ["red", "circle"], "text": ["paris"], "two": ["second"], "two-turned": ["first"], "three-turns": ["saturday", "red"]}
 bad, seen = [], {}
-two = open(f"{out}/two.ferric.txt").read()
-print("two pictures at once:", two[:300])
-if "one image per request" not in two or "HTTP 400" not in two: bad.append("two pictures were not refused")
 def reply(name, who):
     raw = open(f"{out}/{name}.{who}.json").read()
     try:

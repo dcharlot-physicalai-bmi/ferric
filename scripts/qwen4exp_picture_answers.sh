@@ -6,9 +6,8 @@
 #   scripts/qwen4exp_picture_answers.sh <ferric-serve> <model-00001-of-0000N.gguf> <mmproj.gguf> <llama-server | -> [<picture.png|jpg> <question> <word the answer must hold> ...]
 #
 # Asks about the two drawn pictures of tests/fixtures/qwen4exp_mm/make.py and any named after. Thinking is
-# off and temperature 0. FAILS when an answer of ferric-serve lacks its word, when a picture's prompt is not
-# as long as the reference server's, when a text question after the pictures is not answered, or when two
-# pictures in one request are not refused by name.
+# off and temperature 0; then about several of them in one conversation. FAILS when an answer of ferric-serve lacks its word, when a prompt is not
+# as long as the reference server's, or when a text question after the pictures is not answered.
 # GPU: run it under gpu-lock; each server runs only inside the hold, and is stopped by its process id.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,8 +22,8 @@ PORT=$((20000 + RANDOM % 20000))
 cat > "$T/ask.py" <<'PY'
 import base64, json, sys, time, urllib.request, urllib.error
 port, who, out = sys.argv[1], sys.argv[2], sys.argv[3]
-def post(content, n=60):
-    body = {"model": "check", "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": n, "chat_template_kwargs": {"enable_thinking": False}}
+def post(content, n=60, before=()):
+    body = {"model": "check", "messages": [*before, {"role": "user", "content": content}], "temperature": 0, "max_tokens": n, "chat_template_kwargs": {"enable_thinking": False}}
     r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try: return json.load(urllib.request.urlopen(r, timeout=900))
     except urllib.error.HTTPError as e: return {"error": e.read().decode()[:300]}
@@ -33,19 +32,29 @@ def part(path):
     return {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(open(path, "rb").read()).decode()}}
 rows, bad = [], 0
 cases = sys.argv[4:]
+def told(name, r, t, words):
+    global bad
+    if "error" in r: print(f"{who} {name}: ERROR {r['error']}"); bad = 1; rows.append([0, ""]); return
+    a, n = r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens"]
+    lacks = [w for w in words if w.lower() not in a.lower()]
+    print(f"{who} {name}: prompt {n} tokens, {time.time() - t:.1f}s: {a!r}" + (f"   LACKS {lacks}" if lacks else ""))
+    bad |= bool(lacks); rows.append([n, a])
 for i in range(0, len(cases), 3):
     pic, q, word = cases[i:i + 3]
-    t = time.time(); r = post([part(pic), {"type": "text", "text": q}])
-    if "error" in r: print(f"{who} {pic.rsplit('/', 1)[-1]}: ERROR {r['error']}"); bad = 1; rows.append([0, ""]); continue
-    a, n = r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens"]
-    ok = word.lower() in a.lower()
-    print(f"{who} {pic.rsplit('/', 1)[-1]}: prompt {n} tokens, {time.time() - t:.1f}s: {a!r}" + ("" if ok else f"   LACKS {word!r}"))
-    bad |= not ok; rows.append([n, a])
+    t = time.time(); told(pic.rsplit('/', 1)[-1], post([part(pic), {"type": "text", "text": q}]), t, [word])
+# Several pictures: beside each other in both orders, in turn, and with words between them.
+circle, page = part(cases[0]), part(cases[3])
+text = lambda s: {"type": "text", "text": s}
+which = text("Which of these two pictures has words in it, the first or the second? Answer with one word.")
+for name, content, before, words in [
+        ("circle, words", [circle, page, which], (), ["second"]), ("words, circle", [page, circle, which], (), ["first"]),
+        ("one picture a turn", [page, text("And what words are in this one? Then say again what colour the shape in the picture before it was.")],
+         ({"role": "user", "content": [circle, text("What is this?")]}, {"role": "assistant", "content": "A shape."}), ["KILN", "red"]),
+        ("words between three", [text("Picture A:"), circle, text("Picture B:"), page, text("Picture C:"), circle, text("Which two of A, B and C are the same? Answer with the two letters.")], (), ["A", "C"])]:
+    t = time.time(); told(name, post(content, before=before), t, words)
 if who == "ferric":
     r = post("What is the capital of France? Answer in one word.")
     a = r.get("choices", [{}])[0].get("message", {}).get("content", str(r)); print(f"{who} text after the pictures: {a!r}"); bad |= "paris" not in a.lower()
-    r = post([part(cases[0]), part(cases[3]), {"type": "text", "text": "Compare them."}])
-    print(f"{who} two pictures in one request: {r.get('error', r)!r}"[:240]); bad |= "one image per request" not in r.get("error", "")
 json.dump(rows, open(out, "w")); sys.exit(bad)
 PY
 up() { for _ in $(seq 1 600); do kill -0 "$PID" 2>/dev/null || return 1; curl -sf "http://127.0.0.1:$PORT/health" > /dev/null && return 0; sleep 1; done; return 1; }
