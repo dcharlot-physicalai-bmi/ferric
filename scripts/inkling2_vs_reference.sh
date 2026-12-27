@@ -111,6 +111,8 @@
 #     free-running      the same for the first three; 1255 ids: 6.3e-1, 100 of 1286 rows over 1e-3 (argmax still on every
 #                       row, greedy 32 of 32). One choice of 61,728 fell the other way on the same scores: position 1186,
 #                       visit 36, margin 8.8e-6 with 1.7e-5 of noise in that decision's scores; 12 more followed from it.
+#     And with those 20 on the device too, the same day: imposed 5.3e-4 at 443 and 1255 ids, free-running the same one
+#     choice, 6.3e-1 and 100 rows; 61,728 choices on the reference's state, 1 other.
 #   Decode-by-one and chunks of 37 vs one prefill: 0. UD-Q4_K_XL, the other file with Q8_0 experts, was not taken here.
 #
 # Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize,

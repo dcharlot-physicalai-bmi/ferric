@@ -598,7 +598,8 @@ pub const REGISTRY: &[Arch] = &[
            note: "Inkling-2-Mini (128 experts, top-8; 24 blocks of which 6..18 run 3 times through \
                   loop controllers, so 48 layer visits each with its own KV and conv state): \
                   relative-position attention with a per-query sink, short convolutions on K, V and \
-                  both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale. \
+                  both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale, \
+                  or in Q5_K, Q8_0, IQ4_NL or IQ4_XS. \
                   THE WHOLE FORWARD PASS RUNS ON THE DEVICE since 2026-12-26 (inkling2_dev.rs, kernels \
                   in ferric-tensor ink2.rs): a decoded token is one readback, its logits. \
                   FERRIC_INKLING2_HOST=1 computes everything on the host (the path first verified). \
