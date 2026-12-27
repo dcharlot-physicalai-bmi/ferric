@@ -419,7 +419,7 @@ copied: every token multiplies by all of it, so left in the file it would be hel
 | tokens/s after 12 / 58 / 420 ids | 61.9 / 61.5 / 58.2 | 23.4 / 23.6 / 24.2 | 22.5 / 22.6 / 24.3 |
 | prompt, ids/s, logits for every row | 74 / 307 / 378 | 17 / 42 / 103 | 16 / 40 / 97 |
 
-## Three findings that decide how to use it
+## Four findings that decide how to use it
 
 ### 1. Reading the file's pages costs nothing; the file's layout costs something
 
@@ -493,6 +493,20 @@ So the import is opt-in only (`FERRIC_FILE_ADOPT_VULKAN`) and must not be set on
 On Vulkan, file-backed mode takes ONE copy of the raw bytes and runs the same kernel; the holding
 budget still bounds how much is held at once. `--file-weights` with no value means `auto`, which
 leaves such a machine on the packed path, since there the packed kernels are the faster ones.
+
+### 4. On NVIDIA, closing a device while another thread submits can lock both up
+
+Driver 595.78 on a Thor, 27 December 2026. The unit tests open and close a device each, eight at a time, and stopped for good
+in two crates of three, the graphics unit idle. The stacks: one thread in `vkDestroyDevice` waits for a thread of the driver's
+to end; that one, ending, waits for a lock; four others, submitting to devices of their own, wait for a second lock. Who holds
+which is not to be seen, but it fits two locks taken in opposite orders. A server is not touched: it opens one device and
+keeps it. The tests run there one at a time:
+
+```
+cargo test --release -p ferric-tensor -p ferric-serve -p ferric-llama --lib -- --test-threads=1
+```
+
+A program that lets one model go while another answers would meet it, and nothing here guards against that.
 
 ## Not done
 
