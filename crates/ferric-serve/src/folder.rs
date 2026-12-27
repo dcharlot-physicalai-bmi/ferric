@@ -1,4 +1,4 @@
-//! **A folder on the command line that is not a chat model**: speech to text, distances out of a picture, and
+//! **A folder on the command line that is not a chat model**: speech to text, text to speech, distances out of a picture, and
 //! whatever comes next. `ferric-serve <folder> --name X --port N` reads the folder's `config.json`; when its
 //! `model_type` is one of [`FAMILIES`], the model is loaded and this small server runs instead of the chat one.
 //!
@@ -40,6 +40,7 @@ type Load = fn(&Arc<Context>, &Path) -> Result<Box<dyn FolderModel>, String>;
 const FAMILIES: &[(&str, Load)] = &[
     (crate::depth::KIND, crate::depth::load),
     (ferric_llama::cohere_asr::MODEL_TYPE, crate::speech::load),
+    (ferric_llama::caramel2::MODEL, crate::say::load),
 ];
 
 /// Load `path` when it is a folder of one of [`FAMILIES`]. `Ok(None)`: it is not, and the chat server goes on.
@@ -60,8 +61,8 @@ pub(crate) fn open(path: &str) -> Result<Option<Box<dyn FolderModel>>, String> {
 
 fn model_type(dir: &Path) -> Option<String> {
     let c: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    // Depth Pro 2's settings do not name it; they are known by what only they have.
-    let unnamed = ferric_llama::depthpro2::is_family(&c).then_some(crate::depth::KIND);
+    // Depth Pro 2's settings do not name it; they are known by what only they have. Caramel 2's say it in a field of their own.
+    let unnamed = if ferric_llama::depthpro2::is_family(&c) { Some(crate::depth::KIND) } else { c["model"].as_str().filter(|m| *m == ferric_llama::caramel2::MODEL) };
     Some(c["model_type"].as_str().or(unnamed)?.to_string())
 }
 

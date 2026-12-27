@@ -72,6 +72,7 @@ mod batchapi;
 pub mod fit;
 mod local;
 mod folder;
+mod say;
 mod sound;
 mod speech;
 pub use local::LocalModel;
@@ -122,6 +123,8 @@ impl Model {
                                 examples; it cannot serve chat or completions"),
             R::CohereAsr => Err("a speech recogniser: it takes a waveform and returns text. Start the \
                                  server on its folder; it answers /v1/audio/transcriptions, not chat"),
+            R::Caramel2 => Err("a voice: it takes text and returns speech. Start the server on its \
+                                folder; it answers /v1/audio/speech, not chat"),
         }
     }
 
@@ -147,7 +150,7 @@ impl Model {
             R::Inkling2 => Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(ctx, g)?, ctx.clone()),
             // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
             R::Qwen4 => Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load_with(ctx, g, q4_draft_k().is_some())?),
-            R::Cosmos | R::Parakeet | R::CohereAsr | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
+            R::Cosmos | R::Parakeet | R::CohereAsr | R::Caramel2 | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
         })
     }
 
@@ -3121,7 +3124,8 @@ mod batching_support {
                                           | ferric_llama::arch::Runtime::ModernBert
                                           | ferric_llama::arch::Runtime::Cosmos
                                           | ferric_llama::arch::Runtime::Parakeet
-                                          | ferric_llama::arch::Runtime::CohereAsr),
+                                          | ferric_llama::arch::Runtime::CohereAsr
+                                          | ferric_llama::arch::Runtime::Caramel2),
                         "{} is Status::Verified but this server refuses it: {why}", a.name);
             }
         }
@@ -3143,7 +3147,7 @@ mod batching_support {
         let mut expect: Vec<&str> = REGISTRY.iter()
             .filter(|a| a.status.runnable()
                         && matches!(a.runtime, Runtime::Bert | Runtime::ModernBert
-                                               | Runtime::Cosmos | Runtime::Parakeet | Runtime::CohereAsr))
+                                               | Runtime::Cosmos | Runtime::Parakeet | Runtime::CohereAsr | Runtime::Caramel2))
             .map(|a| a.name).collect();
         refused.sort(); expect.sort();
         assert_eq!(refused, expect,

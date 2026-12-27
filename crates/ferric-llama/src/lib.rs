@@ -116,6 +116,9 @@ pub mod parakeet;       // NVIDIA Parakeet / Nemotron-ASR: Conformer encoder + R
 pub mod mimo_asr;       // Xiaomi MiMo-V2.5-ASR: audio tokenizer (RVQ) + patch encoder + Qwen2 LM
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cohere_asr;     // Cohere Transcribe 2.0 from its MLX safetensors folder: Conformer encoder + cached decoder
+#[cfg(not(target_arch = "wasm32"))]
+pub mod caramel2;       // Caramel 2 by Cloudy: English text to speech, a flow a patch behind two cached transformers, and a vocoder
+pub mod mlx_random;     // MLX's random numbers, for models published to run there
 pub mod unipc;
 
 pub mod arch;

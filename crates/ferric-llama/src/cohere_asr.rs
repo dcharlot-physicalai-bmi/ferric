@@ -122,22 +122,22 @@ impl Cfg {
 // ---- the weights ----
 
 /// The open folder: names to places in the file, and the file's mapping.
-struct Folder { ctx: Arc<Context>, st: SafeTensors }
+pub(crate) struct Folder { pub ctx: Arc<Context>, pub st: SafeTensors }
 impl Folder {
-    fn place(&self, name: &str) -> Result<(Arc<FileMap>, u64, usize), String> {
+    pub fn place(&self, name: &str) -> Result<(Arc<FileMap>, u64, usize), String> {
         let (path, at, len) = self.st.file_range(name).ok_or_else(|| format!("the model has no tensor {name}"))?;
         Ok((crate::qwen35::file_map(path.to_path_buf()).ok_or_else(|| format!("cannot map {}", path.display()))?, at, len))
     }
-    fn floats(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
+    pub fn floats(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.st.get(name)?;
         if t.data.len() != n { return Err(format!("{name} is {:?}, and {n} numbers were expected", t.shape)); }
         Ok(t.data)
     }
-    fn tensor(&self, name: &str, shape: &[usize]) -> Result<Tensor, String> {
+    pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<Tensor, String> {
         Ok(Tensor::from_vec(&self.ctx, &self.floats(name, shape.iter().product())?, shape))
     }
     /// The matrix `name.weight`, `[rows, cols]`, with `name.bias` when `bias`.
-    fn mat(&self, name: &str, rows: usize, cols: usize, bias: bool) -> Result<FileMat, String> {
+    pub fn mat(&self, name: &str, rows: usize, cols: usize, bias: bool) -> Result<FileMat, String> {
         let w = format!("{name}.weight");
         let e = self.st.info(&w).ok_or_else(|| format!("the model has no tensor {w}"))?;
         if !cols.is_multiple_of(64) { return Err(format!("{w} has {cols} inputs, not a multiple of 64")); }
@@ -580,7 +580,7 @@ mod mel {
             let (n, m) = (sound.len(), self.mels);
             let frames = n / self.hop;
             if frames == 0 { return (Vec::new(), 0); }
-            let mut x: Vec<f64> = if self.dither > 0.0 { sound.iter().zip(super::noise::normal(n)).map(|(s, z)| *s as f64 + self.dither * z as f64).collect() }
+            let mut x: Vec<f64> = if self.dither > 0.0 { sound.iter().zip(crate::mlx_random::normal(crate::mlx_random::key(n as u64), n)).map(|(s, z)| *s as f64 + self.dither * z as f64).collect() }
                                   else { sound.iter().map(|s| *s as f64).collect() };
             for i in (1..n).rev() { x[i] -= PRE_EMPHASIS * x[i - 1]; }
             let mut out = vec![0f64; frames * m];
@@ -648,69 +648,10 @@ mod mel {
     }
 }
 
-/// MLX's `random.normal(shape=[n], key=random.key(n))`: threefry bits, a uniform draw, the inverse of the error function.
-mod noise {
-    fn threefry(key: [u32; 2], mut a: u32, mut b: u32) -> (u32, u32) {
-        let ks = [key[0], key[1], key[0] ^ key[1] ^ 0x1BD1_1BDA];
-        const TURNS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
-        a = a.wrapping_add(ks[0]);
-        b = b.wrapping_add(ks[1]);
-        for i in 0..5 {
-            for r in TURNS[i % 2] { a = a.wrapping_add(b); b = b.rotate_left(r) ^ a; }
-            a = a.wrapping_add(ks[(i + 1) % 3]);
-            b = b.wrapping_add(ks[(i + 2) % 3]).wrapping_add(i as u32 + 1);
-        }
-        (a, b)
-    }
-
-    #[allow(clippy::excessive_precision)]
-    fn inverse_erf(a: f32) -> f32 {
-        let t = a.mul_add(-a, 1.0).ln();
-        let c: &[f32] = if t.abs() > 6.125 {
-            &[3.03697567e-10, 2.93243101e-8, 1.22150334e-6, 2.84108955e-5, 3.93552968e-4, 3.02698812e-3, 4.83185798e-3, -2.64646143e-1, 8.40016484e-1]
-        } else {
-            &[5.43877832e-9, 1.43285448e-7, 1.22774793e-6, 1.12963626e-7, -5.61530760e-5, -1.47697632e-4, 2.31468678e-3, 1.15392581e-2, -2.32015476e-1, 8.86226892e-1]
-        };
-        a * c[1..].iter().fold(c[0], |p, k| p.mul_add(t, *k))
-    }
-
-    pub fn normal(n: usize) -> Vec<f32> {
-        let key = [(n as u64 >> 32) as u32, n as u32];
-        let below_one = 1f32.next_down();
-        let low = (-1f32).next_up();
-        let z = |bits: u32| std::f32::consts::SQRT_2 * inverse_erf((1.0 - low) * (bits as f32 / u32::MAX as f32).min(below_one) + low);
-        let half = n / 2;
-        let mut out = vec![0f32; n];
-        let (first, rest) = out.split_at_mut(half);
-        // An odd count has a draw of its own in the middle.
-        let second = if n % 2 == 1 { rest[0] = z(threefry(key, half as u32, 0).0); &mut rest[1..] } else { rest };
-        let skip = (n - half) as u32;
-        for (i, (a, b)) in first.iter_mut().zip(second).enumerate() {
-            let (x, y) = threefry(key, i as u32, skip + i as u32);
-            (*a, *b) = (z(x), z(y));
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// `mx.random.normal((n,), key=mx.random.key(n))`, mlx 0.33.0.
-    #[test]
-    fn the_noise_is_mlx_s() {
-        for (n, want) in NOISE {
-            let got = noise::normal(*n);
-            for (i, w) in want.iter() { assert!((got[*i] - w).abs() <= 1e-6 * w.abs().max(1.0), "n {n} at {i}: {} for {w}", got[*i]); }
-        }
-    }
-    const NOISE: &[(usize, &[(usize, f32)])] = &[
-        (6, &[(0, 3.8951412e-01), (1, -1.3675034e+00), (2, -1.3300824e+00), (3, 6.2018806e-01), (4, -9.7854275e-01), (5, -1.2162571e+00)]),
-        (7, &[(0, -2.2590871e+00), (1, -3.0747372e-01), (2, -4.2510951e-01), (3, 2.7590105e-01), (4, 5.8008486e-01), (6, 1.1208904e+00)]),
-        (1001, &[(0, 9.8358232e-01), (1, 1.3961409e+00), (499, 2.2713554e+00), (500, -4.2503828e-01), (501, -6.6245168e-01), (1000, -9.6634261e-02)]),
-        (16077, &[(0, -6.0631156e-01), (1, 3.3551225e-01), (8037, 1.2003049e+00), (8038, -7.1666092e-02), (8039, -2.0604577e+00), (16076, -4.2113441e-01)])];
 
     /// The published front end (mlx-audio 0.6.13), noise and all, on a sound that sweeps and swells.
     #[test]

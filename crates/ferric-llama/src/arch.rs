@@ -62,6 +62,9 @@ pub enum Runtime {
     /// `crate::cohere_asr` — Conformer encoder + autoregressive decoder. SPEECH: waveform in, text out,
     /// from an MLX safetensors folder; `ferric-serve <folder>` serves it by itself, not as a chat model.
     CohereAsr,
+    /// `crate::caramel2` — two cached transformers, a flow and a vocoder. SPEECH: text in, a waveform out, from its
+    /// safetensors folder only.
+    Caramel2,
     /// [`crate::hyv4`] — hyper-connections, gated MLA with a learnable sink, the DSA lightning
     /// indexer, and DeepSeekMoE with a clamped SwiGLU.
     ///
@@ -86,6 +89,7 @@ impl Runtime {
             Runtime::NemotronH => "nemotron_h",
             Runtime::Parakeet => "parakeet",
             Runtime::CohereAsr => "cohere_asr",
+            Runtime::Caramel2 => "caramel2",
             Runtime::Dense => "dense",
             Runtime::Hybrid => "hybrid",
             Runtime::Lfm2 => "lfm2",
@@ -673,6 +677,18 @@ pub const REGISTRY: &[Arch] = &[
                   alone). No natural speech, noise or accents were tried. Always punctuated. Not done here: word \
                   times (the alignment heads are not read), streaming, a folder that is not quantized (its reader \
                   is unit-tested, no such model was run)" },
+    Arch { name: "caramel-2", runtime: Runtime::Caramel2, status: Status::Verified,
+           note: "Caramel-2 by Cloudy (cloudy.so, Apache License 2.0): text in, a waveform out, not a chat model. Opens \
+                  its maker's folder (BF16; the vocoder F32), the model's weights used from the file's own pages on \
+                  Metal. Compared on an M5 Max with the maker's caramel.py on mlx 0.32.5, two speeches (25 and 36 \
+                  patches; both voices, two tones), its noise and patches fed in: against its f32 run on the \
+                  processor every stage up to the patches is off by at most 2.6e-5 with FERRIC_MLX_PORTABLE=1 and by \
+                  5e-4 to 2.3e-3 as a rule (2.5e-2 at worst) on Metal 4's tensor units, where the maker's own BF16 run \
+                  is off by 2e-3 to 2.3e-2 (2.9e-1); vocoder and mastering by at most 3.9e-5. The token ids of 6,021 \
+                  texts are identical. Left to itself it speaks as well and not bit for bit the same, as the maker's \
+                  own runs in two precisions do: Cohere Transcribe 2.0 heard 69 of 80 sentences word for word, 74 of \
+                  the maker's. The two voices of the folder. Not done here: a voice from a recording, the trip through \
+                  Opus that the maker's mastering makes where it finds ffmpeg" },
 ];
 
 /// Why a checkpoint cannot be served.
@@ -867,6 +883,8 @@ mod tests {
                 Runtime::ModernBert => false,
                 // Speech: takes a WAVEFORM, not tokens.
                 Runtime::Parakeet | Runtime::CohereAsr => false,
+                // The other way round: a waveform is what comes out.
+                Runtime::Caramel2 => false,
             };
             // A row that does not generate text must say so in its note, because every summary of
             // this registry reads like a list of chat models otherwise.
