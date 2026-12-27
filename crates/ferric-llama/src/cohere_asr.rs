@@ -22,9 +22,11 @@
 use ferric_core::Context;
 use ferric_load::SafeTensors;
 use ferric_tensor::filew::FileMap;
+use ferric_tensor::mlxq::step::{Decoder, LayerWeights, Sizes};
 use ferric_tensor::mlxq::{attention, depthwise_silu, norm_rotate, rotary_table, FileMat};
-use ferric_tensor::{append2, batch, nn, KvBuf, Tensor};
+use ferric_tensor::{batch, Tensor};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -157,45 +159,6 @@ impl Folder {
     }
 }
 
-/// The token table: one row at a time from the file for an input, all of it for the scores.
-struct Embedding { head: FileMat, map: Arc<FileMap>, codes: u64, low: Option<(u64, u64)>, width: usize }
-impl Embedding {
-    fn open(f: &Folder, name: &str, vocab: usize, width: usize) -> Result<Embedding, String> {
-        let head = f.mat(name, vocab, width, false)?;
-        let (map, codes, _) = f.place(&format!("{name}.weight"))?;
-        // `mat` has compared the sizes of these two with the codes'.
-        let low = match f.st.info(&format!("{name}.scales")) {
-            None => None,
-            Some(_) => {
-                let ((a, s, _), (b, o, _)) = (f.place(&format!("{name}.scales"))?, f.place(&format!("{name}.biases"))?);
-                if !Arc::ptr_eq(&a, &map) || !Arc::ptr_eq(&b, &map) { return Err(format!("{name} is spread over several files")); }
-                Some((s, o))
-            }
-        };
-        Ok(Embedding { head, map, codes, low, width })
-    }
-    fn rows(&self, ids: &[u32]) -> Vec<f32> {
-        let bf = |b: &[u8]| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
-        let mut out = Vec::with_capacity(ids.len() * self.width);
-        for &id in ids {
-            let id = id as u64;
-            match self.low {
-                Some((s, o)) => {
-                    let n = self.width / 64;
-                    let at = |p: u64| self.map.bytes(p + id * 2 * n as u64, 2 * n);
-                    let codes = self.map.bytes(self.codes + id * self.width as u64, self.width);
-                    for ((c, s), o) in codes.chunks_exact(64).zip(at(s).chunks_exact(2)).zip(at(o).chunks_exact(2)) {
-                        let (s, o) = (bf(s), bf(o));
-                        out.extend(c.iter().map(|&q| q as f32 * s + o));
-                    }
-                }
-                None => out.extend(self.map.bytes(self.codes + id * 2 * self.width as u64, 2 * self.width).chunks_exact(2).map(bf)),
-            }
-        }
-        out
-    }
-}
-
 struct Mlp { norm: Tensor, gate: FileMat, up: FileMat, down: FileMat }
 impl Mlp {
     fn open(f: &Folder, norm: &str, at: &str, width: usize, ff: usize, bias: bool) -> Result<Mlp, String> {
@@ -262,10 +225,9 @@ pub struct CohereAsr {
     out_norm: Tensor,
     enc_rope: Tensor,
     bridge: FileMat,
-    embed: Embedding,
+    embed: FileMat,
     layers: Vec<Layer>,
-    dec_norm: Tensor,
-    dec_rope: Tensor,
+    decoder: RefCell<Decoder>,
     budget: usize,
 }
 
@@ -282,11 +244,6 @@ pub struct Segment {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transcript { pub text: String, pub segments: Vec<Segment>, pub prompt_tokens: usize }
-
-/// What a decoder layer keeps while a piece is written: its own rows, and the sound's keys and values.
-struct Seen { k: KvBuf, v: KvBuf, sound_k: Tensor, sound_v: Tensor }
-/// A piece being written.
-pub struct Writing { layers: Vec<Seen>, len: usize }
 
 impl CohereAsr {
     /// Open the folder. No weight is copied that can be used where it lies.
@@ -327,15 +284,22 @@ impl CohereAsr {
         }
         let budget = MAX_TOKENS.min(c.max_positions.saturating_sub(prompt.len()));
         let rows = (c.piece_s * c.sample_rate / c.hop).div_ceil(8) + 1;
+        let embed = f.mat("model.decoder.embed_tokens", c.vocab, c.dec_width, false)?;
+        let sizes = Sizes { width: c.dec_width, heads: c.dec_heads, kv_heads: c.dec_kv_heads, eps: c.dec_eps, rows: prompt.len() + budget, memory: rows };
+        let turns = rotary_table(ctx, sizes.rows, c.dec_width / c.dec_heads, c.dec_theta);
+        let weights: Vec<LayerWeights> = layers.iter().map(|l| LayerWeights {
+            own_norm: &l.own.norm, own: l.own.mats(), own_q_norm: &l.own.q_norm, own_k_norm: &l.own.k_norm,
+            cross_norm: &l.cross.norm, cross_q: &l.cross.q, cross_o: &l.cross.o, cross_q_norm: &l.cross.q_norm,
+            mlp_norm: &l.mlp.norm, gate: &l.mlp.gate, up: &l.mlp.up, down: &l.mlp.down,
+        }).collect();
+        let decoder = Decoder::new(ctx, sizes, &embed, &weights, &f.tensor("model.decoder.norm.weight", &[c.dec_width])?, &turns);
         Ok(CohereAsr {
             enc_rope: rotary_table(ctx, rows, c.enc_width / c.enc_heads, c.enc_theta),
-            dec_rope: rotary_table(ctx, prompt.len() + budget, c.dec_width / c.dec_heads, c.dec_theta),
+            decoder: RefCell::new(decoder),
             out_norm: f.tensor("model.encoder.out_norm.weight", &[c.enc_width])?,
             bridge: f.mat("model.decoder.proj", c.dec_width, c.enc_width, false)?,
-            embed: Embedding::open(&f, "model.decoder.embed_tokens", c.vocab, c.dec_width)?,
-            dec_norm: f.tensor("model.decoder.norm.weight", &[c.dec_width])?,
             ear: mel::Mel::new(c.mels, c.sample_rate, c.hop, c.dither),
-            ctx: ctx.clone(), cfg: c, prompt, pieces, sub, blocks, layers, budget,
+            ctx: ctx.clone(), cfg: c, prompt, pieces, sub, blocks, layers, embed, budget,
         })
     }
 
@@ -345,7 +309,7 @@ impl CohereAsr {
     pub fn modes(&self) -> &[String] { &self.prompt.modes }
     /// `(held beside the file, read from the file, whether the file's own pages are what is read)`, in bytes.
     pub fn weights(&self) -> (u64, usize, bool) {
-        let mut all = vec![&self.sub.out, &self.sub.point[0], &self.sub.point[1], &self.bridge, &self.embed.head];
+        let mut all = vec![&self.sub.out, &self.sub.point[0], &self.sub.point[1], &self.bridge, &self.embed];
         for b in &self.blocks { all.extend(b.ff1.mats()); all.extend(b.attn.mats()); all.extend([&b.conv.enter, &b.conv.leave]); all.extend(b.ff2.mats()); }
         for l in &self.layers { all.extend(l.own.mats()); all.extend(l.cross.mats()); all.extend(l.mlp.mats()); }
         (all.iter().map(|m| m.side_bytes()).sum(), all.iter().map(|m| m.file_bytes()).sum(), all.iter().all(|m| m.in_place()))
@@ -376,16 +340,10 @@ impl CohereAsr {
     fn write(&self, sound: &[f32], prompt: &[u32]) -> (Vec<u32>, bool) {
         let (mel, frames) = self.ear.hear(sound);
         if frames == 0 { return (Vec::new(), false); }
-        let memory = self.encode(&mel, frames, |_, _| {});
-        let mut w = self.begin(&memory);
-        let mut out = Vec::new();
-        let mut next = best(&self.step(&mut w, prompt, false));
-        while next != self.cfg.eos {
-            out.push(next);
-            if out.len() == self.budget { return (out, true); }
-            next = best(&self.step(&mut w, &[next], false));
-        }
-        (out, false)
+        self.begin(&self.encode(&mel, frames, |_, _| {}));
+        let out = self.decoder.borrow_mut().write(prompt, self.cfg.eos, self.budget);
+        let cut = out.len() == self.budget;
+        (out, cut)
     }
 
     /// Mel frames of one piece, `[frames, mels]`: what [`Self::encode`] takes.
@@ -431,49 +389,15 @@ impl CohereAsr {
         s.out.apply(&x.reshape(&[h, w, ch]).permute(&[0, 2, 1]).contiguous().reshape(&[h, ch * w]))
     }
 
-    /// Start writing from what [`Self::encode`] gave.
-    pub fn begin(&self, memory: &Tensor) -> Writing {
-        let c = &self.cfg;
-        let layers = batch(&self.ctx, || self.layers.iter().map(|l| Seen {
-            k: KvBuf::default(), v: KvBuf::default(),
-            sound_k: norm_rotate(&l.cross.k.apply(memory), &l.cross.k_norm, c.dec_eps, None), sound_v: l.cross.v.apply(memory),
+    /// Turn the decoder to what [`Self::encode`] gave, with nothing written yet.
+    pub fn begin(&self, memory: &Tensor) {
+        let heard: Vec<(Tensor, Tensor)> = batch(&self.ctx, || self.layers.iter().map(|l| {
+            (norm_rotate(&l.cross.k.apply(memory), &l.cross.k_norm, self.cfg.dec_eps, None), l.cross.v.apply(memory))
         }).collect());
-        Writing { layers, len: 0 }
+        self.decoder.borrow_mut().begin(&heard);
     }
-
-    /// Take `ids` in and give the scores of what follows the last of them, or with `all` of what follows each.
-    pub fn step(&self, w: &mut Writing, ids: &[u32], all: bool) -> Vec<f32> {
-        let (c, t) = (&self.cfg, ids.len());
-        let scores = batch(&self.ctx, || {
-            let mut x = Tensor::from_vec(&self.ctx, &self.embed.rows(ids), &[t, c.dec_width]);
-            for (l, seen) in self.layers.iter().zip(&mut w.layers) {
-                let n = x.rmsnorm(&l.own.norm, c.dec_eps);
-                let turn = |m: &FileMat, g: &Tensor| norm_rotate(&m.apply(&n), g, c.dec_eps, Some((&self.dec_rope, w.len)));
-                let q = turn(&l.own.q, &l.own.q_norm);
-                let (k, v) = append2(&self.ctx, &mut seen.k, &turn(&l.own.k, &l.own.k_norm), &mut seen.v, &l.own.v.apply(&n));
-                let a = if t == 1 { nn::decode_attention(&q, &k, &v, c.dec_heads, c.dec_kv_heads, 0.0) }
-                        else { q.flash_attention_prefill_at(&k, &v, c.dec_heads, c.dec_kv_heads, c.dec_width / c.dec_heads, w.len) };
-                x = l.own.o.add_to(&a, &x, 1.0);
-                let n = x.rmsnorm(&l.cross.norm, c.dec_eps);
-                let q = norm_rotate(&l.cross.q.apply(&n), &l.cross.q_norm, c.dec_eps, None);
-                let a = if t == 1 { nn::decode_attention(&q, &seen.sound_k, &seen.sound_v, c.dec_heads, c.dec_heads, 0.0) }
-                        else { nn::full_attention_kv(&q, &seen.sound_k, &seen.sound_v, c.dec_heads, c.dec_heads) };
-                x = l.cross.o.add_to(&a, &x, 1.0);
-                x = l.mlp.on(&x, c.dec_eps, 1.0);
-            }
-            if !all && t > 1 { x = x.narrow(0, t - 1, 1).contiguous(); }
-            self.embed.head.apply(&x.rmsnorm(&self.dec_norm, c.dec_eps))
-        });
-        w.len += t;
-        pollster::block_on(scores.to_vec())
-    }
-}
-
-/// The first of the largest.
-fn best(scores: &[f32]) -> u32 {
-    let mut b = 0;
-    for (i, v) in scores.iter().enumerate() { if *v > scores[b] { b = i; } }
-    b as u32
+    /// Take in one token and give the scores of what follows it.
+    pub fn feed(&self, id: u32) -> Vec<f32> { self.decoder.borrow_mut().feed(id) }
 }
 
 // ---- cutting a long recording ----

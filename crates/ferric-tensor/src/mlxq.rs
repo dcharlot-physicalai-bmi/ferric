@@ -36,6 +36,8 @@ pub const MIN_ROWS: usize = 16;
 const GROUP: usize = 64;
 const NO_BIAS: u32 = u32::MAX;
 
+pub mod step;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind { Affine8, Bf16 }
 impl Kind { fn bytes(self) -> usize { match self { Kind::Affine8 => 1, Kind::Bf16 => 2 } } }
@@ -412,19 +414,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 mod tests {
     use super::*;
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
-        fn unit(&mut self) -> f32 { (self.next() % 2_000_001) as f32 / 1e6 - 1.0 }
+        pub(super) fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+        pub(super) fn unit(&mut self) -> f32 { (self.next() % 2_000_001) as f32 / 1e6 - 1.0 }
     }
-    fn ctx() -> Option<Arc<Context>> { pollster::block_on(Context::new()).ok().map(Arc::new) }
+    pub(super) fn ctx() -> Option<Arc<Context>> { pollster::block_on(Context::new()).ok().map(Arc::new) }
     fn bf16(v: f32) -> u16 { (v.to_bits() >> 16) as u16 }
     fn bf16_back(v: u16) -> f64 { f32::from_bits((v as u32) << 16) as f64 }
     fn read(t: &Tensor) -> Vec<f32> { pollster::block_on(t.to_vec()) }
     fn bytes(v: &[u16]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
     /// A matrix written `off` bytes past a word in a file of its own, and its numbers in f64 as the format defines them.
-    fn matrix(ctx: &Arc<Context>, rng: &mut Rng, kind: Kind, off: usize, rows: usize, cols: usize, with_bias: bool, tag: &str) -> (FileMat, Vec<f64>, Vec<f64>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matrix(ctx: &Arc<Context>, rng: &mut Rng, kind: Kind, off: usize, rows: usize, cols: usize, with_bias: bool, tag: &str) -> (FileMat, Vec<f64>, Vec<f64>) {
         let mut file = vec![0xA5u8; 4096 + off];
         let bias: Vec<f32> = (0..rows).map(|_| rng.unit()).collect();
         let (mut scales, mut lows, mut w) = (Vec::new(), Vec::new(), Vec::new());

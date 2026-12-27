@@ -19,14 +19,9 @@ struct Speech(CohereAsr);
 pub(crate) fn load(ctx: &Arc<Context>, dir: &Path) -> Result<Box<dyn FolderModel>, String> {
     let t = std::time::Instant::now();
     let m = CohereAsr::open(ctx, dir)?;
-    // One short pass over a quiet tone, so that the first person does not wait for the kernels to be built.
+    // A quiet tone, so that the first person does not wait for the kernels to be built.
     let tone: Vec<f32> = (0..m.cfg.sample_rate).map(|i| 1e-3 * (i as f32 * 0.17).sin()).collect();
-    let (mel, frames) = m.mel(&tone);
-    let memory = m.encode(&mel, frames, |_, _| {});
-    let prompt = m.prompt("auto", &m.modes()[0])?;
-    let mut w = m.begin(&memory);
-    m.step(&mut w, &prompt, false);
-    m.step(&mut w, &prompt[..1], false);
+    m.transcribe(&tone, "auto", &m.modes()[0], |_| {})?;
     let (held, file, in_place) = m.weights();
     eprintln!("ferric-serve: speech to text in {} languages, {:.1} GB of weights {}, {:.0} MB beside them, ready in {:.1}s", m.languages().len(),
               file as f64 / 1e9, if in_place { "used from the file's own pages" } else { "copied once from the file" }, held as f64 / 1e6, t.elapsed().as_secs_f64());

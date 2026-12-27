@@ -64,20 +64,25 @@ fn main() {
             println!("{line}\nTEXT {text}");
             // Where the time goes, for the first piece, waiting for the device after each part.
             let part = &s[..s.len().min(m.cfg.piece_s * m.cfg.sample_rate)];
+            // With FERRIC_GPUPROF=1, kernel by kernel too.
+            let table = |of: &str| for (k, n, ms) in ferric_tensor::gpu_prof_take() { println!("  {of} {k:22} {n:5} x {:7.1} us = {ms:7.2} ms", ms * 1e3 / n as f64); };
+            let by_kernel = ferric_tensor::gpu_prof_start(&ctx);
             let t = Instant::now();
             let (mel, frames) = m.mel(part);
             let heard = t.elapsed();
             let memory = m.encode(&mel, frames, |_, _| {});
             pollster::block_on(memory.narrow(0, 0, 1).to_vec());
             let encoded = t.elapsed();
-            let mut w = m.begin(&memory);
-            m.step(&mut w, &m.prompt(language, mode).unwrap(), false);
+            if by_kernel { table("encoder"); ferric_tensor::gpu_prof_start(&ctx); }
+            m.begin(&memory);
+            for id in m.prompt(language, mode).unwrap() { m.feed(id); }
             let begun = t.elapsed();
             ferric_tensor::reset_op_counters();
-            for _ in 0..100 { m.step(&mut w, &[1000], false); }
+            for _ in 0..100 { m.feed(1000); }
             let (kernels, waited) = (ferric_tensor::op_counters().0 / 100, ferric_tensor::read_counters().1 as f64 / 1e8);
-            println!("PARTS mel {:.1} ms, encoder {:.1} ms, prompt {:.1} ms, {:.2} ms a token ({kernels} kernels, {waited:.2} ms of it waiting for the device)", heard.as_secs_f64() * 1e3, (encoded - heard).as_secs_f64() * 1e3,
+            println!("PARTS mel {:.1} ms, encoder {:.1} ms, prompt {:.1} ms, {:.2} ms a token by itself ({kernels} kernels, {waited:.2} ms of it waiting for the device)", heard.as_secs_f64() * 1e3, (encoded - heard).as_secs_f64() * 1e3,
                      (begun - encoded).as_secs_f64() * 1e3, (t.elapsed() - begun).as_secs_f64() * 10.0);
+            if by_kernel { table("decoder"); }
         }
         println!("footprint {:.2} GB", ferric_tensor::filew::footprint().unwrap_or(0) as f64 / 1e9);
         return;
@@ -101,9 +106,8 @@ fn main() {
         v["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect()
     });
     let prompt = m.prompt(language, mode).unwrap();
-    let mut w = m.begin(&memory);
-    let mut scores = m.step(&mut w, &prompt, true);
-    for id in forced.as_ref().unwrap_or(&first.tokens) { scores.extend(m.step(&mut w, &[*id], true)); }
+    m.begin(&memory);
+    let scores: Vec<f32> = prompt.iter().chain(forced.as_ref().unwrap_or(&first.tokens)).flat_map(|id| m.feed(*id)).collect();
     npy(&dir.join("logits.npy"), &scores, scores.len() / m.cfg.vocab);
     let ids = serde_json::json!({"prompt": prompt, "tokens": first.tokens, "frames": frames, "T": memory.shape[0], "text": whole.text,
                                  "pieces": whole.segments.iter().map(|s| [s.start, s.end]).collect::<Vec<_>>()});
