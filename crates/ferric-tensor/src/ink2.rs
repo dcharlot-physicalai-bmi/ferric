@@ -147,6 +147,8 @@ impl Kernel {
         Kernel { label, pipe, bgl }
     }
     pub fn label(&self) -> &'static str { self.label }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pipeline(&self) -> &wgpu::ComputePipeline { &self.pipe }
     /// Buffers as bindings 0.. of the kernel.
     pub fn bind(&self, ctx: &Context, bufs: &[&Buffer]) -> BindGroup {
         let entries: Vec<wgpu::BindGroupEntry> = bufs.iter().enumerate()

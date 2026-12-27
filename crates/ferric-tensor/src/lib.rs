@@ -40,6 +40,7 @@ mod attn; // causal attention in one kernel for every head width, off Metal
 mod lanes; // the norms and the delta net's steps, a row to a workgroup, off Metal
 mod four; // convolution, matrix product and attention of picture networks, four numbers at a time
 pub mod nn; // transformer blocks expressed on the general runtime
+pub mod wave; // what a vocoder adds: the snake, causal convolutions made in pieces
 pub mod optim; // optimizers (Adam)
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 pub mod metal4;

@@ -36,6 +36,7 @@ pub const MIN_ROWS: usize = 16;
 const GROUP: usize = 64;
 const NO_BIAS: u32 = u32::MAX;
 
+pub mod stack;
 pub mod step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,9 +57,11 @@ enum Then<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Mode { Plain, SwiGlu, Glu, Add }
 
-/// How a product is computed: chosen by [`FileMat::route`], or by a test.
+/// How a product is computed: chosen by [`FileMat::route`] or [`FileMat::route_few`], or by a test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route { Wgsl, TensorUnits }
+enum Route { Wgsl, TensorUnits,
+    /// Tensor units reading BF16 weights where they lie, for a few rows (`mlxq/thin.metal`).
+    Thin }
 
 /// A `[rows, cols]` matrix (`y = x·Wᵀ + b`) whose numbers stay in the model file.
 pub struct FileMat {
@@ -121,6 +124,15 @@ impl FileMat {
 
     fn route(&self, x: &Tensor) -> Route { if x.shape[0] >= MIN_ROWS && tensor_units(&self.ctx) { Route::TensorUnits } else { Route::Wgsl } }
 
+    /// For [`stack`], which multiplies a few rows many times. One row is as fast without the tensor units.
+    fn route_few(&self, rows: usize) -> Route { if rows > 1 && self.thin() { Route::Thin } else { Route::Wgsl } }
+    fn thin(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.kind == Kind::Bf16 && self.first.is_multiple_of(2) && self.rows.is_multiple_of(32) && self.cols.is_multiple_of(256) && tensor_units(&self.ctx) && metal::pipeline(&self.ctx, "thin32_plain").is_some() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+
     fn product(&self, x: &Tensor, then: Then, route: Route) -> Tensor {
         assert!(x.rank() == 2 && x.shape[1] == self.cols, "a [m, {}] input, got {:?}", self.cols, x.shape);
         let x = x.contiguous();
@@ -141,13 +153,11 @@ impl FileMat {
                                        factor.to_bits(), 0, 0, 0]);
         let out = empty(&self.ctx, m * n);
         #[cfg(target_os = "macos")]
-        if route == Route::TensorUnits {
-            let entry = metal::entry(self.kind, mode);
+        if route != Route::Wgsl {
+            let (entry, groups) = metal::entry(self.kind, mode, route, m, n);
             let (pipe, layout) = metal::pipeline(&self.ctx, entry).expect("only routed here where it builds");
-            let cols = if matches!(mode, Mode::SwiGlu | Mode::Glu) { 32 } else { 64 };
             crate::record_dispatch(&self.ctx, entry, &pipe, &layout,
-                &[&x.buf, &ca, &self.side, &cb, &b.side, residual.as_ref().map_or(&*x.buf, |r| &*r.buf), &out, &dims],
-                (n.div_ceil(cols) as u32, m.div_ceil(64) as u32, 1));
+                &[&x.buf, &ca, &self.side, &cb, &b.side, residual.as_ref().map_or(&*x.buf, |r| &*r.buf), &out, &dims], groups);
             return Tensor::from_parts(&self.ctx, out, vec![m, n]);
         }
         assert_eq!(route, Route::Wgsl);
@@ -249,6 +259,7 @@ mod metal {
     use std::borrow::Cow;
 
     const SRC: &str = include_str!("mlxq.metal");
+    const THIN: &str = include_str!("mlxq/thin.metal");
     const THREADS: u32 = 128;
     type Built = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
     thread_local! {
@@ -256,13 +267,24 @@ mod metal {
         static PIPES: std::cell::RefCell<std::collections::HashMap<(usize, &'static str), Option<Built>>> = Default::default();
     }
 
-    pub(super) fn entry(kind: Kind, mode: Mode) -> &'static str {
-        match (kind, mode) {
+    /// The kernel's name, and its workgroups for `m` rows and `n` outputs.
+    pub(super) fn entry(kind: Kind, mode: Mode, route: Route, m: usize, n: usize) -> (&'static str, (u32, u32, u32)) {
+        if route == Route::Thin {
+            let few = m <= 8;
+            let name = match (mode, few) {
+                (Mode::Plain, true) => "thin8_plain", (Mode::SwiGlu, true) => "thin8_swiglu", (Mode::Add, true) => "thin8_add",
+                (Mode::Plain, false) => "thin32_plain", (Mode::SwiGlu, false) => "thin32_swiglu", (Mode::Add, false) => "thin32_add",
+                (Mode::Glu, _) => unreachable!("no thin kernel for a GLU"),
+            };
+            return (name, (m.div_ceil(if few { 8 } else { 32 }) as u32, n.div_ceil(32) as u32, 1));
+        }
+        let cols = if matches!(mode, Mode::SwiGlu | Mode::Glu) { 32 } else { 64 };
+        (match (kind, mode) {
             (Kind::Affine8, Mode::Plain) => "mlx_affine8_plain", (Kind::Affine8, Mode::SwiGlu) => "mlx_affine8_swiglu",
             (Kind::Affine8, Mode::Glu) => "mlx_affine8_glu", (Kind::Affine8, Mode::Add) => "mlx_affine8_add",
             (Kind::Bf16, Mode::Plain) => "mlx_bf16_plain", (Kind::Bf16, Mode::SwiGlu) => "mlx_bf16_swiglu",
             (Kind::Bf16, Mode::Glu) => "mlx_bf16_glu", (Kind::Bf16, Mode::Add) => "mlx_bf16_add",
-        }
+        }, (n.div_ceil(cols) as u32, m.div_ceil(64) as u32, 1))
     }
     /// Whether this Mac's system and graphics unit take the kernels at all.
     pub(super) fn builds(ctx: &Context) -> bool { pipeline(ctx, "mlx_affine8_plain").is_some() }
@@ -281,7 +303,7 @@ mod metal {
             dev.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some("mlxq"),
                 entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: name.into(), workgroup_size: (THREADS, 1, 1) }]),
-                msl: Some(Cow::Borrowed(SRC)),
+                msl: Some(Cow::Borrowed(if name.starts_with("thin") { THIN } else { SRC })),
                 ..Default::default()
             })
         };
@@ -573,13 +595,14 @@ mod tests {
     }
 
     /// `cargo test --release -p ferric-tensor --lib mlxq::tests::rates -- --ignored --nocapture`: G multiply-adds a
-    /// second at the sizes of a speech encoder and of one decoded token.
+    /// second at the sizes of a speech encoder, of one decoded token, and of a flow's few rows.
     #[test]
     #[ignore]
     fn rates() {
         let Some(ctx) = ctx() else { return };
         let mut rng = Rng(9);
-        for (kind, m, rows, cols) in [(Kind::Affine8, 1, 1024, 1024), (Kind::Affine8, 1, 16384, 1024), (Kind::Affine8, 6, 1024, 1024), (Kind::Affine8, 64, 1280, 1280), (Kind::Affine8, 438, 1280, 3840), (Kind::Bf16, 438, 2560, 1280), (Kind::Bf16, 28000, 256, 256)] {
+        for (kind, m, rows, cols) in [(Kind::Affine8, 1, 1024, 1024), (Kind::Affine8, 1, 16384, 1024), (Kind::Affine8, 6, 1024, 1024), (Kind::Affine8, 64, 1280, 1280), (Kind::Affine8, 438, 1280, 3840), (Kind::Bf16, 438, 2560, 1280), (Kind::Bf16, 28000, 256, 256),
+                                      (Kind::Bf16, 1, 3072, 2048), (Kind::Bf16, 4, 3072, 2048), (Kind::Bf16, 22, 4096, 1024), (Kind::Bf16, 88, 4096, 1024)] {
             let (a, ..) = matrix(&ctx, &mut rng, kind, 3, rows, cols, true, "rate");
             let x = Tensor::from_vec(&ctx, &(0..m * cols).map(|_| rng.unit()).collect::<Vec<_>>(), &[m, cols]);
             for route in [Route::Wgsl, Route::TensorUnits] {
