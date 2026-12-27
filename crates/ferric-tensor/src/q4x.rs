@@ -566,9 +566,13 @@ impl Pipes {
         src.iter().map(|s| known[&s.1].clone()).collect()
     }
 }
-/// Kernels compiled at the same time, in the order of their sources.
+/// Kernels compiled at the same time, in the order of their sources. In a browser one after the other: it has no threads
+/// to hand its device to.
+#[cfg(target_arch = "wasm32")]
+fn compile(ctx: &Context, src: &[&(&'static str, String)]) -> Vec<Kernel> { src.iter().map(|(l, s)| Kernel::new(ctx, l, s)).collect() }
+#[cfg(not(target_arch = "wasm32"))]
 fn compile(ctx: &Context, src: &[&(&'static str, String)]) -> Vec<Kernel> {
-    if cfg!(target_arch = "wasm32") || src.len() < 2 { return src.iter().map(|(l, s)| Kernel::new(ctx, l, s)).collect(); }
+    if src.len() < 2 { return src.iter().map(|(l, s)| Kernel::new(ctx, l, s)).collect(); }
     std::thread::scope(|t| {
         let all: Vec<_> = src.iter().map(|(l, s)| t.spawn(move || Kernel::new(ctx, l, s))).collect();
         all.into_iter().map(|k| k.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
