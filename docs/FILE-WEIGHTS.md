@@ -136,16 +136,17 @@ check, the same text in every row):
 | | 40, on the device | 23.01 | 1.2 s | 74.8, 72.6 |
 | | 8, read in place | 7.43 | 5.2 s | 7.6, 7.1 |
 | | 4, read in place | 3.76 | 5.2 s | 7.8, 3.3 |
-| | 8, `FERRIC_Q4_HOST=0`: copied as picked | 7.86 | not noted | 24.4, 28.4 |
-| | 6, `FERRIC_Q4_HOST=0`: copied as picked | 5.88 | not noted | 24.7, 21.2 |
+| | 8, copied as picked | 7.86 | not noted | 24.4, 28.4 |
+| | 6, copied as picked | 5.88 | not noted | 24.7, 21.2 |
 | **Inkling-2-Mini UD-Q4_K_XL**, 16.2 GB, M5 Max (48 GB) | none, packed | 17.3 GB | 1.6 s | 64.7, 65.7 |
 | | 8 | 7.42 | 6.9 s | 23.6, 24.6 |
 | | 6 | 5.42 | 7.6 s | 17.8, 23.1 |
 | | 4 | 3.68 | 8.1 s | 20.8, 20.4 |
 | | 3 | 2.81 | 9.1 s | 19.1, 18.5 |
 
-On Metal, then, copying Qwen4's experts as they are picked is some three times as fast as reading them in place. It is not
-the default there: it needs 5.4 GB where the other runs in 3, and its last digits are the device path's.
+On Metal, then, copying Qwen4's experts as they are picked is some three times as fast as reading them in place, and its last
+digits are those of the model held whole. So that is what happens wherever there is room for everything but the experts and half a
+GB of those; below that, and down to 3 GB, the file is read in place.
 
 On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
 and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling

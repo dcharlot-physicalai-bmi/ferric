@@ -546,10 +546,11 @@ pub enum Held {
 struct Asked {
     /// The device kernels can run this file.
     runs: bool,
-    /// It fits with its weights in memory.
+    /// It fits with its weights in memory, and with all but its experts there and some room for those.
     fits: bool,
-    /// Said by whoever planned the load ([`hold_whole`]).
-    whole: Option<bool>,
+    fits_but_experts: bool,
+    /// Said by whoever planned the load ([`hold`]).
+    said: Option<Held>,
     /// `FERRIC_FILE_WEIGHTS=experts`, and `FERRIC_Q4_HOST=0`.
     only_experts: bool,
     device: bool,
@@ -560,11 +561,12 @@ struct Asked {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn held(a: Asked) -> Held {
-    let whole = a.whole.unwrap_or(a.fits);
-    if !a.runs { if a.in_place && !whole && !a.only_experts { Held::File } else { Held::Host } }
+    if let Some(said) = a.said && (a.runs || matches!(said, Held::File | Held::Host)) { return said; }
+    if !a.runs { if a.in_place && !a.fits && !a.only_experts { Held::File } else { Held::Host } }
     else if a.only_experts { Held::Experts }
-    else if whole { Held::Whole }
-    else if a.in_place && !a.device { Held::File }
+    else if a.fits { Held::Whole }
+    // Copying the experts is about four times as fast as running from the host, where there is room to.
+    else if a.in_place && !a.device && !(a.kept && a.fits_but_experts) { Held::File }
     else if a.kept { Held::Experts }
     else { Held::Whole } // and whoever asked for the bound finds that it does not fit
 }
@@ -574,10 +576,15 @@ fn held(a: Asked) -> Held {
 #[cfg(not(target_arch = "wasm32"))]
 const LONG: usize = 16384;
 
-/// The next loads hold the weights whole (`Some(true)`) or leave them in the file (`Some(false)`), if the device kernels can
-/// run the file: a server that plans a load has counted what the loader cannot know of, a picture tower. `None` leaves it to the loader.
-pub fn hold_whole(whole: Option<bool>) { WHOLE.store(match whole { None => 0, Some(true) => 1, Some(false) => 2 }, Relaxed); }
-static WHOLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Room for the experts, beside all else, from which it pays to copy them.
+#[cfg(not(target_arch = "wasm32"))]
+const PLACES: u64 = 512 << 20;
+
+/// The next loads have their weights here, if the device kernels can run the file where that takes them: a server that
+/// plans a load has counted what the loader cannot know of, a picture tower. `None` leaves it to the loader.
+pub fn hold(said: Option<Held>) { SAID.store(said.map_or(0, |h| h as u8 + 1), Relaxed); }
+fn said() -> Option<Held> { [None, Some(Held::Whole), Some(Held::Experts), Some(Held::File), Some(Held::Host)][SAID.load(Relaxed) as usize] }
+static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub struct Qwen4Exp {
     pub cfg: Cfg,
     held: Held,
@@ -978,8 +985,8 @@ impl Qwen4Exp {
     /// - A model that fits what this process may take ([`ferric_tensor::bound::may_take`]: what is left of `--fit-gb`, or
     ///   without it of the memory available now, less what is left to others) is held whole and runs on the device, with or
     ///   without `--file-weights`. So does one where the system does not say how much there is.
-    /// - One that does not fit stays in the file. Where the device reads the file's pages in place that is all of it, run
-    ///   from the host; elsewhere it is the experts, copied as they are picked.
+    /// - One that does not fit has its experts stay in the file and copied as they are picked. Where there is no room for the
+    ///   rest either, and the device reads the file's pages in place, all of it stays there and is run from the host.
     ///
     /// `FERRIC_Q4_HOST=1` takes the host path whatever fits, with the weights where `--file-weights` says; `=0` keeps to
     /// the device path, with the experts copied as they are picked where they do not all fit. Which it is, is said on
@@ -995,7 +1002,9 @@ impl Qwen4Exp {
         let (runs, takes) = (m.on_device(), crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)));
         let may = ferric_tensor::bound::may_take(ctx);
         let fits = may.is_none_or(|may| takes <= may) && !(file_weights() && ferric_tensor::filew::budget().is_some_and(|b| need.copied > b));
-        let held = held(Asked { runs, fits, whole: match WHOLE.load(Relaxed) { 0 => None, w => Some(w == 1) }, only_experts: only_experts_in_file(),
+        let fits_but_experts = runs && !fits && crate::fit::survey(g, |dry| Self::load_held(ctx, dry, draft, Held::Experts))
+            .is_ok_and(|(m, need)| may.is_none_or(|may| crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)) + PLACES <= may));
+        let held = held(Asked { runs, fits, fits_but_experts, said: said(), only_experts: only_experts_in_file(),
                                 device: forced.is_some(), in_place: reads_in_place(ctx, g),
                                 kept: !ferric_tensor::bound::asked() || ferric_tensor::filew::footprint().is_some() });
         let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
@@ -2341,19 +2350,25 @@ mod tests {
     /// Where the weights lie, for everything the choice depends on.
     #[test]
     fn a_model_that_fits_is_held_whole_and_one_that_does_not_stays_in_its_file() {
-        let a = Asked { runs: true, fits: true, whole: None, only_experts: false, device: false, in_place: true, kept: true };
+        let a = Asked { runs: true, fits: true, fits_but_experts: true, said: None, only_experts: false, device: false, in_place: true, kept: true };
         assert_eq!(held(a), Held::Whole);
         assert_eq!(held(Asked { in_place: false, ..a }), Held::Whole);
-        assert_eq!(held(Asked { fits: false, ..a }), Held::File);
-        assert_eq!(held(Asked { fits: false, in_place: false, ..a }), Held::Experts);
-        assert_eq!(held(Asked { fits: false, device: true, ..a }), Held::Experts, "FERRIC_Q4_HOST=0");
-        assert_eq!(held(Asked { whole: Some(false), ..a }), Held::File, "its picture tower does not fit beside it");
-        assert_eq!(held(Asked { whole: Some(true), fits: false, ..a }), Held::Whole, "decided before the load");
+        let short = Asked { fits: false, ..a };
+        assert_eq!(held(short), Held::Experts);
+        assert_eq!(held(Asked { in_place: false, ..short }), Held::Experts);
+        assert_eq!(held(Asked { fits_but_experts: false, ..short }), Held::File);
+        assert_eq!(held(Asked { fits_but_experts: false, in_place: false, ..short }), Held::Experts, "and the bound says what is short");
+        assert_eq!(held(Asked { fits_but_experts: false, device: true, ..short }), Held::Experts, "FERRIC_Q4_HOST=0");
+        assert_eq!(held(Asked { kept: false, ..short }), Held::File, "a bound nobody can look at");
+        assert_eq!(held(Asked { kept: false, in_place: false, ..short }), Held::Whole, "a bound nobody can look at");
+        for said in [Held::Whole, Held::Experts, Held::File] { assert_eq!(held(Asked { said: Some(said), ..short }), said, "decided before the load"); }
         assert_eq!(held(Asked { only_experts: true, ..a }), Held::Experts);
-        assert_eq!(held(Asked { fits: false, in_place: false, kept: false, ..a }), Held::Whole, "a bound nobody can look at");
         assert_eq!(held(Asked { runs: false, ..a }), Held::Host);
-        assert_eq!(held(Asked { runs: false, fits: false, ..a }), Held::File);
-        assert_eq!(held(Asked { runs: false, fits: false, in_place: false, ..a }), Held::Host);
+        assert_eq!(held(Asked { runs: false, said: Some(Held::Whole), ..a }), Held::Host, "the device kernels cannot");
+        assert_eq!(held(Asked { runs: false, ..short }), Held::File);
+        assert_eq!(held(Asked { runs: false, in_place: false, ..short }), Held::Host);
+        for h in [None, Some(Held::Whole), Some(Held::Experts), Some(Held::File), Some(Held::Host)] { hold(h); assert_eq!(said(), h); }
+        hold(None);
     }
     fn all_row(m: &Qwen4Exp, ids: &[u32]) -> Vec<f32> { host(&m.forward_last(ids, &mut Cache::new(&m.cfg))) }
 }

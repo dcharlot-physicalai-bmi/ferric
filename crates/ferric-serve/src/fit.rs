@@ -15,7 +15,7 @@
 use crate::Model;
 use ferric_gguf::{GgufFile, GgufSource};
 use ferric_llama::fit::{stays, survey, Need, LEAST_WORK, RUNTIME};
-use ferric_llama::qwen4exp::{hold_whole, Held};
+use ferric_llama::qwen4exp::{hold, Held};
 use ferric_tensor::bound::{self, margin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -186,7 +186,7 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     };
     // Asked for below where it is needed; another model may have been loaded with it.
     ferric_llama::inkling2::leave_experts_in_file(false);
-    hold_whole(None);
+    hold(None);
     let (mut model, mut need) = run("on")?;
     let (mut copies, mut mode) = (None, "on");
     // Qwen4's loader has decided for itself (`Qwen4Exp::choose`), and copies its experts where it must.
@@ -196,11 +196,14 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
         copies = Some(format!("{:?} on this machine copies weights and cannot read them from the file in place", ctx.backend));
     }
     let mut p = weigh(&model, need, copies.clone())?;
-    if p.is_err() && copies.is_none() && of_qwen4(&model) == Some(Held::Whole) {
-        // With its picture tower beside it, it does not fit after all.
-        hold_whole(Some(false));
-        (model, need) = run("on")?;
-        p = weigh(&model, need, None)?;
+    if copies.is_none() && let Some(first) = of_qwen4(&model) {
+        // With its picture tower beside it, it may not fit after all.
+        for held in [Held::Experts, Held::File].into_iter().skip_while(|_| first == Held::File || first == Held::Host).filter(|h| *h != first) {
+            if p.is_ok() { break; }
+            hold(Some(held));
+            (model, need) = run("on")?;
+            p = weigh(&model, need, None)?;
+        }
     }
     if p.is_err() && copies.is_none() && matches!(model, Model::Inkling2(..)) {
         // Its experts are twice as fast packed, so they stay in the file only where they must.
@@ -224,7 +227,7 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     }
     let p = p.map_err(refuse)?;
     ferric_llama::qwen35::set_file_weights(if need.filed == 0 { "off" } else { mode });
-    if let Some(held) = of_qwen4(&model) { hold_whole(Some(held == Held::Whole)); }
+    hold(of_qwen4(&model));
     begin(ctx, n, &p);
     drop(model);
     // A mixture leaves most of its weights alone; a dense model wants every one of them for every token.
