@@ -310,10 +310,12 @@ impl Read {
 
 /// Threads that wait for something to read: a token reads in every block, and starting threads each time would take
 /// longer than the reading.
-struct Readers { jobs: Option<flume::Sender<(Read, flume::Sender<Result<(), String>>)>>, waiting: flume::Receiver<(Read, flume::Sender<Result<(), String>>)>, threads: Vec<std::thread::JoinHandle<()>> }
+struct Readers { jobs: Option<flume::Sender<Job>>, waiting: flume::Receiver<Job>, threads: Vec<std::thread::JoinHandle<()>> }
+/// What to read, and whom to tell how it went.
+type Job = (Read, flume::Sender<Result<(), String>>);
 impl Readers {
     fn new() -> Readers {
-        let (jobs, waiting) = flume::unbounded::<(Read, flume::Sender<_>)>();
+        let (jobs, waiting) = flume::unbounded::<Job>();
         let n = if crate::survey::on() { 0 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8) };
         let threads = (0..n).map(|_| { let w = waiting.clone(); std::thread::spawn(move || { let mut raw = Vec::new(); while let Ok((r, done)) = w.recv() { let _ = done.send(r.run(&mut raw)); } }) }).collect();
         Readers { jobs: Some(jobs), waiting, threads }
