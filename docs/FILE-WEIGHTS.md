@@ -75,12 +75,17 @@ does have to be in memory.
 
 - It implies `--file-weights` and chooses the bound on held weights itself, continuously: a conversation that grows
   takes its room from them.
+- **A model that fits is not read from its file.** Qwen4 then has all its weights in memory and runs on the device, which on Metal
+  is several times as fast; what "fits" means is decided in one place for every platform (`Qwen4Exp::choose`), against N, or
+  without a bound against the memory available less what `auto` leaves. One line on stderr says which it was.
 - The context is as long as one conversation can fill within N, at most the model's own or `--ctx-size`. More requests
   than one run at once only if that many whole contexts fit, or if `--max-batch K` asks for K, which shortens the
   context instead. Prompts of finished requests are kept for reuse only where there is room for that too.
 - One model at a time (`--max-models 1`) unless told otherwise. Drafting is off.
 - `--fit-gb auto` takes the memory that is available (installed, less what programs and the system use; file cache
-  counts as available) less 2 GB or a sixteenth of what is installed, whichever is more.
+  counts as available) less 2 GB or a sixteenth of what is installed, whichever is more. On Linux a memory limit counts too:
+  in a container, a systemd unit with `MemoryMax` or a hosted server with a limit, available is what the tightest limit
+  around the process leaves, and the limit stands for what is installed.
 
 One line on stderr says what was decided:
 
@@ -122,6 +127,26 @@ is the unbounded run's in every row.**
 | | 4 | 2.50 | 3.81 | 8,192 | 9.7 s | 18.1, 17.8 |
 | | 3 | 2.50 | 2.92 | 2,048 | 11.3 s | 16.1, 15.5 |
 
+**Since 27 December 2026 the Qwen4 rows are out of date for a model that fits**, and Inkling 2's larger files run too (the same
+check, the same text in every row):
+
+| | N | with held, at most | first token of the long prompt | tokens/s after the short and the long prompt |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B UD-Q4_K_M**, M3 Ultra | none, on the device | 23.0 GB | 1.2 s | 67.8, 72.9 |
+| | 40, on the device | 23.01 | 1.2 s | 74.8, 72.6 |
+| | 8, read in place | 7.43 | 5.2 s | 7.6, 7.1 |
+| | 4, read in place | 3.76 | 5.2 s | 7.8, 3.3 |
+| | 8, `FERRIC_Q4_HOST=0`: copied as picked | 7.86 | not noted | 24.4, 28.4 |
+| | 6, `FERRIC_Q4_HOST=0`: copied as picked | 5.88 | not noted | 24.7, 21.2 |
+| **Inkling-2-Mini UD-Q4_K_XL**, 16.2 GB, M5 Max (48 GB) | none, packed | 17.3 GB | 1.6 s | 64.7, 65.7 |
+| | 8 | 7.42 | 6.9 s | 23.6, 24.6 |
+| | 6 | 5.42 | 7.6 s | 17.8, 23.1 |
+| | 4 | 3.68 | 8.1 s | 20.8, 20.4 |
+| | 3 | 2.81 | 9.1 s | 19.1, 18.5 |
+
+On Metal, then, copying Qwen4's experts as they are picked is some three times as fast as reading them in place. It is not
+the default there: it needs 5.4 GB where the other runs in 3, and its last digits are the device path's.
+
 On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
 and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling
 62.8 packed, and 23.6, 19.4 and 18.4 within 8, 4 and 3.
@@ -154,6 +179,38 @@ the order of the first four rows.)
 A mixture reads what its router asks for and no more. A dense model needs every
 weight for every token, so it reads all that is not held, and the drive's rate is its speed: a 6.8 GB model
 held to 3 GB is usable while its file is in the cache and slow when it is not.
+
+### Where the device cannot read the file's pages: Vulkan
+
+There an expert is **copied from the file into a place in a device buffer when a router picks it** (`q4x::slots`). The kernels are
+the ones that run when everything is in memory, over the same bytes. Every block has as many places as its share of what is
+left of N; an expert that is not there takes the place of the least used one, eight threads read, and the picks come back to
+the host once a block. What every token needs stays in memory (2.9 GB of Qwen4), so N cannot be below about 5.5 GB. This is Qwen4's
+alone. Any other model that does not fit is refused, with the reason in the sentence:
+
+    ferric-serve: X cannot be held within 6 GB: Vulkan on this machine copies weights and cannot read them from the file in place, so all 7.1 GB of its weights would be in memory, since a dense model needs every one of them for every token; it needs about 9.3 GB
+
+What N bounds there is what the process has of its own (`RssAnon`, `RssShmem`, `VmSwap`) and what the driver says its device buffers
+take (`fdinfo` on AMD; the graphics layer's own count on NVIDIA, where the driver does not say, and it agrees with `nvidia-smi`).
+`scripts/fit_check.py` looks at the same every 20 ms from outside.
+
+Qwen4-35B-A3B through the server, 27 December 2026, prompts of 5 and 504 tokens, 48 tokens after each, **the same text in every
+row**. The Radeon's host was busy (a load of 30 to 40 on 32 threads):
+
+| | N | at most | first token of the long prompt | tokens/s after the short and the long prompt | read from the drive per token, nothing in the file cache |
+|---|---|---|---|---|---|
+| **Radeon 8060S**, UD-Q4_K_M | none | 23.2 GB | 0.95 s | 39.0, 38.9 | |
+| | 40, all in memory | 23.27 | 1.05 s | 37.4, 37.8 | |
+| | 8 | 7.60 | 2.5 s (1.3 quieter) | 12.5, 9.6 (26.6, 26.9 quieter) | 0.10 GB |
+| | 6 | 5.64 | 2.1 s | 9.3, 8.2 | 0.21 GB |
+| **NVIDIA Thor**, UD-Q4_K_XL | none | 24.0 GB | 2.1 s | 35.4, 35.7 | |
+| | 40, all in memory | 24.05 | 2.1 s | 33.7, 33.9 | |
+| | 8 | 7.61 | 2.6 s | 13.1, 14.7 | 0.21 GB |
+| | 6 | 5.63 | 2.7 s | 9.8, 14.4 | 0.30 GB |
+
+The last column is what 48 tokens after five read, the first filling of the places included. The logits are the unbounded run's **bit for bit**
+on both machines (prompts of 45, 504 and 1,557 ids and 24 steps each, at 8 and 6 GB), and so are batches of up to four
+sequences. Four requests at once within 8 GB: 7.60 and 7.61 GB; 3,024 tokens within 8 GB: 7.62 and 7.64 GB.
 
 ### How it is decided
 
@@ -326,7 +383,8 @@ multiplies for one wide one; what it buys is that nothing is read, packed or hel
 
 ### Inkling 2, whose token is one readback
 
-Inkling 2's experts are 13.8 of its 15.3 GB (NVFP4 in 20 layers, Q5_K with Q8_0 in four). Its forward pass runs on the device
+Inkling 2's experts are 13.8 of its 15.3 GB (NVFP4 in 20 layers, Q5_K with Q8_0 in four; in the larger files, UD-Q4_K_XL
+and IQ4_NL, those four are Q8_0 with Q8_0). Its forward pass runs on the device
 from the first layer visit to the last, 48 of them, and reads back only the logits. A span can only be bound once its
 expert is known, so experts from the file take a readback in every visit. Measured before anything was built: one more
 readback per visit, nothing else changed, takes it from 61.6 and 60.9 tokens/s to 29.5 and 29.6 (0.37 ms each).
@@ -336,6 +394,13 @@ So its experts stay in the file **only where the model would not fit otherwise**
 examples). The kernels are the slab kernels with the reads of a block changed (`ink2::FileKernels`): a decoded row's eight
 experts are eight bindings of one dispatch. `scripts/inkling2_file_check.sh`, prompts of 12, 58 and 420 ids and 48 greedy
 tokens each: **every logit identical to the packed path's, bit for bit** (126,236,598 of them, unbounded and held to 4 GB).
+
+The four layers whose experts are Q8_0 in both tensors had no kernel for that until 27 December 2026. They ran on the host, two round
+trips a visit, from 4 GB that stayed in memory, so UD-Q4_K_XL was refused at 6 GB and made 11 tokens/s on an M5 Max with nothing bounded.
+With one (`ink2.situ_q8`, and its form for a span of the file) it makes 65 there. (IQ4_NL gains little from it: its other 20 expert
+layers are IQ4_NL, which has no expert kernel here, so they still run on the host and it makes about 2.5 tokens/s on an M3 Ultra.) `output.weight` (0.46 GB) is still
+copied: every token multiplies by all of it, so left in the file it would be held all the time, and N counts what is held.
+`token_embd.weight` is read from the file a row at a time, as before.
 
 | | packed | from the file | from the file, held to 4 GB |
 |---|---|---|---|
@@ -419,9 +484,8 @@ leaves such a machine on the packed path, since there the packed kernels are the
 
 ## Not done
 
-- **Off Metal** nothing is read in place, so `--fit-gb` works there only for a model that fits packed, and then
-  bounds nothing while it runs (what a process is charged for is only asked of macOS). The refusal for a driver that copies was
-  exercised by making Metal copy, not on such a machine. Nor is working memory bounded there.
+- **Off Metal** nothing is read in place, and only Qwen4 runs there when it does not fit. Inkling 2 is refused, and so are the
+  slab families of `qwen35.rs`, whose experts could be copied through the same code but were never run that way on a real file.
 - **`deepseek2` and `hyv4`** pack their experts and are refused where they do not fit. `hyv4` has a streaming loader of its
   own (`FERRIC_STREAM_GIB`), which `--fit-gb` does not use: there was no file to check it with.
 - The slab families of `qwen35.rs` (`qwen35moe`, `qwen3moe`, `laguna`) and `gemma4`, `nemotron_h`, `qwen3` go through the same

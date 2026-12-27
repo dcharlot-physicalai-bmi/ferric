@@ -39,7 +39,7 @@ impl FileExperts {
             g.tensor_file_range(&name).map(|_| (t.ggml_type, cols))
         });
         let ((up, d), (down, ff)) = (up?, down?);
-        ink2::FILE_FORMS.iter().position(|f| *f == (up, down)).filter(|f| if *f == 0 { d % 64 == 0 && ff % 64 == 0 } else { d % 256 == 0 && ff % 32 == 0 })
+        ink2::FILE_FORMS.iter().position(|f| *f == (up, down)).filter(|f| { let (up, down) = [(64, 64), (256, 32), (32, 32)][*f]; d % up == 0 && ff % down == 0 })
     }
 
     /// After [`Self::can_open`].

@@ -2536,6 +2536,39 @@ async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     out
 }
 
+/// The first `n` f32s of `buf` in the middle of a pass, which goes on in the batch that is open: for a few numbers the
+/// host needs many times a pass. The copy is the last command of what was recorded so far, not a submission of its
+/// own, into `to` (`MAP_READ`, the caller's to keep); and the host asks for up to `spin` whether it is there before it goes to
+/// sleep, since waking up takes about as long as the device needs for a block of a model.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_between(ctx: &Context, buf: &wgpu::Buffer, n: usize, to: &wgpu::Buffer, spin: std::time::Duration) -> Vec<f32> {
+    let bytes = (n * 4) as u64;
+    let mut segs = BATCH.with(|b| b.borrow_mut().as_mut().map(std::mem::take)).unwrap_or_default();
+    BATCH_MS.set(0.0);
+    if !matches!(segs.last(), Some(Seg::Wgsl(..))) { segs.push(Seg::Wgsl(ctx.device.create_command_encoder(&Default::default()), Vec::new(), None)); }
+    #[allow(irrefutable_let_patterns)] // `Seg` has a second variant on macOS only
+    if let Some(Seg::Wgsl(enc, _, pass)) = segs.last_mut() {
+        drop(pass.take()); // before the encoder is used: see `submit_segments`
+        enc.copy_buffer_to_buffer(buf, 0, to, 0, bytes);
+    }
+    submit_segments(ctx, segs);
+    let t = profclock::now();
+    let (tx, rx) = flume::bounded(1);
+    to.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    let mapped = loop {
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        if let Ok(r) = rx.try_recv() { break r; }
+        if t.elapsed() > spin { let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely()); break rx.recv().expect("mapped or lost"); }
+        std::hint::spin_loop();
+    };
+    mapped.expect("map for reading");
+    READS.with(|c| { let (n, ns) = c.get(); c.set((n + 1, ns + profclock::elapsed_ns(&t))); });
+    let out = bytemuck::cast_slice(&to.slice(..bytes).get_mapped_range().expect("mapped")).to_vec();
+    to.unmap();
+    bound::idle();
+    out
+}
+
 // ---------- general kernels ----------
 // row-major decode of a linear output index into per-input strided offsets.
 const CAT_WGSL: &str = r#"

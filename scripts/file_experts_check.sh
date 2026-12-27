@@ -16,9 +16,16 @@
 #    Each prints the text, its speed, and what the process is charged. All five must give the same
 #    ids and the same bits in every logits row.
 #
+# BOTH TAKE THE HOST PATH (FERRIC_Q4_HOST=1, set below). Without it a run takes the path its weights call for: from
+# the device when they all fit in memory, from the host when they stay in the file. Those two paths sum in a
+# different order and differ in the last digits, so packed and in-file weights are the same to the bit only on one
+# path. How far the two paths are apart is measured elsewhere (scripts/qwen4exp_vs_reference.sh holds both to the
+# reference).
+#
 # The arms run one after the other in one hold of the GPU lock where that is installed (FE_HOLD=0
 # when the caller holds it already). Exit 0 when everything is identical.
 set -u
+export FERRIC_Q4_HOST=1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 M="${1:-}"; BUDGET="${2:-6144}"; N="${3:-48}"
 BIN="${FE_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/file_experts}"

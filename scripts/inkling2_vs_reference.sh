@@ -105,6 +105,14 @@
 #     log-scaled q and r): full-attention visits 1.4e-3, against 1.4e-2 .. 2.5e-2 when the reference
 #     is left at position 0.
 #
+# Measured 2026-12-27 on Inkling-2-Mini-IQ4_NL (M3 Ultra), the default path, four layers' Q8_0 experts now on the
+# device and its other 20 expert layers (IQ4_NL) still on the host. Exit status 3:
+#     routing imposed   12 / 54 / 443 / 1255 ids: 2.4e-5 / 1.7e-5 / 5.4e-4 / 5.4e-4, argmax on every row, greedy 32 of 32
+#     free-running      the same for the first three; 1255 ids: 6.3e-1, 100 of 1286 rows over 1e-3 (argmax still on every
+#                       row, greedy 32 of 32). One choice of 61,728 fell the other way on the same scores: position 1186,
+#                       visit 36, margin 8.8e-6 with 1.7e-5 of noise in that decision's scores; 12 more followed from it.
+#   Decode-by-one and chunks of 37 vs one prefill: 0. UD-Q4_K_XL, the other file with Q8_0 experts, was not taken here.
+#
 # Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize,
 # and inkling2_trace, which INKLING2_TRACE names when it is elsewhere), REF_ARGS,
 # OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from

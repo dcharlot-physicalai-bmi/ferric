@@ -441,8 +441,10 @@ impl Holding {
 fn slack(room: u64, chosen: bool) -> u64 { (room / 8).min(if chosen { 32 << 20 } else { 256 << 20 }) }
 
 /// How many bytes may be held now: the smaller of the two bounds, or `None` when there is neither.
-fn room() -> Option<u64> {
-    let (fixed, left) = (holding(|h| h.budget), crate::bound::weights_room(0));
+fn room() -> Option<u64> { room_beside(0) }
+/// The same with `extra` bytes about to be allocated for something else.
+pub fn room_beside(extra: u64) -> Option<u64> {
+    let (fixed, left) = (holding(|h| h.budget), crate::bound::weights_room(extra));
     fixed.into_iter().chain(left).min()
 }
 
@@ -450,7 +452,45 @@ fn room() -> Option<u64> {
 pub fn bounded() -> bool { room().is_some() }
 
 /// Bytes of weights the machine cannot take back at this moment: held, or named by commands in flight.
-pub(crate) fn in_memory_now() -> u64 { holding(|h| h.bytes) + crate::bound::let_go_in_flight() }
+pub(crate) fn in_memory_now() -> u64 { holding(|h| h.bytes) + SLOTS.load(std::sync::atomic::Ordering::Relaxed) + crate::bound::let_go_in_flight() }
+
+/// Bytes of device buffers with places for experts copied from a model file (`crate::dtype::q4x::slots`).
+static SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One model's places take `now` bytes and no longer `before`.
+pub(crate) fn slots_take(before: u64, now: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SLOTS.fetch_add(now, Relaxed);
+    SLOTS.fetch_sub(before, Relaxed);
+}
+/// `uses` picked experts, of which `copied` had to be copied into a place first.
+pub(crate) fn chose(uses: usize, copied: usize, bytes: u64) { holding(|h| { h.uses += uses as u64; h.adopted += copied as u64; h.adopted_bytes += bytes; }); }
+/// Tokens fed so far ([`tick`]).
+pub(crate) fn tokens_fed() -> u64 { holding(|h| h.tokens) }
+
+/// Fill `to` from byte `off` of a file on, whatever other threads read of it.
+pub(crate) fn read_at(file: &std::fs::File, to: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, to, off);
+    #[cfg(windows)]
+    {
+        let mut at = 0;
+        while at < to.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut to[at..], off + at as u64)? { 0 => return Err(std::io::ErrorKind::UnexpectedEof.into()), n => at += n }
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = (file, to, off); Err(std::io::ErrorKind::Unsupported.into()) }
+}
+/// With `FERRIC_FILE_SHORT`: the system does not keep these bytes of a file it has just read.
+pub(crate) fn forget(file: &std::fs::File, off: u64, len: u64) {
+    if !short() { return; }
+    #[cfg(target_os = "linux")]
+    // SAFETY: advice about an open file; it touches no memory of this process.
+    unsafe { libc::posix_fadvise(std::os::fd::AsRawFd::as_raw_fd(file), off as i64, len as i64, libc::POSIX_FADV_DONTNEED); }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, off, len);
+}
 
 /// Hold no more than there is room for beside `extra` bytes about to be allocated. Returns how much of what was let
 /// go may still be in use beside what is held, `None` for no bound.
@@ -475,7 +515,7 @@ fn make_room(ctx: &Context, using: u64, bytes: u64, chosen: bool) -> Option<u64>
 
 /// A use count that halves every [`HALF_LIFE`] tokens, kept as its base-2 logarithm at token zero, so
 /// that nothing has to be aged: two counts compare the same way whenever they are compared.
-fn used_again(score: f64, tokens: u64, uses: usize) -> f64 {
+pub(crate) fn used_again(score: f64, tokens: u64, uses: usize) -> f64 {
     let now = tokens as f64 / HALF_LIFE + (uses.max(1) as f64).log2();
     let (hi, lo) = if score > now { (score, now) } else { (now, score) };
     hi + (1.0 + (lo - hi).exp2()).log2()
@@ -498,8 +538,11 @@ fn holding<R>(f: impl FnOnce(&mut Holding) -> R) -> R {
 /// weights included; with both set the smaller room counts.
 pub fn set_budget(bytes: Option<u64>) { holding(|h| { h.budget_read = true; h.budget = bytes; }); }
 
+/// And that bound, if there is one.
+pub fn budget() -> Option<u64> { holding(|h| h.budget) }
+
 /// `(bytes held as device buffers now, spans let go so far)`. Reporting only.
-pub fn held() -> (u64, u64) { holding(|h| (h.bytes, h.releases)) }
+pub fn held() -> (u64, u64) { holding(|h| (h.bytes + SLOTS.load(std::sync::atomic::Ordering::Relaxed), h.releases)) }
 
 /// What holding has done since the process started. Reporting only.
 #[derive(Debug, Clone, Copy, Default)]
@@ -509,7 +552,7 @@ pub struct HeldStats {
     pub chosen_uses: u64, pub chosen_adopted: u64, pub chosen_adopted_bytes: u64,
 }
 pub fn held_stats() -> HeldStats {
-    holding(|h| HeldStats { bytes: h.bytes, spans: h.held.len(), pinned_bytes: h.pinned, let_go: h.releases,
+    holding(|h| HeldStats { bytes: h.bytes + SLOTS.load(std::sync::atomic::Ordering::Relaxed), spans: h.held.len(), pinned_bytes: h.pinned, let_go: h.releases,
                             chosen_uses: h.uses, chosen_adopted: h.adopted, chosen_adopted_bytes: h.adopted_bytes })
 }
 
@@ -625,7 +668,8 @@ impl QFile {
     fn make(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, ggml_type: u32, rows: usize, cols: usize, copied: bool) -> Option<QFile> {
         let (per, bytes) = crate::dtype::q_file_block(ggml_type)?;
         if cols % per != 0 { return None; }
-        crate::survey::left_in_file(s_bytes(map, off, rows * (cols / per) * bytes));
+        let held = s_bytes(map, off, rows * (cols / per) * bytes);
+        crate::survey::left_in_file(held, held);
         Some(QFile { ctx: ctx.clone(), map: map.clone(), off, len: rows * (cols / per) * bytes, copied,
                      slot: Arc::new(std::sync::Mutex::new(None)),
                      id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), chosen: false, used: false.into(),
@@ -643,7 +687,7 @@ impl QFile {
     /// A run of the file's bytes, whatever they mean, held as weights are: for a runtime with kernels of its
     /// own ([`Self::bind`]).
     pub fn bytes(ctx: &Arc<Context>, map: &Arc<FileMap>, off: u64, len: usize) -> QFile {
-        crate::survey::left_in_file(s_bytes(map, off, len));
+        crate::survey::left_in_file(s_bytes(map, off, len), s_bytes(map, off, len));
         QFile { ctx: ctx.clone(), map: map.clone(), off, len, copied: false, slot: Arc::new(std::sync::Mutex::new(None)),
                 id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), chosen: false, used: false.into(),
                 score: std::sync::atomic::AtomicU64::new(f64::NEG_INFINITY.to_bits()), ggml_type: u32::MAX, rows: 0, cols: 0 }
@@ -837,19 +881,79 @@ impl Tensor {
 /// Whole-word blocks are indexed by word, the others by byte (see `q_file_plan`).
 fn kernel_offset(ggml_type: u32, base: u32) -> u32 { if matches!(ggml_type, 1 | 30 | 12 | 13 | 23) { base / 4 } else { base } }
 
-/// What this process is charged for, in bytes (macOS: the figure Activity Monitor shows as Memory).
-/// Clean file pages are not in it — which is the point of this module. `None` where not wired.
+/// What this process is charged for, in bytes, the weights of [`held`] aside. `None` where it cannot be told.
+///
+/// - macOS: the figure Activity Monitor shows as Memory. Clean file pages are not in it, which is the point of
+///   this module, and an adopted weight is nothing else.
+/// - Linux: its own memory (anonymous, shared and swapped out; file pages are the system's to take back) and its
+///   device buffers. A device that shares the machine's memory takes them from the same place, and the process's
+///   resident size says nothing about them, so the driver is asked (`fdinfo`), or where it does not say (NVIDIA's), the
+///   graphics layer is: what it has taken from the driver, with [`watch`] called first. A held weight is a copy
+///   there and part of that, so it is taken off.
 pub fn footprint() -> Option<u64> {
+    let slots = SLOTS.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     unsafe {
         let mut ri: libc::rusage_info_v2 = std::mem::zeroed();
         let rc = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t);
-        if rc == 0 { return Some(ri.ri_phys_footprint); }
+        if rc == 0 { return Some(ri.ri_phys_footprint.saturating_sub(slots)); }
     }
-    None
+    #[cfg(target_os = "linux")]
+    { let _ = slots; return Some((linux::own()? + linux::device()?).saturating_sub(in_memory_now())); }
+    #[allow(unreachable_code)]
+    { let _ = slots; None }
 }
 
-/// Bytes this process has read from storage so far (macOS). `None` where not wired.
+/// Take what the graphics layer has allocated on this device for what [`footprint`] cannot ask a driver. One device a
+/// process.
+pub fn watch(ctx: &Context) {
+    #[cfg(target_os = "linux")]
+    let _ = linux::DEVICE.set((ctx.device.clone(), ctx.adapter_name.contains("llvmpipe")));
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    /// And whether it is the processor, whose buffers are the process's own memory.
+    pub static DEVICE: std::sync::OnceLock<(wgpu::Device, bool)> = std::sync::OnceLock::new();
+
+    /// The sum of the `kB` lines of `text` that start with one of `names`.
+    pub fn kb(text: &str, names: &[&str]) -> u64 {
+        text.lines().filter_map(|l| l.split_once(':')).filter(|(k, _)| names.contains(k))
+            .filter_map(|(_, v)| v.split_whitespace().next()?.parse::<u64>().ok()).sum::<u64>() * 1024
+    }
+    /// The process's own memory.
+    pub fn own() -> Option<u64> { Some(kb(&std::fs::read_to_string("/proc/self/status").ok()?, &["RssAnon", "RssShmem", "VmSwap"])) }
+
+    /// What a driver says of one open device: which client of it this is, and the memory of its buffers wherever that
+    /// lies now. `None`: not a device, or one whose driver does not say.
+    pub fn client(fdinfo: &str) -> Option<(String, u64)> {
+        let id = |k: &str| fdinfo.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
+        let (dev, client) = (id("drm-pdev:").unwrap_or_default(), id("drm-client-id:")?);
+        const OLD: [&str; 3] = ["drm-memory-vram", "drm-memory-gtt", "drm-memory-cpu"];
+        const NEW: [&str; 6] = ["drm-resident-vram", "drm-resident-gtt", "drm-resident-cpu", "drm-resident-system", "drm-resident-system0", "drm-resident-vram0"];
+        let names: &[&str] = if fdinfo.contains(OLD[1]) { &OLD } else if fdinfo.contains("drm-resident-") { &NEW } else { return None };
+        Some((format!("{dev} {client}"), kb(fdinfo, names)))
+    }
+    pub fn device() -> Option<u64> {
+        if DEVICE.get().is_some_and(|d| d.1) { return Some(0); }
+        // Descriptors of one client all say the same. Which ones they are does not change once the device is open.
+        static OPEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if open.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for f in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+                let path = f.path().to_string_lossy().into_owned();
+                if let Some((id, _)) = std::fs::read_to_string(&path).ok().and_then(|t| client(&t)) && seen.insert(id) { open.push(path); }
+            }
+        }
+        if !open.is_empty() { return open.iter().map(|p| Some(client(&std::fs::read_to_string(p).ok()?)?.1)).sum(); }
+        Some(DEVICE.get()?.0.generate_allocator_report()?.total_reserved_bytes)
+    }
+}
+
+/// Bytes this process has read from storage so far (macOS and Linux). `None` where not wired.
 pub fn storage_read() -> Option<u64> {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -857,12 +961,29 @@ pub fn storage_read() -> Option<u64> {
         let rc = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t);
         if rc == 0 { return Some(ri.ri_diskio_bytesread); }
     }
+    #[cfg(target_os = "linux")]
+    { return std::fs::read_to_string("/proc/self/io").ok()?.lines().find_map(|l| l.strip_prefix("read_bytes: "))?.trim().parse().ok(); }
+    #[allow(unreachable_code)]
     None
 }
 
 #[cfg(test)]
 mod holding_tests {
     use super::*;
+
+    /// As an AMD driver writes it (kernel 7.0), and as others do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_driver_says_a_process_takes() {
+        let amd = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-client-id:\t2087\ndrm-pdev:\t0000:c2:00.0\n\
+                   drm-total-vram:\t24327460 KiB\ndrm-resident-vram:\t335544 KiB\ndrm-memory-vram:\t1000 KiB\ndrm-memory-gtt: \t2000 KiB\ndrm-memory-cpu: \t30 KiB\n";
+        assert_eq!(linux::client(amd), Some(("0000:c2:00.0 2087".to_string(), 3030 * 1024)));
+        let other = "drm-client-id:\t7\ndrm-total-system0:\t900 KiB\ndrm-resident-system0:\t800 KiB\n";
+        assert_eq!(linux::client(other), Some((" 7".to_string(), 800 * 1024)));
+        assert_eq!(linux::client("drm-driver:\tnvidia-drm\ndrm-client-id:\t3\n"), None);
+        assert_eq!(linux::client("pos:\t0\nmnt_id:\t12\n"), None);
+        assert_eq!(linux::kb("VmRSS:\t  500 kB\nRssAnon:\t  300 kB\nVmSwap:\t  7 kB\n", &["RssAnon", "RssShmem", "VmSwap"]), 307 * 1024);
+    }
 
     /// A use count kept as a logarithm orders experts exactly as a count that is halved every
     /// [`HALF_LIFE`] tokens would.

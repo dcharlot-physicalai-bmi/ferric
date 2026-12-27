@@ -1841,15 +1841,7 @@ fn walk_size(p: &std::path::Path) -> u64 {
 }
 
 /// Physical memory in bytes: `hw.memsize` on macOS, `MemTotal` on Linux. `None` elsewhere (no budget).
-fn physical_memory() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        let o = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        return String::from_utf8_lossy(&o.stdout).trim().parse().ok();
-    }
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
-}
+fn physical_memory() -> Option<u64> { ferric_tensor::bound::installed() }
 
 /// The context the server gives a model: its trained length, or less when `--ctx-size` / FERRIC_CTX_SIZE
 /// asks (llama.cpp's `-c`). Never more: past its trained length a model needs a rope scaling it was not
