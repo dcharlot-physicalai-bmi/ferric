@@ -59,6 +59,9 @@ pub enum Runtime {
     /// [`crate::parakeet`] — Conformer encoder + RNN-T decoder. SPEECH: waveform in, text out.
     /// Not a generative text runtime; `ferric-serve` refuses it the way it refuses `Bert`.
     Parakeet,
+    /// `crate::cohere_asr` — Conformer encoder + autoregressive decoder. SPEECH: waveform in, text out,
+    /// from an MLX safetensors folder; `ferric-serve <folder>` serves it by itself, not as a chat model.
+    CohereAsr,
     /// [`crate::hyv4`] — hyper-connections, gated MLA with a learnable sink, the DSA lightning
     /// indexer, and DeepSeekMoE with a clamped SwiGLU.
     ///
@@ -82,6 +85,7 @@ impl Runtime {
             Runtime::ModernBert => "modern_bert",
             Runtime::NemotronH => "nemotron_h",
             Runtime::Parakeet => "parakeet",
+            Runtime::CohereAsr => "cohere_asr",
             Runtime::Dense => "dense",
             Runtime::Hybrid => "hybrid",
             Runtime::Lfm2 => "lfm2",
@@ -656,6 +660,8 @@ pub const REGISTRY: &[Arch] = &[
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
            note: "AR text tower only; loads from safetensors, not GGUF" },
+    Arch { name: "cohere_asr_v2", runtime: Runtime::CohereAsr, status: Status::Loads,
+           note: "Cohere Transcribe 2.0: speech, a waveform in and text out, not a chat model. @NOTE@" },
 ];
 
 /// Why a checkpoint cannot be served.
@@ -849,7 +855,7 @@ mod tests {
                 // Encoder too — a different one, but the same answer: no LM head to generate from.
                 Runtime::ModernBert => false,
                 // Speech: takes a WAVEFORM, not tokens.
-                Runtime::Parakeet => false,
+                Runtime::Parakeet | Runtime::CohereAsr => false,
             };
             // A row that does not generate text must say so in its note, because every summary of
             // this registry reads like a list of chat models otherwise.

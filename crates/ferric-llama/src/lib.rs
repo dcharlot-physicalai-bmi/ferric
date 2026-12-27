@@ -113,6 +113,8 @@ pub mod qwen3vl_rope;
 pub mod qwen25vl_vision;
 pub mod parakeet;       // NVIDIA Parakeet / Nemotron-ASR: Conformer encoder + RNN-T decoder
 pub mod mimo_asr;       // Xiaomi MiMo-V2.5-ASR: audio tokenizer (RVQ) + patch encoder + Qwen2 LM
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cohere_asr;     // Cohere Transcribe 2.0 from its MLX safetensors folder: Conformer encoder + cached decoder
 pub mod unipc;
 
 pub mod arch;

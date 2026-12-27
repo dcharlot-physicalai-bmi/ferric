@@ -37,7 +37,9 @@ pub(crate) trait FolderModel {
 
 type Load = fn(&Arc<Context>, &Path) -> Result<Box<dyn FolderModel>, String>;
 /// `model_type` of `config.json`, and what loads such a folder.
-const FAMILIES: &[(&str, Load)] = &[];
+const FAMILIES: &[(&str, Load)] = &[
+    (ferric_llama::cohere_asr::MODEL_TYPE, crate::speech::load),
+];
 
 /// Load `path` when it is a folder of one of [`FAMILIES`]. `Ok(None)`: it is not, and the chat server goes on.
 pub(crate) fn open(path: &str) -> Result<Option<Box<dyn FolderModel>>, String> {
