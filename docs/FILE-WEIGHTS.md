@@ -83,7 +83,9 @@ does have to be in memory.
   context instead. Prompts of finished requests are kept for reuse only where there is room for that too.
 - One model at a time (`--max-models 1`) unless told otherwise. Drafting is off.
 - `--fit-gb auto` takes the memory that is available (installed, less what programs and the system use; file cache
-  counts as available) less 2 GB or a sixteenth of what is installed, whichever is more.
+  counts as available) less 2 GB or a sixteenth of what is installed, whichever is more. On Linux a memory limit counts too:
+  in a container, a systemd unit with `MemoryMax` or a hosted server with a limit, available is what the tightest limit
+  around the process leaves, and the limit stands for what is installed.
 
 One line on stderr says what was decided:
 

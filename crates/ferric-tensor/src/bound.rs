@@ -156,14 +156,34 @@ fn meminfo(what: &str) -> Option<u64> {
     Some(m.lines().find(|l| l.starts_with(what))?.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 /// `(available, installed)` memory in bytes. Available is what is not in use by programs or the system:
-/// file cache and purgeable memory count as available, since the system gives them up when asked.
+/// file cache and purgeable memory count as available, since the system gives them up when asked. Where a control group
+/// limits what this process may have (a container, a systemd unit, a hosted server), it is what the limit leaves, and
+/// the limit stands for what is installed.
 pub fn memory() -> Option<(u64, u64)> {
     let all = installed()?;
     if cfg!(target_os = "macos") {
         let o = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
         return Some((all.saturating_sub(vm_stat_used(&String::from_utf8_lossy(&o.stdout))?), all));
     }
-    Some((meminfo("MemAvailable:")?, all))
+    let (free, limit) = std::fs::read_to_string("/proc/self/cgroup").ok()
+        .and_then(|own| limits(&own, std::path::Path::new("/sys/fs/cgroup"))).unwrap_or((u64::MAX, u64::MAX));
+    Some((meminfo("MemAvailable:")?.min(free), all.min(limit)))
+}
+/// What the memory limits of this process's control group and of every one around it leave, and the smallest of the
+/// limits: `own` is `/proc/self/cgroup`, `root` where the version 2 hierarchy is mounted. `None`: nothing limits it.
+/// File pages a group has not used lately count as free: they are dropped before the limit kills anything.
+fn limits(own: &str, root: &std::path::Path) -> Option<(u64, u64)> {
+    let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    // A group outside the part of the tree that is mounted here reads as `/../x`: the root is all that can be seen.
+    let path = if path.split('/').any(|p| p == "..") { "" } else { path };
+    let number = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok()?.trim().parse::<u64>().ok(); // `max` is no number
+    let of = |dir: &std::path::Path| {
+        let (most, now) = (number(dir, "memory.max")?, number(dir, "memory.current")?);
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+        let idle = stat.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok()).unwrap_or(0);
+        Some((most.saturating_sub(now.saturating_sub(idle)), most))
+    };
+    root.join(path).ancestors().take_while(|d| d.starts_with(root)).filter_map(of).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
 }
 /// Bytes in use as `vm_stat` tells it: what programs allocated and cannot be thrown away, what is wired,
 /// and what the compressor holds (Activity Monitor's "Memory Used").
@@ -362,6 +382,35 @@ mod tests {
             assert!((0..5 << 20).step_by(4093).all(|i| *z.add(i) == 0));
             a.dealloc(z, of(5 << 20));
         }
+    }
+
+    /// The group with the least left counts, its own or one around it, and a limit is not a number where there is none.
+    #[test]
+    fn a_control_groups_limit_is_what_is_available() {
+        let root = std::env::temp_dir().join(format!("ferric-cgroup-{}", std::process::id()));
+        let group = |path: &str, max: &str, now: u64, idle: u64| {
+            let d = root.join(path);
+            std::fs::create_dir_all(&d).expect("a folder");
+            for (f, s) in [("memory.max", max.to_string()), ("memory.current", now.to_string()), ("memory.stat", format!("anon 7\ninactive_file {idle}\nactive_file 900\n"))] {
+                std::fs::write(d.join(f), s + "\n").expect("a file");
+            }
+        };
+        let of = |own: &str| limits(own, &root);
+        std::fs::create_dir_all(root.join("a/b/c")).expect("a folder"); // the root of a machine's own tree has no such files
+        assert_eq!(of("0::/a/b/c\n"), None);
+        group("a/b/c", "max", 50, 0);
+        assert_eq!(of("0::/a/b/c\n"), None, "no limit anywhere");
+        group("a/b/c", "1000", 300, 100);
+        assert_eq!(of("0::/a/b/c\n"), Some((800, 1000)));
+        group("a", "2000", 1900, 250);
+        assert_eq!(of("12:memory:/x\n0::/a/b/c\n"), Some((350, 1000)), "one further out has less left");
+        assert_eq!((of("0::/a/b\n"), of("0::/other\n"), of("12:memory:/a\n")), (Some((350, 2000)), None, None));
+        group("a/b/c", "1000", 1300, 0);
+        assert_eq!(of("0::/a/b/c\n"), Some((0, 1000)), "already past it");
+        // In a container the root that is mounted is the group itself.
+        group("", "500", 100, 40);
+        assert_eq!((of("0::/\n"), of("0::/../../elsewhere\n"), of("0::/a/b\n")), (Some((440, 500)), Some((440, 500)), Some((350, 500))));
+        std::fs::remove_dir_all(&root).expect("made here");
     }
 
     #[test]
