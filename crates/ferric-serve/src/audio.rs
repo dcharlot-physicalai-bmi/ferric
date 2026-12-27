@@ -90,7 +90,7 @@ pub(crate) fn transcriptions(eng: &Engine, body: &[u8], headers: &[(String, Stri
     if let Some(l) = field("language").filter(|l| !l.is_empty() && !l.starts_with("en")) {
         return bad(stream, &format!("language {l:?}: the loaded speech model is English-only"));
     }
-    let (pcm, rate) = match wav(file.data) { Ok(w) => w, Err(e) => return bad(stream, &format!("{}: {e}", file.filename.as_deref().unwrap_or("file"))) };
+    let (pcm, rate) = match crate::sound::mono(file.data) { Ok(w) => w, Err(e) => return bad(stream, &format!("{}: {e}", file.filename.as_deref().unwrap_or("file"))) };
     let want = asr.cfg.sample_rate;
     let pcm = if rate == want { pcm } else { ferric_llama::mimo_asr::resample(&pcm, rate, want) };
     let secs = pcm.len() as f64 / want as f64;

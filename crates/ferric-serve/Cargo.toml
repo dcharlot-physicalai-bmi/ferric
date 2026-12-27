@@ -41,6 +41,9 @@ minijinja-contrib = { version = "2.24", default-features = false, features = ["p
 # codec-free (see its image.rs). Pure Rust, vendored; checked against the pixels transformers' load_image gives.
 # JPEG is src/images/jpeg.rs (libjpeg-turbo's decode path, translated): a general decoder is not enough.
 png = "0.18"
+# Recordings a client sends, other than plain WAV (src/sound.rs). Pure Rust; MPL-2.0, used as it is. Without its SIMD
+# features, which bring a second FFT.
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "alac", "caf", "flac", "id3v1", "id3v2", "ape", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [dev-dependencies]
 # Reads the gzipped reference pixels in tests/fixtures/images (already vendored as a dependency of png).

@@ -72,6 +72,7 @@ mod batchapi;
 pub mod fit;
 mod local;
 mod folder;
+mod sound;
 mod speech;
 pub use local::LocalModel;
 pub mod template;

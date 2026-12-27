@@ -1,7 +1,7 @@
 //! **Speech to text from a folder**: Cohere Transcribe 2.0 ([`ferric_llama::cohere_asr`]) behind
 //! `POST /v1/audio/transcriptions`, the request OpenAI's clients send. A [`FolderModel`], so the server around it
 //! is [`crate::folder`]'s.
-use crate::audio::{multipart, wav, Part};
+use crate::audio::{multipart, Part};
 use crate::folder::{FolderModel, Served};
 use crate::write_json;
 use ferric_core::Context;
@@ -75,7 +75,7 @@ fn answer(r: &Transcript, a: &Ask, secs: f64, name: &str, energy: Value) -> Valu
 impl FolderModel for Speech {
     fn what(&self) -> &'static str { "turns speech into text" }
     fn answers(&self) -> &'static [(&'static str, &'static str)] {
-        &[("POST /v1/audio/transcriptions", "multipart/form-data: `file`, a WAV; optional `language`, `transcript_mode`, `response_format`")]
+        &[("POST /v1/audio/transcriptions", "multipart/form-data: `file`, a recording (WAV, MP3, M4A, MP4, FLAC, Ogg Vorbis, CAF); optional `language`, `transcript_mode`, `response_format`")]
     }
     fn answer(&self, at: &Served, method: &str, path: &str, body: &[u8], headers: &[(String, String)], s: &mut TcpStream) -> bool {
         if (method, path) != ("POST", PATH) { return false; }
@@ -86,7 +86,7 @@ impl FolderModel for Speech {
         let parts = match multipart(body, kind) { Ok(p) => p, Err(e) => return no(s, e) };
         let a = match ask(&parts, m.languages(), m.modes()) { Ok(a) => a, Err(e) => return no(s, e) };
         let Some(file) = parts.iter().find(|p| p.name == "file") else { return no(s, "no `file` field".into()) };
-        let (sound, rate) = match wav(file.data) { Ok(w) => w, Err(e) => return no(s, format!("{}: {e}", file.filename.as_deref().unwrap_or("file"))) };
+        let (sound, rate) = match crate::sound::mono(file.data) { Ok(w) => w, Err(e) => return no(s, format!("{}: {e}", file.filename.as_deref().unwrap_or("file"))) };
         let sound = ferric_llama::mimo_asr::resample(&sound, rate, m.cfg.sample_rate);
         let secs = sound.len() as f64 / m.cfg.sample_rate as f64;
         let ticket = at.energy.begin();
