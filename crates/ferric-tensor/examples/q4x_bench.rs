@@ -11,6 +11,8 @@ use ferric_tensor::dtype::q4x::{self, Mat, Mul, Pipes, Shape};
 use ferric_tensor::{batch, gpu_prof_start, gpu_prof_take, QMatrix, Tensor};
 use std::sync::Arc;
 
+// `old` is the kernel each format had to itself, `any` what every family's `matmul_q` runs on this device now.
+
 /// f32s copied between two measurements.
 const FAR: usize = 32 << 20;
 
@@ -27,6 +29,7 @@ fn main() {
     let far = [q4x::work(&ctx, FAR), q4x::work(&ctx, FAR)];
     for (what, ty, rows, cols) in [("qkvz", 8u32, 12352usize, 2048usize), ("ssm_out", 8, 2048, 4096), ("hc_up", 8, 8192, 256), ("hc_down", 8, 260, 8192), ("shexp_down", 8, 2048, 512),
                                    ("router", 0, 256, 2048), ("ple", 30, 10240, 2048), ("q4k", 12, 1024, 2048), ("q5k", 13, 1024, 2048), ("q5k", 13, 2048, 512), ("q6k", 14, 2048, 512), ("iq4xs", 23, 1024, 2048),
+                                   ("q2 gate_up", 42, 34816, 5120), ("q2 down", 42, 5120, 17408), ("q2 qkvz", 42, 20480, 5120), ("q2 out", 42, 5120, 6144), ("ab", 0, 96, 5120),
                                    ("head q8", 8, 248320, 2048), ("head q6k", 14, 248320, 2048)] {
         if only.as_ref().is_some_and(|o| !o.split(',').any(|x| what.contains(x))) { continue; }
         // sane blocks: random codes, scales near 2^-9
@@ -35,6 +38,7 @@ fn main() {
         for b in bytes.as_chunks_mut::<4>().0 { b.copy_from_slice(&rnd().wrapping_mul(2654435761).to_le_bytes()); }
         let half = 0x1c00u16.to_le_bytes();
         match ty {
+            42 => for b in bytes.as_chunks_mut::<34>().0 { b[..2].copy_from_slice(&half); for c in &mut b[2..] { let h = *c & 0x55; *c = h | (!(h << 1) & *c & 0xaa); } },
             0 => for b in bytes.as_chunks_mut::<4>().0 { b.copy_from_slice(&((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_le_bytes()); },
             30 => for b in bytes.as_chunks_mut::<2>().0 { let v = ((rnd() as f32 / (1u32 << 23) as f32 - 1.0) * 0.1).to_bits() >> 16; b.copy_from_slice(&(v as u16).to_le_bytes()); },
             14 => for b in bytes.as_chunks_mut::<210>().0 { b[208..210].copy_from_slice(&half); },
@@ -53,20 +57,22 @@ fn main() {
             let xt = Tensor::from_vec(&ctx, &x[..t * cols], &[t, cols]);
             let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each{}:", w.fmt.label(), if share { ", shared" } else { "" });
             let mut res: Vec<Vec<f32>> = Vec::new();
-            for f in 0..3 {
-                if f == 2 && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
+            for f in 0..4 {
+                if f >= 2 && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
                 let mut best = f64::MAX;
                 for _ in 0..5 {
                     if best < f64::MAX && best > 100.0 { break; }
                     // push the weights out of the caches, as the rest of a model does between two uses
                     q4x::copy_to(&ctx, &far[0], &far[1], 0, FAR);
+                    q4x::each_its_own(f == 2);
+                    if f == 3 { let _ = xt.matmul_q(old.as_ref().unwrap()); } // times itself once
                     assert!(gpu_prof_start(&ctx), "run with FERRIC_GPUPROF=1 on a device with timestamps");
                     let mut y = None;
                     batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
                     best = best.min(gpu_prof_take().iter().map(|x| x.2).sum());
                     if res.len() == f { res.push(match y { Some(y) => pollster::block_on(y.to_vec()), None => q4x::read(&ctx, &out, t * rows) }); }
                 }
-                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old"][f], macs / best / 1e6);
+                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old", "any"][f], macs / best / 1e6);
             }
             let same = res[0].iter().zip(&res[1]).all(|(a, b)| a.to_bits() == b.to_bits());
             line += if same { "  same bits" } else { "  FORMS DIFFER" };
@@ -75,6 +81,7 @@ fn main() {
                 line += &format!(", {:.1e} from the old", d / m);
                 if d / m > 1e-4 { line += "  WRONG"; }
             }
+            if let Some(o) = res.get(3) { line += if o.iter().zip(&res[0]).all(|(a, b)| a.to_bits() == b.to_bits()) { ", any the same bits" } else { ", ANY DIFFERS" }; }
             println!("{line}");
             } }
         }

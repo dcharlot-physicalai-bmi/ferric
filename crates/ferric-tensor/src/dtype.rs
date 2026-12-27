@@ -1096,7 +1096,9 @@ pub enum QShard {
 /// A dequantized weight held as `Wᵀ` (`[cols, rows]`, f32) on the GPU, so `x[T,cols]·Wᵀ = y[T,rows]`
 /// is one ordinary matmul. The dequant-on-load fallback that makes IQ-class GGUFs runnable.
 pub struct DenseWeight {
-    wt: Tensor,
+    /// `None` when `mat` is what gets multiplied.
+    wt: Option<Tensor>,
+    mat: Option<q4x::Mat>,
     rows: usize,
     cols: usize,
 }
@@ -1106,9 +1108,12 @@ impl DenseWeight {
     /// `w` is a row-major `[rows, cols]` (already-dequantized) weight; store it transposed as
     /// `Wᵀ = [cols, rows]` so `x·Wᵀ` is a plain matmul.
     fn from_f32(ctx: &Arc<Context>, w: &[f32], rows: usize, cols: usize) -> DenseWeight {
+        if cols.is_multiple_of(32) && q4x::shards(ctx) {
+            return DenseWeight { wt: None, mat: Some(q4x::Mat::from_f32(ctx, w, rows, cols)), rows, cols };
+        }
         let mut wt = vec![0f32; rows * cols];
         for r in 0..rows { for c in 0..cols { wt[c * rows + r] = w[r * cols + c]; } }
-        DenseWeight { wt: Tensor::from_vec(ctx, &wt, &[cols, rows]), rows, cols }
+        DenseWeight { wt: Some(Tensor::from_vec(ctx, &wt, &[cols, rows])), mat: None, rows, cols }
     }
 }
 
@@ -1347,6 +1352,7 @@ impl Tensor {
     /// no `[t, 2·n_ff]` intermediate; `None` when the weight isn't a lone Q4_K/Q5_K/Q6_K shard
     /// (caller falls back to `matmul_q(w).swiglu(n_ff)`).
     pub fn try_matmul_swiglu(&self, w: &QMatrix) -> Option<Tensor> {
+        if q4x::shards(&self.ctx) { return None; } // its multiply is several times as fast as the fused kernels
         if w.shards.len() == 1 {
             crate::work(self.numel() * w.shards[0].rows());
             match &w.shards[0] {
@@ -1404,6 +1410,7 @@ impl Tensor {
         Tensor::from_parts(&self.ctx, out, vec![rows, n_embd])
     }
     fn matmul_qshard(&self, w: &QShard) -> Tensor {
+        if let Some(y) = q4x::shard(self, w) { return y; }
         crate::work(self.numel() * w.rows());
         let y = match w {
             // Opt-in NVIDIA tensor-core prefill (`FERRIC_COOP16`): a multi-row (prefill) Q2_0 matmul on
@@ -1431,7 +1438,7 @@ impl Tensor {
             QShard::Half(w) => self.matmul_half(w),
             #[cfg(not(target_arch = "wasm32"))]
             QShard::File(w) => self.matmul_q_file(w),
-            QShard::Dense(w) => self.matmul(&w.wt),
+            QShard::Dense(w) => self.matmul(w.wt.as_ref().expect("kept when `q4x` does not multiply it")),
         };
         crate::work(0); // a path that bypassed `run` leaves the estimate unused
         y

@@ -38,16 +38,18 @@ pub enum Fmt {
     Q6K,
     /// The file's own blocks.
     Q4K, Q5K, Iq4Xs,
+    /// The two buffers of `Q4_KWeights`, `Q5_KWeights` and `Q2_0Weights`.
+    Q4KSplit, Q5KSplit, Q2,
 }
 impl Fmt {
     /// Bindings of one matrix.
-    fn n_bufs(self) -> usize { if matches!(self, Fmt::Q8 | Fmt::Q6K) { 2 } else { 1 } }
+    fn n_bufs(self) -> usize { if matches!(self, Fmt::Q8 | Fmt::Q6K | Fmt::Q4KSplit | Fmt::Q5KSplit | Fmt::Q2) { 2 } else { 1 } }
     /// The format of file blocks read in place, by ggml type.
     pub fn of_file(ggml_type: u32) -> Option<Fmt> {
         match ggml_type { 0 => Some(Fmt::F32), 12 => Some(Fmt::Q4K), 13 => Some(Fmt::Q5K), 23 => Some(Fmt::Iq4Xs), 30 => Some(Fmt::Bf16), 1 => Some(Fmt::F16), _ => None }
     }
     pub fn label(self) -> &'static str {
-        match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs" }
+        match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs", Fmt::Q4KSplit => "q4k/2", Fmt::Q5KSplit => "q5k/2", Fmt::Q2 => "q2" }
     }
 }
 
@@ -81,13 +83,20 @@ impl Mat {
     /// The buffers of a packed matrix, shared, not copied. `None`: a format or a split these kernels do not read.
     pub fn of(m: &QMatrix) -> Option<Mat> {
         let [s] = m.shards.as_slice() else { return None };
-        let (fmt, bufs) = match s {
-            QShard::Q8_0(w) => (Fmt::Q8, vec![(*w.codes).clone(), (*w.scales).clone()]),
-            QShard::Q6_K(w) => (Fmt::Q6K, vec![(*w.codes).clone(), (*w.aux).clone()]),
-            QShard::Half(w) => (if w.bf16 { Fmt::Bf16 } else { Fmt::F16 }, vec![(*w.words).clone()]),
+        Mat::of_shard(s)
+    }
+    pub(super) fn of_shard(s: &QShard) -> Option<Mat> {
+        let (fmt, rows, cols, bufs) = match s {
+            QShard::Q8_0(w) => (Fmt::Q8, w.rows, w.cols, vec![&w.codes, &w.scales]),
+            QShard::Q6_K(w) => (Fmt::Q6K, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q4_K(w) => (Fmt::Q4KSplit, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q5_K(w) => (Fmt::Q5KSplit, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q2_0(w) if !super::q2_0_transposed() => (Fmt::Q2, w.rows, w.cols, vec![&w.codes, &w.scales]),
+            QShard::Half(w) => (if w.bf16 { Fmt::Bf16 } else { Fmt::F16 }, w.rows, w.cols, vec![&w.words]),
+            QShard::Dense(w) => return w.mat.clone(),
             _ => return None,
         };
-        m.cols.is_multiple_of(32).then(|| Mat { fmt, rows: m.rows, cols: m.cols, bufs: bufs.into_iter().map(Part::whole).collect() })
+        cols.is_multiple_of(32).then(|| Mat { fmt, rows, cols, bufs: bufs.into_iter().map(|b| Part::whole((**b).clone())).collect() })
     }
     pub fn nbytes(&self) -> u64 { self.bufs.iter().map(|b| b.len).sum() }
 }
@@ -293,18 +302,29 @@ fn decoder(fmt: Fmt, name: &str, at: usize, nu: usize, base: &str) -> String {
                 let l = b * 12u + 4u * hf + 2u * (j & 1u); let h = b * 12u + 8u + 2u * hf; let n = vec4<u32>(4u * (j >> 1u)); let t = vec4<u32>(2u * j);\n\
                 let l0 = N_w[l] >> n; let l1 = N_w[l + 1u] >> n; let h0 = N_w[h] >> t; let h1 = N_w[h + 1u] >> t;\n\
                 return W8({}); }}\n", (0..8).map(|i| format!("N_x(l{0}.{1}, h{0}.{1}, s{0})", i / 4, ["x", "y", "z", "w"][i % 4])).collect::<Vec<_>>().join(", ")),
+        // 128 values of two bits, 0 1 2 for -1 0 1, and a scale.
+        Fmt::Q2 => "@group(0) @binding(A0) var<storage,read> N_w: array<vec2<u32>>;\n@group(0) @binding(A1) var<storage,read> N_s: array<u32>;\n\
+            fn N_x(w: u32, s: vec4<u32>, d: f32) -> vec4<f32> { return d * (vec4<f32>((vec4<u32>(w) >> s) & vec4<u32>(3u)) - 1.0); }\n\
+            fn N(o: u32, u: u32) -> W8 { let b = o * NU + u; let sw = unpack2x16float(N_s[b >> 3u]); let d = select(sw.y, sw.x, (b & 4u) == 0u); let p = N_w[b];\n\
+                let s0 = vec4<u32>(0u, 2u, 4u, 6u); let s1 = s0 + 8u; let s2 = s0 + 16u; let s3 = s0 + 24u;\n\
+                return W8(N_x(p.x, s0, d), N_x(p.x, s1, d), N_x(p.x, s2, d), N_x(p.x, s3, d), N_x(p.y, s0, d), N_x(p.y, s1, d), N_x(p.y, s2, d), N_x(p.y, s3, d)); }\n".to_string(),
         // A block's first vector is `d | dmin`, then 12 bytes of 6-bit scales and minimums.
-        Fmt::Q4K | Fmt::Q5K => {
-            let five = fmt == Fmt::Q5K;
+        Fmt::Q4K | Fmt::Q5K | Fmt::Q4KSplit | Fmt::Q5KSplit => {
+            let five = matches!(fmt, Fmt::Q5K | Fmt::Q5KSplit);
+            // Where a block's three parts lie, in vectors: in the file's order, or with the head apart and the fifth bits last.
+            let (step, head, low, high) = match fmt {
+                Fmt::Q4K => (9, "N_w[b]", 1, 0), Fmt::Q5K => (11, "N_w[b]", 3, 1),
+                Fmt::Q4KSplit => (8, "N_s[(o * NU + u) >> 3u]", 0, 0), _ => (10, "N_s[(o * NU + u) >> 3u]", 0, 8) };
+            let more = if fmt.n_bufs() == 2 { "@group(0) @binding(A1) var<storage,read> N_s: array<vec4<u32>>;\n" } else { "" };
             let one = |i: usize| format!("fma(ds, vec4<f32>(unpack4xU8(w{}.{})), dm)", i / 4, ["x", "y", "z", "w"][i % 4]);
-            let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + 1u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
+            let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + {high}u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
                                   else { format!("(N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)") };
-            format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n\
-                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {}u; let hd = N_w[b]; let dd = unpack2x16float(hd.x);\n\
+            format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n{more}\
+                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {step}u; let hd = {head}; let dd = unpack2x16float(hd.x);\n\
                     let j = 8u * (s & 3u); let p = hd.y >> j; let q = hd.z >> j; let r = hd.w >> j; var sc = p & 63u; var mn = q & 63u;\n\
                     if (s >= 4u) {{ sc = (r & 15u) | ((p >> 2u) & 48u); mn = ((r >> 4u) & 15u) | ((q >> 2u) & 48u); }}\n\
-                    let ds = vec4<f32>(dd.x * f32(sc)); let dm = vec4<f32>(-(dd.y * f32(mn))); let c = b + {}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
-                    let w0 = {}; let w1 = {};\n return W8({}); }}\n", if five { 11 } else { 9 }, if five { 3 } else { 1 }, word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
+                    let ds = vec4<f32>(dd.x * f32(sc)); let dm = vec4<f32>(-(dd.y * f32(mn))); let c = b + {low}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
+                    let w0 = {}; let w1 = {};\n return W8({}); }}\n", word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
         }
         // Low nibbles are values 0..16 of a sub-block, high nibbles 16..32. See `IQ4_POLY` for the codebook.
         Fmt::Iq4Xs => format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec2<u32>>;\n{}\
@@ -533,6 +553,96 @@ impl Bound {
 }
 /// Rows from which a weight is read once for 8 of them.
 const MANY_FROM: usize = 12;
+
+// ---- any family's weights -------------------------------------------------------------------
+
+thread_local! {
+    static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Compiled multiplies of whole matrices, and the workgroups along their outputs, by device and shape.
+    static SHARDS: std::cell::RefCell<std::collections::HashMap<(usize, Fmt, usize, usize, usize), (std::sync::Arc<Kernel>, usize)>> = Default::default();
+    /// Multiply-adds a millisecond by device, format and form: see [`rate`].
+    static RATES: std::cell::RefCell<std::collections::HashMap<(usize, Fmt, usize), f64>> = Default::default();
+}
+/// Give this thread the kernels every format had to itself before ([`shard`]), or take them away: for comparing the two.
+pub fn each_its_own(on: bool) { OLD.set(on); }
+
+/// Whether `ctx`'s weights are multiplied by [`shard`]. Vulkan only: Metal's kernels and their choice were measured there and
+/// stay. `FERRIC_MATMUL=each` keeps the kernels every format has to itself, and so does asking for one of those by name.
+pub(super) fn shards(ctx: &Context) -> bool {
+    if ctx.backend != wgpu::Backend::Vulkan || OLD.get() { return false; }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ASKED.get_or_init(|| std::env::var("FERRIC_MATMUL").is_ok_and(|v| v == "each")
+        || ["FERRIC_Q2_0_KERNEL", "FERRIC_Q2_0_SPLITK_MAX", "FERRIC_COOP", "FERRIC_COOP16", "FERRIC_Q4K_TRANS"].iter().any(|v| std::env::var_os(v).is_some()))
+}
+
+/// **`x [T][cols] * W^T` for the weights of every family**, with the multiply above. `None`: a format or a shape it does not
+/// read, or not on this device.
+pub(super) fn shard(x: &crate::Tensor, s: &QShard) -> Option<crate::Tensor> {
+    let ctx = &x.ctx;
+    if !shards(ctx) && !matches!(s, QShard::Dense(w) if w.mat.is_some()) { return None; }
+    let w = Mat::of_shard(s)?;
+    let (cols, lead) = x.shape.split_last()?;
+    assert_eq!(*cols, w.cols, "inner dim mismatch: x[..,{cols}] vs W[..,{}]", w.cols);
+    let shape = [lead, &[w.rows]].concat();
+    let t = lead.iter().product();
+    let x = x.contiguous();
+    let out = work(ctx, t * w.rows);
+    let tune = Tune::of(ctx);
+    let each = |l: Layout| [l.each, 2, 1].into_iter().find(|e| *e <= l.each && w.rows.is_multiple_of(*e)).unwrap_or(1);
+    let few = Layout { each: if w.rows < 8192 { tune.few_each } else { FEW.each }, share: false };
+    let f = form(t, tune.large_from, w.rows / each(tune.large));
+    let device = (&ctx.device as *const wgpu::Device) as usize;
+    let (k, groups) = SHARDS.with(|c| c.borrow_mut().entry((device, w.fmt, w.rows, w.cols, f)).or_insert_with(|| {
+        let l = [few, tune.small, tune.large][f];
+        let (e, c) = (each(l), cut(w.rows, w.cols / 32));
+        let k = Kernel::new(ctx, "matmul_any/8", &mul_source(w.fmt, w.rows, w.cols, &Shape { share: l.share, ..Shape::plain(w.cols, w.rows, e) }, if f == 0 { Form::Few } else { Form::Many }));
+        (std::sync::Arc::new(k), (w.rows / e).div_ceil(64 / if f == 0 { c.lanes } else { many_lanes(c, l.share) }))
+    }).clone());
+    // Rows `a .. a + n`.
+    let go = |a: usize, n: usize| {
+        let g = crate::unibuf(ctx, &[n as u32, a as u32, 0, a as u32]);
+        let mut b = vec![(0, whole(&x.buf)), (1, whole(&out)), (2, whole(&g))];
+        b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b.bound())));
+        k.go(ctx, &k.bind_at(ctx, b), if f == 0 { (groups, n, 1) } else { (n.div_ceil(8), groups, 1) });
+    };
+    let Some(budget) = crate::submission_budget_ms(ctx) else { go(0, t); return Some(crate::Tensor::from_parts(ctx, out, shape)) };
+    let (row, step) = ((w.rows * w.cols) as f64, if f == 0 { 1 } else { 8 });
+    let rate = rate(ctx, (device, w.fmt, f), row, step.min(t), budget, &go);
+    let n = ((budget * rate / row) as usize / step * step).max(step);
+    for a in (0..t).step_by(n) {
+        let n = n.min(t - a);
+        crate::charge(ctx, row * n as f64 / rate, budget);
+        go(a, n);
+    }
+    Some(crate::Tensor::from_parts(ctx, out, shape))
+}
+
+/// Multiply-adds a millisecond to expect of a format's kernel here, for keeping submissions short ([`crate::charge`]):
+/// **half of what it was seen to do**, the first time it had `least` rows worth timing. A table would have to name the
+/// slowest device there is, and did: a prompt of 504 rows went out in 16,000 submissions, for which a Radeon 8060S took
+/// 14 seconds more than for the work in them. Changes no result, since where a multiply is cut changes none.
+fn rate(ctx: &Context, key: (usize, Fmt, usize), row: f64, least: usize, budget: f64, go: &dyn Fn(usize, usize)) -> f64 {
+    /// What to expect of a kernel nobody timed: the K formats' rate in `estimated_ms`.
+    const SLOW: f64 = 8e6;
+    if let Some(r) = RATES.with(|r| r.borrow().get(&key).copied()) { return r; }
+    let macs = row * least as f64;
+    if macs < 16e6 || macs > budget * SLOW { return SLOW; }
+    let timed = |times: usize| {
+        let t = crate::profclock::now();
+        for _ in 0..times { go(0, least); }
+        submit(ctx);
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        crate::profclock::elapsed_ns(&t) as f64 / 1e6
+    };
+    // What the rows wait for; then the multiply, once to compile it and touch the weights, once to see how often it goes
+    // into a few milliseconds, and that often: a submission has costs of its own.
+    timed(0);
+    timed(1);
+    let times = (6.0 / timed(1).max(0.01)).ceil().clamp(1.0, 32.0) as usize;
+    let r = (macs * times as f64 / timed(times) / 2.0).max(SLOW / 8.0);
+    RATES.with(|m| m.borrow_mut().insert(key, r));
+    r
+}
 
 /// **A 16- or 32-bit float matrix for many rows at once**: `Tensor::matmul` with a weight read once for every 8 rows, for
 /// a tower's or a projector's layers on a device whose own matrix units ferric does not use.
