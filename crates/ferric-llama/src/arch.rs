@@ -540,8 +540,8 @@ pub const REGISTRY: &[Arch] = &[
                   answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
                   Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
                   the reference server, the fourth but for a full stop. \
-                  ⭐ ON THE DEVICE off Metal (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
-                  above ran on): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
+                  ⭐ ON THE DEVICE wherever the model fits in memory (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
+                  above ran on; Qwen4Exp::choose for what happens to one that does not fit): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
                   2,036 and 52. Held to the same reference by the same gate, on the M3 Ultra with \
                   FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.3e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
                   greedy ids identical, the selector's 7,450 selections included, and one-token decode \

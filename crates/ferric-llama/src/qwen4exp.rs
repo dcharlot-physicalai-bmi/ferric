@@ -87,20 +87,26 @@
 //! authors' own class; the numbers are in the registry note in `arch.rs`. Hold ferric to the reference's
 //! float kernels there, not to its batched ones: on picture rows those two are whole logits apart.
 //!
-//! **Two ways to run it.** Off Metal everything runs on the device (the `dev` module, kernels in
-//! `ferric_tensor::dtype::q4x`): some 670 dispatches a token in 8 submissions, with one readback, the logits. What that
-//! path computes for a row does not depend on the rows beside it or on how a prompt was cut, to the last bit
+//! **Two ways to run it.** The device path (the `dev` module, kernels in
+//! `ferric_tensor::dtype::q4x`) takes some 670 dispatches a token in 8 submissions, with one readback, the logits. What it
+//! computes for a row does not depend on the rows beside it or on how a prompt was cut, to the last bit
 //! (`the_device_path_is_the_host_path_and_rows_never_meet`), so a prompt, a decode step and a batch agree exactly. The
 //! host path below, one tensor operation after another with each block's experts chosen on the host, is what it was
-//! checked against; it runs on Metal by default, where weights left in the model file need that choice on the host,
-//! and wherever a file has formats or shapes the device kernels do not take. `FERRIC_Q4_HOST` says which.
+//! checked against, and runs wherever a file has formats or shapes the device kernels do not take.
 //! `scripts/qwen4exp_speed.sh` times it beside the reference's server.
+//!
+//! **Where the weights lie decides which** (`Qwen4Exp::choose`, one rule on every platform). A model that fits what
+//! may be used is held whole and runs on the device, on Metal several times as fast as from the host, whatever
+//! `--file-weights` says. One that does not fit stays in its file: read there in place and run from the host where the
+//! device can do that (Metal), and elsewhere with the experts copied into device buffers as they are picked
+//! (`ferric_tensor::dtype::q4x::slots`), the same kernels and the same bits as whole, with a readback a block.
+//! `FERRIC_Q4_HOST` overrules it; which it was is said on stderr.
 //!
 //! **Left out, on purpose:** video; the draft block after a picture; sequence edits other than
 //! appending. On the host path each expert is its own packed weight (its formats, IQ4_XS, Q4_K, Q5_K and Q6_K, are not
 //! all ones the generic slab kernels take) and the router's choice is read back once per block per call.
 //!
-//! **Experts left in the model file** (`--file-weights`): since the choice is on the host before any
+//! **Experts read in place** (a model that does not fit, on Metal): since the host path's choice is made before any
 //! expert runs, each expert can be its own span of the mapped file, adopted when it is chosen
 //! (`qwen35::file_experts`, `ferric_tensor::filew`). Same kernels' arithmetic, same bits; nothing is
 //! read at load, and what is held can be bounded far below the model's size (docs/FILE-WEIGHTS.md).

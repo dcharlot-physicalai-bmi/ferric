@@ -307,7 +307,8 @@ mod tests {
     /// the end of its context and the largest matrix.
     #[test]
     fn a_plan_adds_up_to_n_at_most() {
-        for gb in [2, 3, 4, 8, 16, 24, 64, 200] {
+        // The runtime alone takes a gigabyte off macOS.
+        for gb in [if RUNTIME < 512 * MB { 2 } else { 3 }, 4, 8, 16, 24, 64, 200] {
             for asked in [None, Some(1), Some(4)] {
                 let f = mixture();
                 let p = decide(&f, gb * G, asked, 8).unwrap_or_else(|e| panic!("{gb} GB: {e:?}"));

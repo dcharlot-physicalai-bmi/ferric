@@ -1112,7 +1112,8 @@ impl Qwen35 {
             layers.push(Self::load_layer(ctx, g, il, &cfg, conv_dim, rref)?);
             // MoE layers allocate ~500 buffers (~300 MB) each; flush per layer so pending buffer
             // initializations commit — past ~10 GB un-flushed, Metal silently zeroes later buffers.
-            if cfg.is_moe() { ctx.flush(); }
+            // A dense model needs it too: until then every upload copy stays in memory beside its weight.
+            ctx.flush();
         }
 
         // The MTP ("nextn") draft block: a standard attn+FFN layer stored after the main layers, plus
