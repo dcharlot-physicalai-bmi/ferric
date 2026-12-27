@@ -1319,11 +1319,17 @@ impl Engine {
         if let (Some(k), true, None, Model::Dense(_)) = (lookup_k(), guide.is_none(), opts.image.as_ref(), &self.model) {
             if crate::qwen3_cache_is_f32() { return self.generate_lookup(prompt, max_tokens, opts, k, on_delta); }
         }
-        // ⛔ An image prompt never touches the prefix cache: two images of one size are the SAME ids.
+        // ⛔ An image prompt never touches the prefix cache: two images of one size are the SAME ids. Where conversations
+        // stood is kept with pictures too, by ids that say what each one shows.
         let mm = opts.image.clone();
         let (mut cache, mut skip) = if mm.is_some() { (self.model.new_cache(), 0) } else { self.seeded_cache(prompt, &opts.lora) };
-        if let (None, Some(kept), Model::Qwen4(m), ModelCache::Qwen4(c)) = (&mm, &self.kept, &self.model, &mut cache) {
-            skip = kept.borrow_mut().read(prompt, c, |tokens, c| { m.forward_last(tokens, c); });
+        if let (Some(kept), Model::Qwen4(m), ModelCache::Qwen4(c)) = (&self.kept, &self.model, &mut cache) {
+            skip = match &mm {
+                None => kept.borrow_mut().read(prompt, c, |tokens, c| { m.forward_last(tokens, c); }),
+                Some(mm) => kept.borrow_mut().read(&vision::known_by(prompt, mm), c, |tokens, c| {
+                    self.vision_feed_qwen4(prompt, mm, c.pos + tokens.len(), c).unwrap_or_else(|e| panic!("vision prefill: {e}"));
+                }),
+            };
         }
         let mut delta = 0i64;
         let n_vocab = self.model.n_vocab();
@@ -1341,7 +1347,7 @@ impl Engine {
                     row
                 }
                 (Some(mm), ModelCache::Qwen4(c)) if step == 0 =>
-                    self.vision_prefill_qwen4(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
+                    self.vision_feed_qwen4(prompt, mm, prompt.len(), c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 (Some(mm), ModelCache::Inkling2(c)) if step == 0 =>
                     self.vision_prefill_inkling(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 // Generated token k-1 sits at position len + delta + (k-1) — see `vision_decode`.

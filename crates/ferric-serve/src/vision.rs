@@ -28,7 +28,7 @@
 //!
 //! **Qwen4** (`qwen4exp`). The projector is Qwen3-VL's tower without deepstack,
 //! so decoding, planning and patching are the same calls; `qwen4exp::Cache` keeps where the picture lies,
-//! so the decode steps after it are the text path's own (`vision_prefill_qwen4`). What was compared with
+//! so the decode steps after it are the text path's own (`vision_feed_qwen4`). What was compared with
 //! what is in the registry note for `qwen4exp` and `scripts/qwen4exp_mm_vs_reference.sh`.
 //!
 //! **Inkling 2** (`inkling2_loop`). A tower of its own (`inkling2_vision`); the template places one
@@ -87,6 +87,32 @@ enum Picture {
     Patches { px: Vec<f32>, gh: usize, gw: usize },
     /// Inkling's prepared pixels.
     Pixels(inkling2_vision::Pixels),
+}
+
+/// A prompt by which a conversation with pictures is known again. The ids at a picture's place are the same for every
+/// picture of its size, so they are changed for ones made from what it shows, which no token has.
+pub(crate) fn known_by(ids: &[u32], mm: &MmInput) -> Vec<u32> {
+    let mut ids = ids.to_vec();
+    for p in mm { mark(&mut ids[p.start..p.start + p.n], p.pic.seen()); }
+    ids
+}
+
+fn mark(place: &mut [u32], seen: u64) {
+    for (i, id) in place.iter_mut().enumerate() { *id = 1 << 31 | (seen >> (31 * (i % 2))) as u32; }
+}
+
+impl Picture {
+    /// A number for what it shows.
+    fn seen(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut h = DefaultHasher::new();
+        let mut take = |px: &[f32]| for v in px { h.write_u32(v.to_bits()); };
+        match self {
+            Picture::Patches { px, gh, gw } => { take(px); h.write_usize(*gh); h.write_usize(*gw); }
+            Picture::Pixels(p) => { take(&p.px); h.write_usize(p.h); h.write_usize(p.w); }
+        }
+        h.finish()
+    }
 }
 
 /// The projector types of `--mmproj`'s file that are read here.
@@ -308,19 +334,23 @@ impl Engine {
         Ok((pollster::block_on(m.logits_from_normed(&last).to_vec()), ri.delta))
     }
 
-    /// The prefill of an image prompt on Qwen4: the tower's rows in place of the `<|image_pad|>` run. The
-    /// cache keeps where the image lies, so every step after this is an ordinary one. Returns the last
-    /// row's logits.
-    pub(crate) fn vision_prefill_qwen4(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
+    /// Feeds the part of a Qwen4 prompt that follows what `cache` holds, up to `end`: text as text, and the tower's rows
+    /// in place of the tokens of each picture that begins in it. Returns the last row's logits; decoding goes on as
+    /// after text. A picture that was fed before is not looked at again.
+    pub(crate) fn vision_feed_qwen4(&self, ids: &[u32], mm: &MmInput, end: usize, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
         let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, .. }), Model::Qwen4(m)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
         let Tower::Qwen3(t) = &**tower else { return Err("not a Qwen4 projector".into()) };
         let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
-        let mut seen = Vec::with_capacity(mm.len());
-        for p in mm {
+        // Every token fed is one cell, a picture's too.
+        let from = cache.pos;
+        let mut seen = Vec::new();
+        for p in mm.iter().filter(|p| (from..end).contains(&p.start)) {
             let Picture::Patches { px, gh, gw } = &p.pic else { return Err("not an image for this tower".into()) };
             let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]), *gh, *gw)?;
-            seen.push((p.start, rows, gh / pcfg.merge, gw / pcfg.merge));
+            seen.push((p.start - from, rows, gh / pcfg.merge, gw / pcfg.merge));
         }
+        let ids = &ids[from..end];
+        if seen.is_empty() { return Ok(pollster::block_on(m.forward_last(ids, cache).to_vec())); }
         let pics: Vec<_> = seen.iter().map(|(start, rows, lines, cols)| ferric_llama::qwen4exp::Picture { start: *start, rows, lines: *lines, cols: *cols }).collect();
         let h = m.forward_pictures(ids, &pics, cache)?;
         Ok(pollster::block_on(m.logits(&h.narrow(0, ids.len() - 1, 1).contiguous()).to_vec()))
@@ -486,6 +516,19 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids of a picture's place are the same whatever it shows; those a conversation is known again by are not.
+    #[test]
+    fn another_picture_of_the_same_size_is_another_conversation() {
+        let shows = |v: f32| vec![Placed { pic: Picture::Patches { px: vec![v; 16], gh: 4, gw: 4 }, start: 2, n: 4 }];
+        let ids = [5, 6, 9, 9, 9, 9, 7];
+        let red = known_by(&ids, &shows(1.0));
+        assert_eq!(red, known_by(&ids, &shows(1.0)));
+        assert_eq!((&red[..2], red[6]), (&ids[..2], 7));
+        assert!(red[2..6].iter().all(|id| *id >= 1 << 31), "no token has such an id");
+        let blue = known_by(&ids, &shows(2.0));
+        assert_ne!((red[2], red[3]), (blue[2], blue[3]));
+    }
 
     /// `--mmproj` is checked before anything is loaded: a file of another kind stops the server at once.
     #[test]
