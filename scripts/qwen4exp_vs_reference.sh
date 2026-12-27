@@ -3,9 +3,10 @@
 # qwen4exp), on identical token ids: every prompt position and a greedy continuation, full
 # vocabulary rows.
 #
-#   scripts/qwen4exp_vs_reference.sh <Qwen4-*-00001-of-0000N.gguf> <qwen4exp_layers binary> [reference dir, default ~/kiln-engines/llama-ref]
+#   scripts/qwen4exp_vs_reference.sh <Qwen4-*-00001-of-0000N.gguf> [qwen4exp_layers binary] [reference dir]
 #
-# <qwen4exp_layers binary> is crates/ferric-llama/examples/refgen/qwen4exp_layers.cpp built
+# The reference dir is ~/kiln-engines/llama-ref unless named, and qwen4exp_layers is looked for there.
+# It is crates/ferric-llama/examples/refgen/qwen4exp_layers.cpp built
 # against the reference's libraries (the build line is at the top of that file). It is the
 # reference with a tensor callback that records which experts every block routed every position
 # to, and it writes the logits of that same run.
@@ -54,8 +55,8 @@
 # prompt's are several GB).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-M="${1:-}"; LAYERS="${2:-}"; REF="${3:-$HOME/kiln-engines/llama-ref}"
-[ -f "$M" ] && [ -x "$LAYERS" ] && [ -x "$REF/dumplogits" ] || { echo "usage: $0 <model-00001-of-0000N.gguf> <qwen4exp_layers binary> [ref dir with dumplogits, llama-tokenize]"; exit 2; }
+M="${1:-}"; REF="${3:-$HOME/kiln-engines/llama-ref}"; LAYERS="${2:-$REF/qwen4exp_layers}"
+[ -f "$M" ] && [ -x "$LAYERS" ] && [ -x "$REF/dumplogits" ] || { echo "usage: $0 <model-00001-of-0000N.gguf> [qwen4exp_layers binary] [ref dir with dumplogits, llama-tokenize, qwen4exp_layers]"; exit 2; }
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/qwen4exp_logits"
 [ -x "$BIN" ] || { echo "build first: cargo build --release -p ferric-llama --example qwen4exp_logits"; exit 2; }
 T="$(mktemp -d "${Q4_TMP:-${TMPDIR:-/tmp}}/q4cmp.XXXXXX")" || exit 2
