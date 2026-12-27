@@ -127,6 +127,26 @@ is the unbounded run's in every row.**
 | | 4 | 2.50 | 3.81 | 8,192 | 9.7 s | 18.1, 17.8 |
 | | 3 | 2.50 | 2.92 | 2,048 | 11.3 s | 16.1, 15.5 |
 
+**Since 27 December 2026 the Qwen4 rows are out of date for a model that fits**, and Inkling 2's larger files run too (the same
+check, the same text in every row):
+
+| | N | with held, at most | first token of the long prompt | tokens/s after the short and the long prompt |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B UD-Q4_K_M**, M3 Ultra | none, on the device | 23.0 GB | 1.2 s | 67.8, 72.9 |
+| | 40, on the device | 23.01 | 1.2 s | 74.8, 72.6 |
+| | 8, read in place | 7.43 | 5.2 s | 7.6, 7.1 |
+| | 4, read in place | 3.76 | 5.2 s | 7.8, 3.3 |
+| | 8, `FERRIC_Q4_HOST=0`: copied as picked | 7.86 | not noted | 24.4, 28.4 |
+| | 6, `FERRIC_Q4_HOST=0`: copied as picked | 5.88 | not noted | 24.7, 21.2 |
+| **Inkling-2-Mini UD-Q4_K_XL**, 16.2 GB, M5 Max (48 GB) | none, packed | 17.3 GB | 1.6 s | 64.7, 65.7 |
+| | 8 | 7.42 | 6.9 s | 23.6, 24.6 |
+| | 6 | 5.42 | 7.6 s | 17.8, 23.1 |
+| | 4 | 3.68 | 8.1 s | 20.8, 20.4 |
+| | 3 | 2.81 | 9.1 s | 19.1, 18.5 |
+
+On Metal, then, copying Qwen4's experts as they are picked is some three times as fast as reading them in place. It is not
+the default there: it needs 5.4 GB where the other runs in 3, and its last digits are the device path's.
+
 On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
 and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling
 62.8 packed, and 23.6, 19.4 and 18.4 within 8, 4 and 3.
@@ -374,6 +394,12 @@ So its experts stay in the file **only where the model would not fit otherwise**
 examples). The kernels are the slab kernels with the reads of a block changed (`ink2::FileKernels`): a decoded row's eight
 experts are eight bindings of one dispatch. `scripts/inkling2_file_check.sh`, prompts of 12, 58 and 420 ids and 48 greedy
 tokens each: **every logit identical to the packed path's, bit for bit** (126,236,598 of them, unbounded and held to 4 GB).
+
+The four layers whose experts are Q8_0 in both tensors had no kernel for that until 27 December 2026. They ran on the host, two round
+trips a visit, from 4 GB that stayed in memory, so UD-Q4_K_XL was refused at 6 GB and made 11 tokens/s on an M5 Max with nothing bounded.
+With one (`ink2.situ_q8`, and its form for a span of the file) it makes 65 there. `output.weight` (0.46 GB) is still
+copied: every token multiplies by all of it, so left in the file it would be held all the time, and N counts what is held.
+`token_embd.weight` is read from the file a row at a time, as before.
 
 | | packed | from the file | from the file, held to 4 GB |
 |---|---|---|---|
