@@ -70,6 +70,7 @@ mod trace;
 mod batchapi;
 pub mod fit;
 mod local;
+mod folder;
 pub use local::LocalModel;
 pub mod template;
 mod specgate;
@@ -1991,6 +1992,12 @@ pub fn run() {
     // Under --fit-gb a model's file may be larger than memory, and what is held of it is bounded instead.
     let max_bytes = if fit::on() { Some(u64::MAX) } else { None }.or_else(|| std::env::var("FERRIC_MAX_MEMORY").ok().and_then(|s| s.parse::<f64>().ok()).map(|g| (g * 1073741824.0) as u64))
         .or_else(|| physical_memory().map(|b| b / 4 * 3)).unwrap_or(u64::MAX);
+    // A folder that is not a chat model (speech to text, distances out of a picture) has a server of its own.
+    match path.as_deref().map(folder::open) {
+        Some(Ok(Some(m))) => return folder::serve(m, &host, port, name, api_key),
+        Some(Err(e)) => { eprintln!("ferric-serve: {e}"); std::process::exit(1); }
+        Some(Ok(None)) | None => {}
+    }
     let shared = Shared::new();
     // The host records a prompt far faster than the device runs it, and every buffer it names stays until then:
     // 33 GB for 504 tokens of a 27B model, and a server that ended at 4,032 (M3 Ultra, 256 GB). With this much

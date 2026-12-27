@@ -44,6 +44,10 @@ impl Energy {
         Energy { meter, why_none, log: Mutex::new((0, Vec::new())) }
     }
 
+    /// No meter, for a test that must not start one.
+    #[cfg(test)]
+    pub fn none() -> Energy { Energy { meter: None, why_none: "none in a test".into(), log: Mutex::new((0, Vec::new())) } }
+
     pub fn available(&self) -> bool { self.meter.is_some() }
 
     pub fn begin(&self) -> Option<Ticket> {
