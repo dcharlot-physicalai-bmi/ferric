@@ -543,7 +543,7 @@ pub const REGISTRY: &[Arch] = &[
                   ⭐ ON THE DEVICE off Metal (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
                   above ran on): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
                   2,036 and 52. Held to the same reference by the same gate, on the M3 Ultra with \
-                  FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.2e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
+                  FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.3e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
                   greedy ids identical, the selector's 7,450 selections included, and one-token decode \
                   equals prefill BIT FOR BIT (1,443 rows). Against the host path with its routing imposed, \
                   504 prompt ids and 32 steps: 2.0e-4 on an NVIDIA Thor (Q4_K_XL), 4.4e-4 on a Radeon 8060S \
