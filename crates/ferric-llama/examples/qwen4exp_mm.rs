@@ -281,6 +281,13 @@ fn main() {
         let mut base = Vec::new();
         if have && (free || !controls.is_empty()) {
             log("free");
+            // The choices can only be held to the reference's where both had the same rows to choose on.
+            if own != refrows {
+                let (rows, g) = run(&prompt, &refrows, start, (lines, cols), gen_ref.len());
+                log_router(None);
+                logit_line("reference's rows, own routing", &cut(rows, &g), &want, nv, at);
+                println!("  answer: {:?}  ({})", say(&g), same(&g));
+            }
             let (rows, g) = run(&prompt, &own, start, (lines, cols), gen_ref.len());
             log_router(None);
             base = rows[prompt.len() - 1].clone();

@@ -576,6 +576,11 @@ fn held(a: Asked) -> Held {
 #[cfg(not(target_arch = "wasm32"))]
 const LONG: usize = 16384;
 
+/// And of this many where its experts are copied, which is four times as fast as leaving all of it in the file: on the device
+/// the room doubles as a conversation grows, so asking for more would send a bound of 6 GB the slow way.
+#[cfg(not(target_arch = "wasm32"))]
+const SHORT: usize = 8192;
+
 /// Room for the experts, beside all else, from which it pays to copy them.
 #[cfg(not(target_arch = "wasm32"))]
 const PLACES: u64 = 512 << 20;
@@ -1002,15 +1007,17 @@ impl Qwen4Exp {
         let (runs, takes) = (m.on_device(), crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)));
         let may = ferric_tensor::bound::may_take(ctx);
         let fits = may.is_none_or(|may| takes <= may) && !(file_weights() && ferric_tensor::filew::budget().is_some_and(|b| need.copied > b));
-        let fits_but_experts = runs && !fits && crate::fit::survey(g, |dry| Self::load_held(ctx, dry, draft, Held::Experts))
-            .is_ok_and(|(m, need)| may.is_none_or(|may| crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)) + PLACES <= may));
+        let but_experts = if runs && !fits { crate::fit::survey(g, |dry| Self::load_held(ctx, dry, draft, Held::Experts)).ok() } else { None }
+            .map(|(m, need)| crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(SHORT)) + PLACES);
+        let fits_but_experts = but_experts.is_some_and(|n| may.is_none_or(|may| n <= may));
         let held = held(Asked { runs, fits, fits_but_experts, said: said(), only_experts: only_experts_in_file(),
                                 device: forced.is_some(), in_place: reads_in_place(ctx, g),
                                 kept: !ferric_tensor::bound::asked() || ferric_tensor::filew::footprint().is_some() });
         let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
         let why = match may {
             _ if !runs => "the device kernels cannot run this file".into(),
-            Some(may) => format!("in memory it takes about {:.1} GB with a conversation in it, and {:.1} may be taken", gb(takes), gb(may)),
+            Some(may) => format!("in memory it takes about {:.1} GB with a conversation in it{}, and {:.1} may be taken", gb(takes),
+                                 but_experts.map_or(String::new(), |n| format!(", {:.1} without its experts", gb(n))), gb(may)),
             None => format!("in memory it takes about {:.1} GB with a conversation in it, and this system does not say how much may be taken", gb(takes)),
         };
         say(format!("{}: {why}", match held {

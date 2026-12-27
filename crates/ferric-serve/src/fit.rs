@@ -212,8 +212,11 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     let mut p = weigh(&model, need, copies.clone())?;
     if copies.is_none() && let Some(first) = of_qwen4(&model) {
         // With its picture tower beside it, it may not fit after all.
+        // And with its experts copied it may have room for a shorter conversation than somebody asked for by name; left in the
+        // file it is slower and has more.
+        let named = std::env::var_os("FERRIC_CTX_SIZE").is_some() && first == Held::Experts && in_place(ctx, &g);
         for held in [Held::Experts, Held::File].into_iter().skip_while(|_| first == Held::File || first == Held::Host).filter(|h| *h != first) {
-            if p.is_ok() { break; }
+            if p.as_ref().is_ok_and(|p| !named || p.context >= crate::ctx_cap(trained)) { break; }
             hold(Some(held));
             (model, need) = run("on")?;
             p = weigh(&model, need, None)?;

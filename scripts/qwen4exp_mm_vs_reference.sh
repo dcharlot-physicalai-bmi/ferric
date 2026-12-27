@@ -57,6 +57,6 @@ fail=0; ${GPU[@]+"${GPU[@]}"} "$BIN" "$M" "$P" --other .half "${CTL[@]}" "${OURS
 for i in $(seq 1 $k); do
   n=$(tr ',' '\n' < "$T/r$i.ids" | grep -c .)
   "$PY" "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.imposed.rt" "$T/r$i.rt" --imposed --upto $((n+31)) --label "picture $i, what ferric would have picked on the reference's state" || fail=1
-  "$PY" "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.free.rt" "$T/r$i.rt" --upto $n --label "picture $i, ferric routing for itself" || fail=1
+  "$PY" "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.free.rt" "$T/r$i.rt" --upto $n --label "picture $i, ferric routing for itself on the reference's rows" || fail=1
 done
 exit $fail
