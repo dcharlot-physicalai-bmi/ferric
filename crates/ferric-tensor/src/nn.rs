@@ -558,6 +558,7 @@ pub fn gdn_gate(proj: &Tensor, dt_bias: &Tensor, a: &Tensor, nv: usize, alpha_of
 pub fn gdn_qk(conv: &Tensor, nk: usize, dk: usize, rep: usize, cd: usize, scale: f32, eps: f32) -> (Tensor, Tensor) {
     let (ctx, c) = (&conv.ctx, conv.contiguous());
     let t = c.shape[0]; let nv = rep * nk;
+    if let Some([q, k]) = crate::lanes::delta_qk(&c, nk, dk, rep, cd, scale, eps) { return (q, k); }
     let q = crate::empty(ctx, t * nv * dk);
     let k = crate::empty(ctx, t * nv * dk);
     crate::run(ctx, GDN_QK_WGSL, "gdn_qk",
@@ -596,6 +597,7 @@ pub fn gdn_post(o: &Tensor, proj: &Tensor, norm: &Tensor, z_off: usize, eps: f32
     let (ctx, oc) = (&o.ctx, o.contiguous());
     let (t, nv, dv) = (oc.shape[0], oc.shape[1], oc.shape[2]);
     let p = proj.contiguous();
+    if let Some(y) = crate::lanes::delta_post(&oc, &p, norm, z_off, eps) { return y; }
     let out = crate::empty(ctx, t * nv * dv);
     crate::run(ctx, GDN_POST_WGSL, "gdn_post",
         &[oc.buf.as_ref(), p.buf.as_ref(), norm.contiguous().buf.as_ref(), &out,

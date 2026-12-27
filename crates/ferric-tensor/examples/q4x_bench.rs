@@ -45,6 +45,15 @@ fn main() {
             12 | 13 => for b in bytes.chunks_exact_mut(bb) { b[..2].copy_from_slice(&half); b[2..4].copy_from_slice(&half); },
             _ => for b in bytes.chunks_exact_mut(bb) { b[..2].copy_from_slice(&half); },
         }
+        // scales that are no powers of two
+        let mut scale = |b: &mut [u8]| b.copy_from_slice(&(0x1c00u16 + (rnd() & 0x3ff) as u16).to_le_bytes());
+        match ty {
+            42 | 8 => for b in bytes.chunks_exact_mut(34) { scale(&mut b[..2]); },
+            14 => for b in bytes.chunks_exact_mut(210) { scale(&mut b[208..210]); },
+            12 | 13 => for b in bytes.chunks_exact_mut(bb) { scale(&mut b[..2]); scale(&mut b[2..4]); },
+            23 => for b in bytes.chunks_exact_mut(bb) { scale(&mut b[..2]); },
+            _ => {}
+        }
         let old = (ty != 0).then(|| QMatrix::from_bytes(&ctx, &bytes, ty, rows, cols).unwrap());
         let w = match q4x::Fmt::of_file(ty) { Some(_) => Mat::from_file_bytes(&ctx, &bytes, ty, rows, cols), None => old.as_ref().and_then(Mat::of) }.expect("a format of these kernels");
         for &t in &ts {
@@ -56,9 +65,10 @@ fn main() {
             let macs = (t * rows * cols) as f64;
             let xt = Tensor::from_vec(&ctx, &x[..t * cols], &[t, cols]);
             let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each{}:", w.fmt.label(), if share { ", shared" } else { "" });
-            let mut res: Vec<Vec<f32>> = Vec::new();
-            for f in 0..4 {
-                if f >= 2 && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
+            let mut best_of: Vec<Option<Vec<f32>>> = Vec::new();
+            for f in 0..5 {
+                if f == 4 && m.forms() < 4 { continue; }
+                if (f == 2 || f == 3) && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
                 let mut best = f64::MAX;
                 for _ in 0..5 {
                     if best < f64::MAX && best > 100.0 { break; }
@@ -68,20 +78,21 @@ fn main() {
                     if f == 3 { let _ = xt.matmul_q(old.as_ref().unwrap()); } // times itself once
                     assert!(gpu_prof_start(&ctx), "run with FERRIC_GPUPROF=1 on a device with timestamps");
                     let mut y = None;
-                    batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
+                    batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), 4 => m.go_as(&ctx, t, 3), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
                     best = best.min(gpu_prof_take().iter().map(|x| x.2).sum());
-                    if res.len() == f { res.push(match y { Some(y) => pollster::block_on(y.to_vec()), None => q4x::read(&ctx, &out, t * rows) }); }
+                    if best_of.len() <= f { best_of.resize(f + 1, None); }
+                    if best_of[f].is_none() { best_of[f] = Some(match y { Some(y) => pollster::block_on(y.to_vec()), None => q4x::read(&ctx, &out, t * rows) }); }
                 }
-                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old", "any"][f], macs / best / 1e6);
+                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old", "any", "units"][f], macs / best / 1e6);
             }
-            let same = res[0].iter().zip(&res[1]).all(|(a, b)| a.to_bits() == b.to_bits());
+            let res = |f: usize| best_of.get(f).and_then(|v| v.as_ref());
+            let few = res(0).unwrap();
+            let off = |o: &Vec<f32>| { let (d, m) = few.iter().zip(o).fold((0f32, 0f32), |(d, m), (a, b)| (d.max((a - b).abs()).max(if b.is_nan() { f32::INFINITY } else { 0.0 }), m.max(b.abs()))); d / m };
+            let same = few.iter().zip(res(1).unwrap()).all(|(a, b)| a.to_bits() == b.to_bits());
             line += if same { "  same bits" } else { "  FORMS DIFFER" };
-            if let Some(o) = res.get(2) {
-                let (d, m) = res[0].iter().zip(o).fold((0f32, 0f32), |(d, m), (a, b)| (d.max((a - b).abs()), m.max(b.abs())));
-                line += &format!(", {:.1e} from the old", d / m);
-                if d / m > 1e-4 { line += "  WRONG"; }
-            }
-            if let Some(o) = res.get(3) { line += if o.iter().zip(&res[0]).all(|(a, b)| a.to_bits() == b.to_bits()) { ", any the same bits" } else { ", ANY DIFFERS" }; }
+            if let Some(o) = res(2) { line += &format!(", {:.1e} from the old{}", off(o), if off(o) > 1e-4 { "  WRONG" } else { "" }); }
+            if let Some(o) = res(3) { line += if o.iter().zip(few).all(|(a, b)| a.to_bits() == b.to_bits()) { ", any the same bits" } else { ", ANY DIFFERS" }; }
+            if let Some(o) = res(4) { line += &format!(", units {:.1e} from few{}", off(o), if off(o) > 3e-5 { "  WRONG" } else { "" }); }
             println!("{line}");
             } }
         }

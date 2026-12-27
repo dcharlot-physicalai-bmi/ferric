@@ -35,6 +35,7 @@ pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
 mod attn; // causal attention in one kernel for every head width, off Metal
+mod lanes; // the norms and the delta net's steps, a row to a workgroup, off Metal
 pub mod nn; // transformer blocks expressed on the general runtime
 pub mod optim; // optimizers (Adam)
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
@@ -367,6 +368,7 @@ impl Tensor {
         let c = self.contiguous();
         let d = *c.shape.last().unwrap();
         let rows = c.numel() / d;
+        if let Some(y) = lanes::rmsnorm(&c, weight, eps) { return y; }
         let out = empty(&self.ctx, c.numel());
                 // One workgroup per ROW now (see RMSNORM_WGSL), 2D because a 1D grid caps at 65535.
         let gx = (rows as u32).min(32768);
@@ -397,6 +399,7 @@ impl Tensor {
         let a = self.contiguous();
         let b = other.contiguous();
         assert_eq!(a.shape, b.shape, "add_rmsnorm: shape mismatch {:?} vs {:?}", a.shape, b.shape);
+        if let Some(y) = lanes::add_rmsnorm(&a, &b, weight, eps) { return y; }
         let d = *a.shape.last().unwrap();
         let rows = a.numel() / d;
         let sumo = empty(&self.ctx, a.numel());
@@ -776,6 +779,7 @@ impl Tensor {
         };
         // each step reads the state twice and writes it once
         work(3 * t * h * dv * dk);
+        if lanes::delta(&self.ctx, [&q, &k, &v, &gb], &out, &st.buf, t, h, dk, dv, state.is_some()) { return (Tensor::from_parts(&self.ctx, out, vec![t, h, dv]), st); }
         run(&self.ctx, GATED_DELTA_WGSL, "gdn",
             &[q.buf.as_ref(), k.buf.as_ref(), v.buf.as_ref(), gb.buf.as_ref(), &out, st.buf.as_ref(),
               &u32buf(&self.ctx, &[t as u32, h as u32, dk as u32, dv as u32, state.is_some() as u32])],
