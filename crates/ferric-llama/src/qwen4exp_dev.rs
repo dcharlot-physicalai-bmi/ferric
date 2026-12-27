@@ -320,7 +320,7 @@ impl Dev {
             freq: (0..c.n_rot / 2).map(|i| c.rope_base.powf(theta * i as f32)).collect(),
             ctx: ctx.clone(), id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), blocks, layers, n_vocab: c.n_vocab, w: Mutex::new(w), k,
             #[cfg(not(target_arch = "wasm32"))]
-            slots: if picked { Some(Mutex::new(Slots::new(ctx, &expert_files(g, c)?, c.n_expert, c.n_expert_used)?)) } else { None },
+            slots: if picked { Some(Mutex::new(Slots::new(ctx, &expert_files(g, c)?, c.n_expert, c.n_expert_used, ROWS)?)) } else { None },
         })
     }
 
@@ -375,7 +375,7 @@ impl Dev {
     fn experts_as_picked(&self, slots: &mut Slots, w: &Work, il: usize, t: usize) {
         let (ctx, k, n) = (&self.ctx, &self.k, self.k.dims.n_used);
         let fail = |e: String| -> () { panic!("qwen4exp: block {il}'s experts: {e}") };
-        let mut selw = q4x::read(ctx, &w.selw, t * 2 * n);
+        let mut selw = slots.picks(ctx, &w.selw, t);
         let ids: Vec<u32> = selw.chunks_exact(2 * n).flat_map(|r| r[n..].iter().map(|e| *e as u32)).collect();
         assert!(ids.iter().all(|e| (*e as usize) < k.dims.n_expert), "qwen4exp: block {il} picked {ids:?}: a job was lost");
         let turns = slots.turns(il, &ids);

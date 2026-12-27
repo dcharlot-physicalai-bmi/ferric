@@ -70,8 +70,13 @@ pub struct Slots {
     stage: Vec<Stage>,
     turn: usize,
     readers: Readers,
+    /// Where the device leaves its picks for the host.
+    picks: Buffer,
     /// What [`filew`] was told these take.
     told: u64,
+    /// Seconds waited for upload memory, spent reading, and spent handing over the copies (`FERRIC_FILE_STATS`).
+    spent: [f64; 3],
+    loads: u64,
 }
 struct Stage { buf: Buffer, sent: Option<wgpu::SubmissionIndex> }
 
@@ -87,8 +92,8 @@ const ALIGN: u64 = 256;
 pub type BlockFiles = [(FilePart, u32, usize, usize); 3];
 
 impl Slots {
-    /// `files`: every block's. Nothing is held yet ([`Self::fit`]).
-    pub fn new(ctx: &Context, files: &[BlockFiles], n_expert: usize, n_used: usize) -> Result<Slots, String> {
+    /// `files`: every block's; `rows`: the most in a pass. Nothing is held yet ([`Self::fit`]).
+    pub fn new(ctx: &Context, files: &[BlockFiles], n_expert: usize, n_used: usize, rows: usize) -> Result<Slots, String> {
         assert!(n_expert < NONE as usize);
         let blocks = files.iter().map(|f| {
             let s = |i: usize| { let (at, ty, rows, cols) = &f[i]; Source::open(at, *ty, n_expert, *rows, *cols) };
@@ -97,7 +102,8 @@ impl Slots {
         let largest = blocks.iter().map(Block::each).max().ok_or("a mixture without blocks")?;
         let stage = (0..2).map(|_| Stage { sent: None, buf: ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.slots.stage"),
             size: if crate::survey::on() { 256 } else { STAGE.max(largest) }, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }) }).collect();
-        let all = Slots { told: 0, stage, turn: 0, readers: Readers::new(), arenas: Vec::new(), blocks, n_expert, n_used };
+        let all = Slots { picks: ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.slots.picks"), size: (rows * 2 * n_used * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), told: 0, spent: [0.0; 3], loads: 0, stage, turn: 0, readers: Readers::new(), arenas: Vec::new(), blocks, n_expert, n_used };
         crate::survey::left_in_file(all.of(n_expert), all.of(n_used));
         crate::survey::is_an_expert(all.of(n_expert));
         Ok(all)
@@ -171,6 +177,11 @@ impl Slots {
         Ok(())
     }
 
+    /// The first `rows` rows of the picks the device has just made, `[weights | experts]` each.
+    pub fn picks(&self, ctx: &Context, selw: &Buffer, rows: usize) -> Vec<f32> {
+        crate::read_between(ctx, selw, rows * 2 * self.n_used, &self.picks, std::time::Duration::from_millis(1))
+    }
+
     fn tell(&mut self, now: u64) { filew::slots_take(std::mem::replace(&mut self.told, now), now); }
 
     /// The experts named in `ids` (one for every pick), each once, in turns: those of one turn fit the block's places
@@ -212,7 +223,14 @@ impl Slots {
             b.place[*e as usize] = *at as u16;
         }
         let some = ((self.stage[0].buf.size() / b.each()) as usize).max(1);
-        for some in missing.chunks(some) { self.send(ctx, block, some)?; }
+        for (i, now) in missing.chunks(some).enumerate() {
+            if let Err(e) = self.send(ctx, block, now) {
+                // What was not read is not there, for whoever asks next.
+                let b = &mut self.blocks[block];
+                for e in &missing[i * some..] { b.holds[std::mem::replace(&mut b.place[*e as usize], NONE) as usize] = NONE; }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -222,9 +240,11 @@ impl Slots {
         let stage = &mut self.stage[self.turn];
         self.turn = 1 - self.turn;
         let say = |e: &dyn std::fmt::Debug| format!("upload memory: {e:?}");
+        let t0 = std::time::Instant::now();
         stage.buf.slice(..).map_async(wgpu::MapMode::Write, |_| {});
         // Mapping waits for the copy this memory was last read by.
         ctx.device.poll(match stage.sent.take() { Some(ix) => wgpu::PollType::Wait { submission_index: Some(ix), timeout: None }, None => wgpu::PollType::Poll }).map_err(|e| say(&e))?;
+        let t1 = std::time::Instant::now();
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         let read = {
             let mut view = stage.buf.slice(..).get_mapped_range_mut().map_err(|e| say(&e))?;
@@ -244,9 +264,12 @@ impl Slots {
             assert!(at <= stage.buf.size());
             self.readers.run(reads)
         };
+        let t2 = std::time::Instant::now();
         stage.buf.unmap();
         read?;
         stage.sent = Some(ctx.queue.submit([enc.finish()]));
+        for (s, d) in self.spent.iter_mut().zip([t1 - t0, t2 - t1, t2.elapsed()]) { *s += d.as_secs_f64(); }
+        self.loads += 1;
         Ok(())
     }
 
@@ -256,7 +279,10 @@ impl Slots {
     pub fn bound(&self, block: usize) -> &Experts { &self.blocks[block].on.as_ref().expect("a block with places").1 }
 }
 impl Drop for Slots {
-    fn drop(&mut self) { self.tell(0); }
+    fn drop(&mut self) {
+        if std::env::var_os("FERRIC_FILE_STATS").is_some() { eprintln!("  experts in places: {} loads, seconds waiting {:.3}, reading {:.3}, handing over {:.3}", self.loads, self.spent[0], self.spent[1], self.spent[2]); }
+        self.tell(0);
+    }
 }
 
 /// One tensor's rows of one expert, to be read into upload memory.

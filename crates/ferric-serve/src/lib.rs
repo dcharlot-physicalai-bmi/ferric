@@ -2733,6 +2733,7 @@ mod tests {
     /// wrong encoder returns vectors that decode to different floats with no error.
     #[test]
     fn only_an_owner_and_a_repo_are_looked_up_online() {
+        use super::hub_ref;
         assert_eq!(hub_ref("unsloth/Qwen3-0.6B-GGUF"), Some(("unsloth/Qwen3-0.6B-GGUF", None)));
         assert_eq!(hub_ref("a/b.c:sub/x-Q4_K_M.gguf"), Some(("a/b.c", Some("sub/x-Q4_K_M.gguf"))));
         for path in ["/Users/me/models/x.gguf", "/Users/x.gguf", "/x", "models/x.gguf", "./x/y", "../x", "~/x", "a/b/c", "x.gguf", "a/", "C:/x/y.gguf", "a b/c"] {

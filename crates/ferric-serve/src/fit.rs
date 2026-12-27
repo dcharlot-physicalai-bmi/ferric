@@ -3,6 +3,8 @@
 //! Everything this server is charged for, plus the weights it holds, is kept within N GB (1 GB = 2^30
 //! bytes). The weights stay in the model file (`--file-weights`, implied) and only as many are held as there
 //! is room for; the context, and how many requests run at once, are limited to what the rest can carry.
+//! A machine that cannot read the file's pages in place (Vulkan) copies weights, and there it is a mixture's experts
+//! that stay in the file and are copied as a router picks them; everything else is in memory.
 //! `ferric_tensor::bound` does the keeping while the model runs. This module decides beforehand:
 //!
 //! - what the model's own loader would copy into memory and what it leaves in the file
@@ -139,8 +141,9 @@ fn decide(f: &Facts, total: u64, asked: Option<usize>, most: usize) -> Result<Pl
             Some(why) => format!("{why}, so all {copied} of its weights would be in memory"),
             None if f.need.copied > f.need.weights() / 4 =>
                 format!("its loader still packs {copied} of its {} of weights into memory instead of reading them from the file", all(f.need.weights())),
-            None => format!("the runtime, {}one matrix at a time and a context of {shortest} tokens take more than that",
-                            if f.need.copied > GB as u64 / 10 { format!("the {copied} of weights its loader packs, ") } else { String::new() }),
+            None => format!("the runtime, {}{} and a context of {shortest} tokens take more than that",
+                            if f.need.copied > GB as u64 / 10 { format!("the {copied} of weights its loader packs, ") } else { String::new() },
+                            if f.need.filed > 0 && f.need.filed == f.need.filed_experts { "the experts of one token" } else { "one matrix at a time" }),
         };
         // The total that leaves this much once its own margin is taken: a 64th of it and something fixed.
         return Err((why, (least + margin(0)).div_ceil(63) * 64));
@@ -168,6 +171,7 @@ fn decide(f: &Facts, total: u64, asked: Option<usize>, most: usize) -> Result<Pl
 pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, asked: Option<usize>, most: usize) -> Result<Option<Plan>, String> {
     let n = BOUND.load(Relaxed);
     if n == 0 { return Ok(None); }
+    ferric_tensor::filew::watch(ctx);
     let before = ferric_tensor::filew::footprint().unwrap_or(0);
     let refuse = |(why, least): (String, u64)| {
         REFUSED.store(true, Relaxed);
@@ -184,8 +188,9 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     }
     let g = GgufFile::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let (arch, runtime) = crate::runtime_of(&g, path)?;
-    let run = |file: bool| -> Result<(Model, Need), String> {
-        ferric_llama::qwen35::set_file_weights(if file { "on" } else { "off" });
+    // `on`: the weights stay in the file; `off`: none do; `experts`: a mixture's experts do.
+    let run = |file: &str| -> Result<(Model, Need), String> {
+        ferric_llama::qwen35::set_file_weights(file);
         let r = survey(&g, |dry| Model::build(runtime, ctx, dry));
         ferric_llama::qwen35::set_file_weights("on");
         r
@@ -200,22 +205,36 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     };
     // Asked for below where it is needed; another model may have been loaded with it.
     ferric_llama::inkling2::leave_experts_in_file(false);
-    let (mut model, mut need) = run(true)?;
-    let mut copies = None;
+    let (mut model, mut need) = run("on")?;
+    let (mut copies, mut mode) = (None, "on");
     if !in_place(ctx, &g) {
         // This machine would copy every weight it is told to read from the file, so it had better pack them.
-        if need.filed > 0 { (model, need) = run(false)?; }
+        if need.filed > 0 { (model, need) = run("off")?; }
         copies = Some(format!("{:?} on this machine copies weights and cannot read them from the file in place", ctx.backend));
     }
     let mut p = weigh(&model, need, copies.clone())?;
     if p.is_err() && copies.is_none() && matches!(model, Model::Inkling2(..)) {
         // Its experts are twice as fast packed, so they stay in the file only where they must.
         ferric_llama::inkling2::leave_experts_in_file(true);
-        (model, need) = run(true)?;
+        (model, need) = run("on")?;
         p = weigh(&model, need, None)?;
     }
+    if let (Err((why, _)), Some(_)) = (&mut p, &copies) {
+        // All of it does not fit. A mixture's experts can still be copied as they are picked, where the system says
+        // what the process and its device buffers take: a bound that cannot be looked at is none.
+        let (m, some) = run("experts")?;
+        if some.filed_experts == 0 {
+            let mixture = matches!(g.metadata().get(&format!("{arch}.expert_count")), Some(ferric_gguf::Meta::U(n)) if *n > 1);
+            why.push_str(if mixture { ", since its runtime here takes a mixture's experts together" } else { ", since a dense model needs every one of them for every token" });
+        } else if ferric_tensor::filew::footprint().is_none() {
+            why.push_str(", since this system does not say what a process and its device buffers take");
+        } else {
+            (model, need, mode) = (m, some, "experts");
+            p = weigh(&model, need, None)?;
+        }
+    }
     let p = p.map_err(refuse)?;
-    if need.filed == 0 { ferric_llama::qwen35::set_file_weights("off"); }
+    ferric_llama::qwen35::set_file_weights(if need.filed == 0 { "off" } else { mode });
     begin(ctx, n, &p);
     drop(model);
     // A mixture leaves most of its weights alone; a dense model wants every one of them for every token.
