@@ -18,6 +18,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -ge 4 ] || { sed -n 2,9p "$0"; exit 2; }
+PY="${PYTHON:-python3}"; "$PY" -c "import numpy" 2>/dev/null || { echo "$PY has no numpy, which the comparison of the routing needs: name one that has in PYTHON"; exit 2; }
 M="$1"; P="$2"; SRC="$3"; T="$4"; shift 4
 mkdir -p "$T"; T="$(cd "$T" && pwd)"
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/qwen4exp_mm"
@@ -55,7 +56,7 @@ fail=0; ${GPU[@]+"${GPU[@]}"} "$BIN" "$M" "$P" --other .half "${CTL[@]}" "${OURS
 [ -z "${MM_TOWER_ONLY:-}" ] || exit $fail
 for i in $(seq 1 $k); do
   n=$(tr ',' '\n' < "$T/r$i.ids" | grep -c .)
-  python3 "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.imposed.rt" "$T/r$i.rt" --imposed --upto $((n+31)) --label "picture $i, what ferric would have picked on the reference's state" || fail=1
-  python3 "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.free.rt" "$T/r$i.rt" --upto $n --label "picture $i, ferric routing for itself" || fail=1
+  "$PY" "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.imposed.rt" "$T/r$i.rt" --imposed --upto $((n+31)) --label "picture $i, what ferric would have picked on the reference's state" || fail=1
+  "$PY" "$ROOT/scripts/qwen4exp_router.py" "$T/r$i.free.rt" "$T/r$i.rt" --upto $n --label "picture $i, ferric routing for itself" || fail=1
 done
 exit $fail
