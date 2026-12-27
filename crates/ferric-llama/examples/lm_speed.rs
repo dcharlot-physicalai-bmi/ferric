@@ -35,10 +35,7 @@ impl M {
     fn feed(&self, ids: &[u32], c: &mut C) -> Vec<f32> {
         match (self, c) {
             (M::Dense(m), C::Dense(c)) => m.forward_cached_last_host(ids, c),
-            (M::Hybrid(m), C::Hybrid(c)) => {
-                let nv = m.cfg.n_vocab;
-                pollster::block_on(m.forward_cached_last(ids, c, m.cfg.n_layer).to_vec())
-            }
+            (M::Hybrid(m), C::Hybrid(c)) => pollster::block_on(m.forward_cached_last(ids, c, m.cfg.n_layer).to_vec()),
             _ => unreachable!(),
         }
     }

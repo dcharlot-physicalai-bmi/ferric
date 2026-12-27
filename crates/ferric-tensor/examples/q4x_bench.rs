@@ -66,8 +66,7 @@ fn main() {
             let xt = Tensor::from_vec(&ctx, &x[..t * cols], &[t, cols]);
             let mut line = format!("{what:10} {:5} {rows:6} x {cols:4}, {t:3} rows, {each} each{}:", w.fmt.label(), if share { ", shared" } else { "" });
             let mut best_of: Vec<Option<Vec<f32>>> = Vec::new();
-            for f in 0..5 {
-                if f == 4 && m.forms() < 4 { continue; }
+            for f in 0..4 {
                 if (f == 2 || f == 3) && (old.is_none() || each != eachs[0] || share != shares[0] || t * rows > 200000 && what.starts_with("head")) { continue; }
                 let mut best = f64::MAX;
                 for _ in 0..5 {
@@ -78,12 +77,12 @@ fn main() {
                     if f == 3 { let _ = xt.matmul_q(old.as_ref().unwrap()); } // times itself once
                     assert!(gpu_prof_start(&ctx), "run with FERRIC_GPUPROF=1 on a device with timestamps");
                     let mut y = None;
-                    batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), 4 => m.go_as(&ctx, t, 3), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
+                    batch(&ctx, || match f { 0 | 1 => m.go_as(&ctx, t, f), _ => y = Some(xt.matmul_q(old.as_ref().unwrap())) });
                     best = best.min(gpu_prof_take().iter().map(|x| x.2).sum());
                     if best_of.len() <= f { best_of.resize(f + 1, None); }
                     if best_of[f].is_none() { best_of[f] = Some(match y { Some(y) => pollster::block_on(y.to_vec()), None => q4x::read(&ctx, &out, t * rows) }); }
                 }
-                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old", "any", "units"][f], macs / best / 1e6);
+                line += &format!("  {} {best:8.3} ms {:6.0} GMAC/s", ["few", "many", "old", "any"][f], macs / best / 1e6);
             }
             let res = |f: usize| best_of.get(f).and_then(|v| v.as_ref());
             let few = res(0).unwrap();
@@ -92,7 +91,6 @@ fn main() {
             line += if same { "  same bits" } else { "  FORMS DIFFER" };
             if let Some(o) = res(2) { line += &format!(", {:.1e} from the old{}", off(o), if off(o) > 1e-4 { "  WRONG" } else { "" }); }
             if let Some(o) = res(3) { line += if o.iter().zip(few).all(|(a, b)| a.to_bits() == b.to_bits()) { ", any the same bits" } else { ", ANY DIFFERS" }; }
-            if let Some(o) = res(4) { line += &format!(", units {:.1e} from few{}", off(o), if off(o) > 3e-5 { "  WRONG" } else { "" }); }
             println!("{line}");
             } }
         }

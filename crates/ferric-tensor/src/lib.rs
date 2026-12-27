@@ -5497,8 +5497,9 @@ mod piece_tests {
             for batched in [false, true] {
                 let (whole, n0) = run(f, 0.0, batched);
                 assert!(whole.iter().any(|x| f32::from_bits(*x) != 0.0), "{name}: all zeros");
-                // about five pieces at the fast kernels' rate, more at the slow ones'
-                let (parts, n1) = run(f, estimated_ms("", *macs) / 4.5, batched);
+                // About five pieces at the fast kernels' rate, more at the slow ones'. The shared kernels time themselves where
+                // the budget has room for it, and then need fewer: theirs has none, so that every step is a piece.
+                let (parts, n1) = run(f, estimated_ms("", *macs) / if own { 4.5 } else { 18.0 }, batched);
                 assert!(n1 > n0, "{name}: {n1} submissions in pieces, {n0} whole: it was not split");
                 assert!(parts == whole, "{name}{}: in pieces, {} of {} values differ", if batched { " (batched)" } else { "" }, parts.iter().zip(&whole).filter(|(a, b)| a != b).count(), whole.len());
             }
