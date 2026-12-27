@@ -2716,13 +2716,6 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
-    /// The first unit test this crate has ever been able to have.
-    ///
-    /// `byte_decoder` inverts GPT-2's byte↔printable-unicode map, and every token this server emits
-    /// passes through it. A wrong entry does not error — it silently corrupts one byte value in all
-    /// output, which is exactly the failure class that survives "curl it and look".
-    /// `encoding_format: "base64"` is what the official OpenAI Python client asks for by default; a
-    /// wrong encoder returns vectors that decode to different floats with no error.
     #[test]
     fn only_an_owner_and_a_repo_are_looked_up_online() {
         use super::hub_ref;
@@ -2733,6 +2726,13 @@ mod tests {
         }
     }
 
+    /// The first unit test this crate has ever been able to have.
+    ///
+    /// `byte_decoder` inverts GPT-2's byte↔printable-unicode map, and every token this server emits
+    /// passes through it. A wrong entry does not error — it silently corrupts one byte value in all
+    /// output, which is exactly the failure class that survives "curl it and look".
+    /// `encoding_format: "base64"` is what the official OpenAI Python client asks for by default; a
+    /// wrong encoder returns vectors that decode to different floats with no error.
     #[test]
     fn prompt_lookup_drafts_what_followed_the_longest_recent_match() {
         use super::lookup_draft;

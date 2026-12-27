@@ -105,7 +105,8 @@
 #     log-scaled q and r): full-attention visits 1.4e-3, against 1.4e-2 .. 2.5e-2 when the reference
 #     is left at position 0.
 #
-# Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize), REF_ARGS,
+# Environment: REF_DIR (default ~/kiln-engines/llama-ref: dumplogits, llama-tokenize,
+# and inkling2_trace, which INKLING2_TRACE names when it is elsewhere), REF_ARGS,
 # OUT (default a temp dir), GEN (default 32), REF_HOST_ONLY (1 = take the reference from
 # INKLING2_TRACE with no device, host kernels only), GPU_LOCK (default ~/.local/bin/gpu-lock when
 # it exists: the ref phase runs under it), GPU_LANE (default kiln-intelligence), INKLING2_TRACE,
@@ -120,6 +121,7 @@ M="${1:-}"
 shift
 PHASES="${*:-ref ferric report}"
 REF_DIR="${REF_DIR:-$HOME/kiln-engines/llama-ref}"
+INKLING2_TRACE="${INKLING2_TRACE-$REF_DIR/inkling2_trace}"
 OUT="${OUT:-$(mktemp -d)}"; mkdir -p "$OUT"
 GEN="${GEN:-32}"
 GPU_LOCK="${GPU_LOCK-$HOME/.local/bin/gpu-lock}"
