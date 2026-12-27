@@ -1552,6 +1552,7 @@ impl KvBuf {
                 write_rows(ctx, &nb, 0, &old);
             }
             self.buf = Some(nb);
+            moved(self.cap * width * 4, new_cap * width * 4);
             self.cap = new_cap;
         }
         write_rows(ctx, self.buf.as_ref().unwrap(), self.len * width, src);
@@ -1576,6 +1577,7 @@ impl KvBuf {
                 write_rows(ctx, &nb, 0, &old);
             }
             self.buf = Some(nb);
+            moved(self.cap * width * 4, new_cap * width * 4);
             self.cap = new_cap;
         }
         let off = self.len * width;
@@ -1736,11 +1738,13 @@ fn fresh_bytes(ctx: &Context, bytes: usize) {
     let _ = (ctx, bytes);
 }
 #[cfg(not(target_arch = "wasm32"))]
-use bound::{grown_rows, small_buffers};
+use bound::{grown_rows, moved, small_buffers};
 #[cfg(target_arch = "wasm32")]
 fn small_buffers() -> usize { 4096 }
 #[cfg(target_arch = "wasm32")]
-fn grown_rows(cap: usize, need: usize, _row: usize) -> usize { need.max(cap * 2).max(64) }
+fn grown_rows(cap: usize, need: usize) -> usize { need.max(cap * 2).max(64) }
+#[cfg(target_arch = "wasm32")]
+fn moved(_old: usize, _new: usize) {}
 
 fn empty(ctx: &Context, n: usize) -> wgpu::Buffer {
     fresh_bytes(ctx, n.max(1) * 4);

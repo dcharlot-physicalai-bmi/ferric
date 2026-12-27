@@ -432,6 +432,8 @@ impl Dev {
                     ink2::copy(&self.ctx, &slot.v, &v, keep * kd);
                 }
                 (slot.k, slot.v) = (k, v);
+                #[cfg(not(target_arch = "wasm32"))]
+                ferric_tensor::bound::moved(d.cap[kind] * kd * 8, want[kind] * kd * 8);
                 slot.bound = [None, None];
             }
             d.cap[kind] = want[kind];

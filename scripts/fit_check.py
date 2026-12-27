@@ -19,7 +19,7 @@ then a question about a picture (a model started with `--arg --mmproj --arg <fil
 --short: after every forward pass, whatever was let go is pushed out of memory, so its next use reads the
 drive again: a machine with no room for more than N. --arg passes an argument on to every server.
 
-Exit 0 when every text is the unbounded one and every peak is within N. Run it under gpu-lock.
+Exit 0 when every text is the unbounded one, none is empty, and every peak is within N. Run it under gpu-lock.
 """
 import base64, ctypes, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 
@@ -169,11 +169,15 @@ def main():
     for N in ns:
         r = run(binary, model, f"--fit-gb {N:g}" + (", short of memory" if short else ""), ["--fit-gb", f"{N:g}"] + extra, n, {"FERRIC_FILE_SHORT": "1"} if short else {})
         if r is None: bad += 1; continue
-        same = r["texts"] == base["texts"] and all(t.strip() for t in base["texts"])
+        # Two empty answers are equal and prove nothing: that fails too, by its own name.
+        empty = not all(t.strip() for t in base["texts"])
+        same = r["texts"] == base["texts"] and not empty
         worst = max(r["peak"], r["held"])
         within = worst <= N * GB
         bad += (not same) + (not within)
-        print(f"    {'same text' if same else 'DIFFERENT TEXT'}; {'within' if within else 'PAST'} {N:g} GB ({worst/GB:.2f})")
+        if r["texts"] != base["texts"]:
+            for t in r["texts"]: print(f"    says: {t[:160]!r}")
+        print(f"    {'same text' if same else 'DIFFERENT TEXT' if r['texts'] != base['texts'] else 'NOTHING TO COMPARE, an answer is empty'}; {'within' if within else 'PAST'} {N:g} GB ({worst/GB:.2f})")
     print("PASS" if not bad else f"FAIL ({bad})")
     return 0 if not bad else 1
 

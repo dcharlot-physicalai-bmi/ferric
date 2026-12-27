@@ -242,16 +242,17 @@ unsafe impl std::alloc::GlobalAlloc for GivesBack {
 pub(crate) fn small_buffers() -> usize { if on() { 512 } else { 4096 } }
 
 /// Rows a K/V buffer grows to when it must hold `need` and holds `cap`: double, or a quarter more under a bound.
-/// The growth, of `row` bytes a row, is here to stay from now on, not from the next time the device is idle: a
-/// long pass grows every layer's rows before that.
-pub(crate) fn grown_rows(cap: usize, need: usize, row: usize) -> usize {
-    let rows = need.max(if on() { cap + cap / 4 } else { cap * 2 }).max(64);
-    stays((rows - cap) * row);
-    rows
+pub(crate) fn grown_rows(cap: usize, need: usize) -> usize {
+    need.max(if on() { cap + cap / 4 } else { cap * 2 }).max(64)
 }
 
-/// `bytes` more are here to stay.
-pub fn stays(bytes: usize) { if on() { STAYS.fetch_add(bytes as u64, Relaxed); } }
+/// A sequence's rows were moved (the copy is recorded) from `old` bytes to `new` of them. The growth is here to stay
+/// from now on, not from the next time the device is idle, since a long pass grows every layer's rows before
+/// that; and the old buffer is alive until the copy has run.
+pub fn moved(old: usize, new: usize) {
+    if on() { STAYS.fetch_add(new.saturating_sub(old) as u64, Relaxed); }
+    if WORK.load(Relaxed) > 0 { FLIGHT.with_borrow_mut(|f| f.open.fresh += old as u64); }
+}
 
 #[cfg(test)]
 mod tests {
@@ -289,7 +290,7 @@ mod tests {
     #[test]
     fn rows_grow_by_doubling_unless_there_is_a_bound() {
         assert!(!on());
-        assert_eq!((grown_rows(0, 1, 8), grown_rows(100, 101, 8), grown_rows(100, 900, 8)), (64, 200, 900));
+        assert_eq!((grown_rows(0, 1), grown_rows(100, 101), grown_rows(100, 900)), (64, 200, 900));
         assert_eq!(weights_room(0), None);
     }
 }

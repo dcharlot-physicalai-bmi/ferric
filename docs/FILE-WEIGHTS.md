@@ -124,9 +124,13 @@ is the unbounded run's in every row.**
 
 On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
 and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling
-62.8 packed, and 23.6, 19.4 and 18.4 within 8, 4 and 3. Tried once more each and within N, same text: Qwen4 with 4,032 tokens in
-4 GB, Bonsai with 2,016 in 3, LFM3 with 5,320 in 1.25, Inkling with 1,638 in 5 and with a picture in 5, Qwen4 with four requests at
-once in 6.
+62.8 packed, and 23.6, 19.4 and 18.4 within 8, 4 and 3.
+
+The table was taken before the last fix (a conversation growing in the middle of a pass, below). After it, at a load of 50, where a
+speed says nothing, again with the same text everywhere: LFM3 1.13 GB within 1.25 and 0.91 within 1; Bonsai 4.76 within 5 and 2.83 within
+3; Qwen4 3.71 within 4 and 2.77 within 3; Inkling 7.42 within 8, 3.71 within 4 and 2.87 within 3. LFM3 with 5,320 tokens 1.20 within
+1.25, twice; Inkling with 1,638 tokens 3.71 within 4 and 4.67 within 5. Before it, and within N: Qwen4 with 4,032 tokens
+3.89 in 4 and with four requests at once 5.61 in 6, Bonsai with 2,016 tokens 2.88 in 3, Inkling with a picture 4.73 in 5.
 
 ("None" is `--file-weights` with nothing bounded but working memory, which is what the server now does by itself. Its
 first figure for Bonsai was 33.5 GB before that, LFM3's 5.5.)
@@ -173,6 +177,11 @@ named by commands in flight. Room is now made before a weight is adopted, what w
 passed the commands that read it, and the device is waited for when the two together reach the bound
 (`filew`, `ferric_tensor::bound`). It always has the newer half of the work in hand while the older is waited for, so
 little speed is lost (a sixth on that model at worst, a quarter on a 1.7B; the table above). `--file-budget-mb` is kept the same way.
+
+**A conversation grows in the middle of a pass.** K/V rows are moved to a larger buffer layer by layer, and what the process holds
+besides working memory was only looked at when the device was idle: LFM3 with a prompt of 5,320 tokens within 1.25 GB came to
+1.26. The growth now counts from the moment the copy is recorded, and so does the buffer being left until the copy has run; the
+same prompt stays at 1.20.
 
 **Working memory was the larger half of the problem.** Every kernel writes a fresh buffer, freed once the device has run
 what uses it, and nothing slowed the host down: 504 tokens through the 27B model peaked at 33.5 GB, and a prompt of
@@ -425,7 +434,9 @@ leaves such a machine on the packed path, since there the packed kernels are the
   the computing, about a fifth; `FERRIC_FILE_AHEAD` (a hint to the system) made it slower (0.55 against 0.64 before missing weights
   were read in pieces side by side).
 - The bound is looked at when a weight is adopted, when working memory is due and when a result is read. A margin of a
-  64th of N and 64 MB covers what happens in between; `scripts/fit_check.py` checks the peak the system itself recorded.
+  64th of N and 64 MB covers what happens in between; `scripts/fit_check.py` checks the peak the system itself recorded. The
+  least left of N by the code as it is, on a host with a load of 50: 0.02 GB of 1.25 (LFM3, everything let go pushed out),
+  0.08 of 1, 0.13 of 3.
 - A LoRA adapter (`--lora`) and a second model asked for by name are not planned for: the weights held make room for what they
   turn out to take. A vision checkpoint directory is loaded whole and refused by its size alone.
 - Prompts of an Inkling 2 with its experts in the file run at a third to a quarter of the packed speed: its four Q5_K/Q8_0 layers
