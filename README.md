@@ -68,6 +68,17 @@ ferric list · ferric show <model> · ferric ps · ferric stop <model> · ferric
 An Ollama-style client of `ferric-serve` on `127.0.0.1:11435`; `FERRIC_HOST=127.0.0.1:11434` drives a
 real Ollama. Details: [`crates/ferric-cli`](crates/ferric-cli/README.md).
 
+## Distances out of a picture
+```bash
+ferric-serve DepthPro2-S --name depth --port 11435          # the folder as its makers publish it
+curl http://127.0.0.1:11435/v1/images/depth -F image=@photo.jpg -F response_format=png -o near-is-white.png
+curl http://127.0.0.1:11435/v1/images/depth -F image=@photo.jpg -F focal_35mm=26 -F response_format=npy -o metres.npy
+```
+The values are metres when the lens is known: `focal_35mm` or `focal_px`, or what the camera wrote into the photo.
+Without it they say what is nearer and by how much, not how far. Several `image` fields are one clip, whose frames look
+at one another. The reader is Apache-2.0 like the rest; **the makers' weights are for research only, not for commercial
+use** (Apple Machine Learning Research Model licence).
+
 ## Quickstart
 ```bash
 # Speech recognition, and the WER that backs the claim above. Downloads test-clean from OpenSLR;
