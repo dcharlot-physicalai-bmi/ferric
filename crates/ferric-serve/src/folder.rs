@@ -47,12 +47,15 @@ pub(crate) fn open(path: &str) -> Result<Option<Box<dyn FolderModel>>, String> {
     let dir = Path::new(path);
     let Some(kind) = model_type(dir) else { return Ok(None) };
     let Some((_, load)) = FAMILIES.iter().find(|(k, _)| *k == kind) else { return Ok(None) };
-    if crate::fit::on() { eprintln!("ferric-serve: --fit-gb bounds chat models; {path} is loaded without a bound"); }
     let ctx = Arc::new(pollster::block_on(Context::new()).map_err(|e| format!("no graphics device: {e}"))?);
     // As for the chat server: what the device has not freed yet is bounded, a long input being recorded far
     // faster than it runs.
-    ferric_tensor::bound::limit_work(&ctx, (2 << 30).min(crate::physical_memory().unwrap_or(u64::MAX) / 8));
-    load(&ctx, dir).map(Some).map_err(|e| format!("{path}: {e}"))
+    let work = (2 << 30).min(crate::physical_memory().unwrap_or(u64::MAX) / 8).min(crate::fit::asked().map_or(u64::MAX, |n| n / 4));
+    ferric_tensor::bound::limit_work(&ctx, work);
+    ferric_tensor::filew::watch(&ctx);
+    let m = load(&ctx, dir).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(n) = crate::fit::asked() { crate::fit::whole(path, n, ferric_tensor::filew::footprint(), work)?; }
+    Ok(Some(m))
 }
 
 fn model_type(dir: &Path) -> Option<String> {

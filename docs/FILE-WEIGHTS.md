@@ -487,6 +487,9 @@ leaves such a machine on the packed path, since there the packed kernels are the
 
 - **Off Metal** nothing is read in place, and only Qwen4 runs there when it does not fit. Inkling 2 is refused, and so are the
   slab families of `qwen35.rs`, whose experts could be copied through the same code but were never run that way on a real file.
+- **Models served from a folder** (speech to text, distances out of a picture) are held whole or not at all: once such a model is
+  loaded, what the system charges the process and what a request may have waiting to be freed are held against N, and the
+  server ends with status 3 when that is more.
 - **`deepseek2` and `hyv4`** pack their experts and are refused where they do not fit. `hyv4` has a streaming loader of its
   own (`FERRIC_STREAM_GIB`), which `--fit-gb` does not use: there was no file to check it with.
 - The slab families of `qwen35.rs` (`qwen35moe`, `qwen3moe`, `laguna`) and `gemma4`, `nemotron_h`, `qwen3` go through the same

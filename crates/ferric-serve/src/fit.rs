@@ -43,6 +43,20 @@ fn gb(n: u64) -> f64 { (n as f64 / GB * 100.0).round() / 100.0 }
 
 pub(crate) fn on() -> bool { BOUND.load(Relaxed) > 0 }
 pub(crate) fn refused() -> bool { REFUSED.load(Relaxed) }
+/// N in bytes, where one was given.
+pub(crate) fn asked() -> Option<u64> { Some(BOUND.load(Relaxed)).filter(|n| *n > 0) }
+
+/// A model that is held whole or not at all, now that it is loaded: `taken` is what the system charges the process,
+/// `work` what a request may have waiting to be freed. An error, and with it [`EXIT`], when that is more than `n`.
+pub(crate) fn whole(name: &str, n: u64, taken: Option<u64>, work: u64) -> Result<(), String> {
+    let Some(taken) = taken else {
+        eprintln!("ferric-serve: this system does not say what a process and its device buffers take, so --fit-gb {} is not checked", gb(n));
+        return Ok(());
+    };
+    if taken + work <= n { return Ok(()); }
+    REFUSED.store(true, Relaxed);
+    Err(format!("{name} cannot be held within {} GB: it takes {:.1} GB, and {:.1} to work in", gb(n), taken as f64 / GB, work as f64 / GB))
+}
 
 /// `--fit-gb <N | auto>` or FERRIC_FIT_GB.
 pub(crate) fn set(v: &str) -> Result<(), String> {
@@ -296,6 +310,16 @@ pub(crate) fn metrics() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_model_that_takes_more_than_the_limit_is_refused() {
+        assert!(whole("m", 2 << 30, Some(1 << 30), 1 << 29).is_ok());
+        assert!(whole("m", 2 << 30, None, 1 << 29).is_ok(), "nothing to look at");
+        assert!(!refused());
+        assert!(whole("m", 2 << 30, Some(7 << 28), 1 << 29).unwrap_err().contains("within 2 GB: it takes 1.8 GB, and 0.5 to work in"));
+        assert!(refused());
+        REFUSED.store(false, Relaxed);
+    }
 
     const G: u64 = 1 << 30;
     /// 50 KB a token, and something that does not grow.

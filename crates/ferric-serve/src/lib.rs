@@ -1991,7 +1991,7 @@ pub fn run() {
     // A folder that is not a chat model (speech to text, distances out of a picture) has a server of its own.
     match path.as_deref().map(folder::open) {
         Some(Ok(Some(m))) => return folder::serve(m, &host, port, name, api_key),
-        Some(Err(e)) => { eprintln!("ferric-serve: {e}"); std::process::exit(1); }
+        Some(Err(e)) => { eprintln!("ferric-serve: {e}"); std::process::exit(if fit::refused() { fit::EXIT } else { 1 }); }
         Some(Ok(None)) | None => {}
     }
     let shared = Shared::new();
