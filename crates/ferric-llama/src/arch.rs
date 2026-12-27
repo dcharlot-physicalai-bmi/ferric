@@ -59,6 +59,9 @@ pub enum Runtime {
     /// [`crate::parakeet`] — Conformer encoder + RNN-T decoder. SPEECH: waveform in, text out.
     /// Not a generative text runtime; `ferric-serve` refuses it the way it refuses `Bert`.
     Parakeet,
+    /// `crate::cohere_asr` — Conformer encoder + autoregressive decoder. SPEECH: waveform in, text out,
+    /// from an MLX safetensors folder; `ferric-serve <folder>` serves it by itself, not as a chat model.
+    CohereAsr,
     /// [`crate::hyv4`] — hyper-connections, gated MLA with a learnable sink, the DSA lightning
     /// indexer, and DeepSeekMoE with a clamped SwiGLU.
     ///
@@ -82,6 +85,7 @@ impl Runtime {
             Runtime::ModernBert => "modern_bert",
             Runtime::NemotronH => "nemotron_h",
             Runtime::Parakeet => "parakeet",
+            Runtime::CohereAsr => "cohere_asr",
             Runtime::Dense => "dense",
             Runtime::Hybrid => "hybrid",
             Runtime::Lfm2 => "lfm2",
@@ -540,8 +544,8 @@ pub const REGISTRY: &[Arch] = &[
                   answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
                   Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
                   the reference server, the fourth but for a full stop. \
-                  ⭐ ON THE DEVICE off Metal (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
-                  above ran on): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
+                  ⭐ ON THE DEVICE wherever the model fits in memory (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
+                  above ran on; Qwen4Exp::choose for what happens to one that does not fit): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
                   2,036 and 52. Held to the same reference by the same gate, on the M3 Ultra with \
                   FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.3e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
                   greedy ids identical, the selector's 7,450 selections included, and one-token decode \
@@ -656,6 +660,18 @@ pub const REGISTRY: &[Arch] = &[
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
            note: "AR text tower only; loads from safetensors, not GGUF" },
+    Arch { name: "cohere_asr_v2", runtime: Runtime::CohereAsr, status: Status::Verified,
+           note: "Cohere Transcribe 2.0: speech, a waveform in and text out, not a chat model. Opens the MLX \
+                  folder (8-bit affine, its other tensors BF16), its weights used from the file's own pages on \
+                  Metal. Compared on an M5 Max with mlx-audio 0.6.13 on mlx 0.33.0, eight recordings made with \
+                  macOS voices (4.5 to 75.5 s; English, French, German, Japanese; 2 s of silence at both ends): \
+                  prompt, greedy ids, text and the places a long recording is cut are identical. For the same \
+                  forced ids the logits are off by 5.3e-3 to 7.5e-3 of their length from its BF16 run, with the \
+                  same first choice on every row, and on the one recording also run there by 1.4e-4 from its f32 \
+                  run on the processor (3.5e-7 with FERRIC_MLX_PORTABLE=1, which leaves Metal 4's tensor units \
+                  alone). No natural speech, noise or accents were tried. Always punctuated. Not done here: word \
+                  times (the alignment heads are not read), streaming, a folder that is not quantized (its reader \
+                  is unit-tested, no such model was run)" },
 ];
 
 /// Why a checkpoint cannot be served.
@@ -849,7 +865,7 @@ mod tests {
                 // Encoder too — a different one, but the same answer: no LM head to generate from.
                 Runtime::ModernBert => false,
                 // Speech: takes a WAVEFORM, not tokens.
-                Runtime::Parakeet => false,
+                Runtime::Parakeet | Runtime::CohereAsr => false,
             };
             // A row that does not generate text must say so in its note, because every summary of
             // this registry reads like a list of chat models otherwise.

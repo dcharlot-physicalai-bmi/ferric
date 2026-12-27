@@ -247,6 +247,12 @@ impl SafeTensors {
     pub fn len(&self) -> usize { self.tensors.len() }
     pub fn is_empty(&self) -> bool { self.tensors.is_empty() }
     pub fn shard_paths(&self) -> &[PathBuf] { &self.paths }
+    /// Where a tensor's bytes are: the file, the first byte in it, how many. For a runtime that uses them from the
+    /// file's own pages.
+    pub fn file_range(&self, name: &str) -> Option<(&Path, u64, usize)> {
+        let e = self.tensors.get(name)?;
+        Some((&self.paths[e.shard], e.start, (e.end - e.start) as usize))
+    }
     /// Total parameters across every tensor — the number a checkpoint is named for.
     pub fn params(&self) -> u64 { self.tensors.values().map(|e| e.elems() as u64).sum() }
 
@@ -384,6 +390,12 @@ mod tests {
         assert_eq!(st.get("b").unwrap().data, vec![5., 6., 7.]);
         assert_eq!(st.params(), 7);
         assert_eq!(st.shard_paths().len(), 2);
+        // The same bytes by their place in the file.
+        for n in ["a", "b"] {
+            let (path, at, len) = st.file_range(n).unwrap();
+            assert_eq!(std::fs::read(path).unwrap()[at as usize..at as usize + len], st.raw(n).unwrap(), "{n}");
+        }
+        assert!(st.file_range("c").is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 

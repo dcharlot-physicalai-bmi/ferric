@@ -61,6 +61,7 @@ mod genopts;
 mod energy;
 mod dialects;
 mod audio;
+mod depth;
 mod ollama;
 mod models;
 mod images;
@@ -70,6 +71,8 @@ mod trace;
 mod batchapi;
 pub mod fit;
 mod local;
+mod folder;
+mod speech;
 pub use local::LocalModel;
 pub mod template;
 mod specgate;
@@ -116,6 +119,8 @@ impl Model {
             R::Parakeet => Err("a speech recogniser: it takes a WAVEFORM and returns text, and has \
                                 no KV cache, no LM head and no token input. Use the parakeet \
                                 examples; it cannot serve chat or completions"),
+            R::CohereAsr => Err("a speech recogniser: it takes a waveform and returns text. Start the \
+                                 server on its folder; it answers /v1/audio/transcriptions, not chat"),
         }
     }
 
@@ -141,7 +146,7 @@ impl Model {
             R::Inkling2 => Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(ctx, g)?, ctx.clone()),
             // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
             R::Qwen4 => Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load_with(ctx, g, q4_draft_k().is_some())?),
-            R::Cosmos | R::Parakeet | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
+            R::Cosmos | R::Parakeet | R::CohereAsr | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
         })
     }
 
@@ -1837,15 +1842,7 @@ fn walk_size(p: &std::path::Path) -> u64 {
 }
 
 /// Physical memory in bytes: `hw.memsize` on macOS, `MemTotal` on Linux. `None` elsewhere (no budget).
-fn physical_memory() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        let o = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        return String::from_utf8_lossy(&o.stdout).trim().parse().ok();
-    }
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
-}
+fn physical_memory() -> Option<u64> { ferric_tensor::bound::installed() }
 
 /// The context the server gives a model: its trained length, or less when `--ctx-size` / FERRIC_CTX_SIZE
 /// asks (llama.cpp's `-c`). Never more: past its trained length a model needs a rope scaling it was not
@@ -1992,6 +1989,12 @@ pub fn run() {
     // Under --fit-gb a model's file may be larger than memory, and what is held of it is bounded instead.
     let max_bytes = if fit::on() { Some(u64::MAX) } else { None }.or_else(|| std::env::var("FERRIC_MAX_MEMORY").ok().and_then(|s| s.parse::<f64>().ok()).map(|g| (g * 1073741824.0) as u64))
         .or_else(|| physical_memory().map(|b| b / 4 * 3)).unwrap_or(u64::MAX);
+    // A folder that is not a chat model (speech to text, distances out of a picture) has a server of its own.
+    match path.as_deref().map(folder::open) {
+        Some(Ok(Some(m))) => return folder::serve(m, &host, port, name, api_key),
+        Some(Err(e)) => { eprintln!("ferric-serve: {e}"); std::process::exit(1); }
+        Some(Ok(None)) | None => {}
+    }
     let shared = Shared::new();
     // The host records a prompt far faster than the device runs it, and every buffer it names stays until then:
     // 33 GB for 504 tokens of a 27B model, and a server that ended at 4,032 (M3 Ultra, 256 GB). With this much
@@ -2650,6 +2653,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, Vec<
             headers.push((k, v));
         }
     }
+    // curl asks before it sends more than a megabyte, and waits a second for an answer.
+    if headers.iter().any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue")) { stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?; }
     let mut body = vec![0u8; content_length];
     if content_length > 0 { reader.read_exact(&mut body).ok()?; }
     Some((method, path, body, headers))
@@ -3114,7 +3119,8 @@ mod batching_support {
                 assert!(matches!(a.runtime, ferric_llama::arch::Runtime::Bert
                                           | ferric_llama::arch::Runtime::ModernBert
                                           | ferric_llama::arch::Runtime::Cosmos
-                                          | ferric_llama::arch::Runtime::Parakeet),
+                                          | ferric_llama::arch::Runtime::Parakeet
+                                          | ferric_llama::arch::Runtime::CohereAsr),
                         "{} is Status::Verified but this server refuses it: {why}", a.name);
             }
         }
@@ -3136,7 +3142,7 @@ mod batching_support {
         let mut expect: Vec<&str> = REGISTRY.iter()
             .filter(|a| a.status.runnable()
                         && matches!(a.runtime, Runtime::Bert | Runtime::ModernBert
-                                               | Runtime::Cosmos | Runtime::Parakeet))
+                                               | Runtime::Cosmos | Runtime::Parakeet | Runtime::CohereAsr))
             .map(|a| a.name).collect();
         refused.sort(); expect.sort();
         assert_eq!(refused, expect,

@@ -19,7 +19,11 @@ pub use super::ink2::{read, set_uniform, submit, uniform, upload, weights, work,
 use super::{QMatrix, QShard};
 use ferric_core::Context;
 
-/// The fabric whose defaults are left as they are (see `Qwen4Exp::wants_device`).
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "q4x_slots.rs"]
+pub mod slots;
+
+/// The fabric on which a few defaults elsewhere differ.
 pub const METAL: wgpu::Backend = wgpu::Backend::Metal;
 
 /// Copy the first `n` f32s of `src` to element `at` of `dst` (submits what was batched first).
@@ -48,6 +52,9 @@ impl Fmt {
     pub fn of_file(ggml_type: u32) -> Option<Fmt> {
         match ggml_type { 0 => Some(Fmt::F32), 12 => Some(Fmt::Q4K), 13 => Some(Fmt::Q5K), 23 => Some(Fmt::Iq4Xs), 30 => Some(Fmt::Bf16), 1 => Some(Fmt::F16), _ => None }
     }
+    /// Weights in a block.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn per(self) -> usize { match self { Fmt::Q4K | Fmt::Q4KSplit | Fmt::Q5K | Fmt::Q5KSplit | Fmt::Iq4Xs | Fmt::Q6K => 256, Fmt::Q2 => 128, _ => 32 } }
     pub fn label(self) -> &'static str {
         match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs", Fmt::Q4KSplit => "q4k/2", Fmt::Q5KSplit => "q5k/2", Fmt::Q2 => "q2" }
     }
@@ -112,7 +119,7 @@ pub type FilePart = (std::path::PathBuf, u64, u64);
 /// fills with zeros, a third splitting blocks); this keeps two upload buffers for the whole load and reuses them.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Loader<'a> { ctx: &'a Context, stage: [Buffer; 2], sent: std::cell::RefCell<[Option<wgpu::SubmissionIndex>; 2]>, turn: std::cell::Cell<usize>, threads: usize,
-                         pool: std::cell::RefCell<Pool> }
+                         pool: std::cell::RefCell<Pool>, bufs: std::cell::RefCell<Vec<Buffer>> }
 
 /// Upload memory, and the largest piece of a file one thread takes at a time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,12 +129,53 @@ const PIECE: usize = 2 << 20;
 
 /// Weights lie one after the other in a few large buffers. The graphics layer gives a buffer of up to 256 MB a block of
 /// device memory of that size to itself when it does not fit one it has, so a 150 MB tensor took 256 MB: 1.6 times the
-/// model, and on an NVIDIA Thor 16 of the 20 seconds a load took went into finding that memory.
+/// model, and on an NVIDIA Thor 16 of the 20 seconds a load took went into finding that memory. A tensor goes into the
+/// first of them with room for it.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct Pool { buf: Option<Buffer>, used: u64, left: u64 }
+struct Pool { /** Each one's size and how much of it is in use. */ bufs: Vec<(u64, u64)>, /** Still to come. */ left: u64, /** The largest there can be. */ most: u64 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Pool {
+    /// Where `len` bytes go: in which buffer, from where, and whether that buffer is a new one.
+    fn place(&mut self, len: u64) -> (usize, u64, bool) {
+        let at = self.bufs.iter().position(|(size, used)| size - used >= len);
+        let new = at.is_none();
+        let i = at.unwrap_or_else(|| {
+            // What is still to come, with a little for what the tensors' ends waste; never less than what is asked for.
+            self.bufs.push(((self.left + self.left / 64 + (1 << 20)).min(self.most).max(len).next_multiple_of(256), 0));
+            self.bufs.len() - 1
+        });
+        let off = self.bufs[i].1;
+        // 256: the largest alignment a device may ask of a bound range.
+        self.bufs[i].1 = (off + len).next_multiple_of(256);
+        self.left = self.left.saturating_sub(len);
+        (i, off, new)
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 const POOL: u64 = 1 << 30;
+
+/// How the blocks of a file's format are stored: the format here, and the bytes of a block in the file, in the first
+/// buffer and in the second. `None`: a format these kernels do not take.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored(ggml_type: u32) -> Option<(Fmt, (usize, usize, usize))> {
+    Some(match (ggml_type, Fmt::of_file(ggml_type)) {
+        (_, Some(f)) => { let n = match f { Fmt::Q4K => 144, Fmt::Q5K => 176, Fmt::Iq4Xs => 136, Fmt::F32 => 128, _ => 64 }; (f, (n, n, 0)) }
+        (8, _) => (Fmt::Q8, (34, 32, 2)),
+        (14, _) => (Fmt::Q6K, (210, 192, 20)),
+        _ => return None,
+    })
+}
+/// The file's blocks `raw` of a format with two buffers, each block's bytes to its place in the one and the other.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_apart(fmt: Fmt, (blk, a, b): (usize, usize, usize), raw: &[u8], da: &mut [u8], db: &mut [u8]) {
+    for ((r, x), y) in raw.chunks_exact(blk).zip(da.chunks_exact_mut(a)).zip(db.chunks_exact_mut(b)) {
+        match fmt {
+            Fmt::Q8 => { y.copy_from_slice(&r[..2]); x.copy_from_slice(&r[2..]); }
+            // `ql qh | scales d` as `Q6_KWeights` has them: codes, then d and the scales
+            _ => { x.copy_from_slice(&r[..192]); y[..4].copy_from_slice(&[r[208], r[209], 0, 0]); y[4..].copy_from_slice(&r[192..208]); }
+        }
+    }
+}
 
 /// A place in upload memory that several threads write, each its own part.
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,45 +201,35 @@ impl<'a> Loader<'a> {
         let stage = [0, 1].map(|_| ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.stage"), size: if crate::survey::on() { 256 } else { STAGE as u64 },
             usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
         Loader { ctx, stage, sent: Default::default(), turn: Default::default(), threads: std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12),
-                 pool: std::cell::RefCell::new(Pool { buf: None, used: 0, left: expected }) }
+                 pool: std::cell::RefCell::new(Pool { bufs: Vec::new(), left: expected, most: POOL.min(ctx.device.limits().max_buffer_size) }), bufs: Default::default() }
     }
     /// Room for `len` bytes.
     fn room(&self, len: u64) -> Part {
-        let mut p = self.pool.borrow_mut();
-        if p.buf.as_ref().is_none_or(|b| b.size() - p.used < len) {
-            // What is still to come, with a little for what the tensors' ends waste; never less than what is asked for.
-            let size = (p.left + p.left / 64 + (1 << 20)).min(POOL).min(self.ctx.device.limits().max_buffer_size).max(len).next_multiple_of(256);
-            p.buf = Some(self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size,
+        let mut pool = self.pool.borrow_mut();
+        let mut bufs = self.bufs.borrow_mut();
+        let (i, off, new) = pool.place(len);
+        if new {
+            bufs.push(self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size: pool.bufs[i].0,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
-            p.used = 0;
         }
-        let part = Part { buf: p.buf.clone().expect("just made"), off: p.used, len };
-        // 256: the largest alignment a device may ask of a bound range.
-        p.used = (p.used + len).next_multiple_of(256);
-        p.left = p.left.saturating_sub(len);
-        part
+        Part { buf: bufs[i].clone(), off, len }
     }
 
     /// The tensors `parts`, all of one format and width, stacked on the output side. `Ok(None)`: a format or a size these
     /// kernels do not take.
     pub fn mat(&self, parts: &[FilePart], ggml_type: u32, rows: usize, cols: usize) -> Result<Option<Mat>, String> {
-        // (bytes of a block in the file, in the first buffer, in the second)
-        let (fmt, blk, a, b) = match (ggml_type, Fmt::of_file(ggml_type)) {
-            (_, Some(f)) => { let n = match f { Fmt::Q4K => 144, Fmt::Q5K => 176, Fmt::Iq4Xs => 136, Fmt::F32 => 128, _ => 64 }; (f, n, n, 0) }
-            (8, _) => (Fmt::Q8, 34, 32, 2),
-            (14, _) => (Fmt::Q6K, 210, 192, 20),
-            _ => return Ok(None),
-        };
+        let Some((fmt, (blk, a, b))) = stored(ggml_type) else { return Ok(None) };
         let bytes: u64 = parts.iter().map(|p| p.2).sum();
-        let per = if matches!(fmt, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs | Fmt::Q6K) { 256 } else { 32 };
+        let per = fmt.per();
         // Two blocks of Q8_0 share a word of scales.
         let even = |n: u64| n.is_multiple_of(2 * blk as u64);
         if !cols.is_multiple_of(per) || bytes != (rows * (cols / per) * blk) as u64 || !parts.iter().all(|p| even(p.2)) { return Ok(None); }
         let blocks = rows * (cols / per);
         if (blocks * a) as u64 > self.ctx.max_binding { return Ok(None); }
         if crate::survey::on() {
-            // Nothing is read: the matrix is measured, and has its shape and a few bytes to bind.
-            crate::survey::read_straight((blocks * (a + b)) as u64);
+            // Nothing is read: the matrix takes its place in buffers that are not made, and has its shape and a few bytes to bind.
+            let mut pool = self.pool.borrow_mut();
+            for n in [a, b].into_iter().filter(|n| *n > 0) { let (i, _, new) = pool.place((blocks * n) as u64); if new { crate::survey::read_straight(pool.bufs[i].0); } }
             let n = if b > 0 { 2 } else { 1 };
             return Ok(Some(Mat { fmt, rows, cols, bufs: (0..n).map(|_| Part::whole(crate::empty(self.ctx, 64))).collect() }));
         }
@@ -252,13 +290,7 @@ impl<'a> Loader<'a> {
                 if b == 0 { f.read_exact(da).map_err(say)?; continue; }
                 let raw = &mut raw[..m * blk];
                 f.read_exact(raw).map_err(say)?;
-                for ((r, x), y) in raw.chunks_exact(blk).zip(da.chunks_exact_mut(a)).zip(db.chunks_exact_mut(b)) {
-                    match fmt {
-                        Fmt::Q8 => { y.copy_from_slice(&r[..2]); x.copy_from_slice(&r[2..]); }
-                        // `ql qh | scales d` as `Q6_KWeights` has them: codes, then d and the scales
-                        _ => { x.copy_from_slice(&r[..192]); y[..4].copy_from_slice(&[r[208], r[209], 0, 0]); y[4..].copy_from_slice(&r[192..208]); }
-                    }
-                }
+                take_apart(fmt, (blk, a, b), raw, da, db);
             }
         };
         std::thread::scope(|s| {
@@ -1185,13 +1217,19 @@ impl Kernels {
     }
     /// Every pick's output into `each`, after [`Kernels::group`]; [`Kernels::sum`] weighs them.
     pub fn experts_many(&self, ctx: &Context, e: &Experts, t: usize) {
-        let (c, l) = (&self.dims, self.tune.experts);
-        // the other experts' second kernel waits for the first of both
         let wide = e.wide.as_ref().zip(self.tune.units).filter(|(_, u)| t >= u.from);
-        if let Some((w, u)) = wide { w[0].0.go(ctx, &w[0].1, (c.ff.div_ceil(u.block.all_outs() / 2), t * c.n_used / WIDE_MIN, 1)); }
-        e.many[0].0.go(ctx, &e.many[0].1, ((c.ff / (l.each / 2).max(1)).div_ceil(64 / many_lanes(cut(c.ff, c.d / 32), l.share)), self.tiles(t), 1));
-        if let Some((w, u)) = wide { w[1].0.go(ctx, &w[1].1, (c.d.div_ceil(u.block.all_outs()), t * c.n_used / WIDE_MIN, 1)); }
-        e.many[1].0.go(ctx, &e.many[1].1, ((c.d / l.each).div_ceil(64 / many_lanes(cut(c.d, c.ff / 32), l.share)), self.tiles(t), 1));
+        for (i, wide_out) in [self.dims.ff * 2, self.dims.d].into_iter().enumerate() { // the second kernels wait for both of the first
+            if let Some((w, u)) = wide { w[i].0.go(ctx, &w[i].1, (wide_out.div_ceil(u.block.all_outs()), t * self.dims.n_used / WIDE_MIN, 1)); }
+            self.tiled(ctx, e, i, self.tiles(t));
+        }
+    }
+    /// As [`Self::experts_many`], for the first `n` groups of 8 picks and none for the matrix units.
+    pub fn experts_tiled(&self, ctx: &Context, e: &Experts, n: usize) { for i in 0..2 { self.tiled(ctx, e, i, n); } }
+    fn tiled(&self, ctx: &Context, e: &Experts, i: usize, n: usize) {
+        let (c, l) = (&self.dims, self.tune.experts);
+        let (threads, cols) = [(c.ff / (l.each / 2).max(1), c.d), (c.d / l.each, c.ff)][i];
+        let rows = [c.ff, c.d][i];
+        e.many[i].0.go(ctx, &e.many[i].1, (threads.div_ceil(64 / many_lanes(cut(rows, cols / 32), l.share)), n, 1));
     }
 }
 

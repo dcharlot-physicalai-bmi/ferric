@@ -309,7 +309,7 @@ fn write_ui(stream: &mut TcpStream, body: bool) {
     let _ = stream.flush();
 }
 
-fn authorized(headers: &[(String, String)], key: &str) -> bool {
+pub(crate) fn authorized(headers: &[(String, String)], key: &str) -> bool {
     headers.iter().any(|(k, v)| (k == "authorization" && v.strip_prefix("Bearer ").map(str::trim) == Some(key)) || (k == "x-api-key" && v.trim() == key))
 }
 

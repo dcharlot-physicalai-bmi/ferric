@@ -28,22 +28,44 @@ pub struct Need {
     /// The largest weight left in the file, and the largest tensor read into memory at once.
     pub largest_filed: u64,
     pub largest_copied: u64,
+    /// What the driver takes for this way of running past [`RUNTIME`].
+    pub driver: u64,
 }
 impl Need {
     /// Every weight the model uses, wherever it is.
     pub fn weights(&self) -> u64 { self.copied + self.filed }
 }
 
+const MB: u64 = 1 << 20;
+/// What the runtime takes beside weights and sequences once it has run, whatever the model: compiled
+/// kernels, small constant buffers, a request in hand, and some 300 MB in which Apple's driver keeps small
+/// buffers (heaps of 16 MB, twenty or so, however little is in them). Measured on an M3 Ultra. On Vulkan it is the
+/// ends of the blocks device memory is taken in, and more in the driver and in the process itself: 0.9 to 1.0 GB
+/// with Qwen4 on a Radeon 8060S and on an NVIDIA Thor.
+pub const RUNTIME: u64 = if cfg!(target_os = "macos") { 420 * MB } else { 1000 * MB };
+/// And per word of the vocabulary: the tokenizer's tables.
+pub const PER_TOKEN: u64 = 420;
+/// The least working memory a forward pass is given.
+pub const LEAST_WORK: u64 = 64 * MB;
+
+/// What stays in memory once a model has run, sequences and the weights it leaves in the file aside.
+pub fn stays(need: &Need, n_vocab: usize) -> u64 { need.copied + RUNTIME + need.driver + PER_TOKEN * n_vocab as u64 }
+/// And while it runs, with sequences of `state` bytes.
+pub fn takes(need: &Need, n_vocab: usize, state: u64) -> u64 { stays(need, n_vocab) + LEAST_WORK + state }
+
 /// A source with a file's names, shapes and metadata and none of its weights.
-pub struct Dry<'a, G> { of: &'a G, read: Cell<u64>, largest: Cell<u64> }
+pub struct Dry<'a, G> { of: &'a G, read: Cell<u64>, largest: Cell<u64>, /** The survey it was made for. */ depth: usize }
 
 impl<'a, G: GgufSource> Dry<'a, G> {
-    pub fn new(of: &'a G) -> Dry<'a, G> { Dry { of, read: Cell::new(0), largest: Cell::new(0) } }
+    pub fn new(of: &'a G) -> Dry<'a, G> { Dry { of, read: Cell::new(0), largest: Cell::new(0), depth: ferric_tensor::survey::depth() + 1 } }
 
     /// `bytes` were asked for: are they few enough to read?
     fn real(&self, bytes: usize) -> bool {
-        self.read.set(self.read.get() + bytes as u64);
-        self.largest.set(self.largest.get().max(bytes as u64));
+        // A survey inside this one reads through this source too, and what it reads is not kept.
+        if ferric_tensor::survey::depth() == self.depth {
+            self.read.set(self.read.get() + bytes as u64);
+            self.largest.set(self.largest.get().max(bytes as u64));
+        }
         bytes <= REAL
     }
     fn info(&self, name: &str) -> Result<(usize, u32), String> {
@@ -55,10 +77,10 @@ impl<'a, G: GgufSource> Dry<'a, G> {
     ///
     /// What is read is kept, on the host or in a device buffer of about the same size; what was widened on
     /// the way to the device is larger there. The two counts are of the same weights, so the larger one
-    /// is taken and not their sum.
+    /// is taken and not their sum. What went past this source is beside both.
     fn need(&self, made: Made) -> Need {
-        Need { copied: self.read.get().max(made.copied), filed: made.filed, filed_experts: made.filed_chosen,
-               largest_filed: made.largest, largest_copied: self.largest.get() }
+        Need { copied: self.read.get().max(made.copied) + made.straight, filed: made.filed, filed_experts: made.filed_chosen,
+               largest_filed: made.largest, largest_copied: self.largest.get(), driver: made.driver }
     }
 }
 

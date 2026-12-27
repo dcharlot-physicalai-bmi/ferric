@@ -595,40 +595,49 @@ pub(crate) fn f32t(ctx: &Arc<Context>, g: &impl GgufSource, name: &str, shape: &
 /// `1`/`on` everywhere, `auto` only where the fabric adopts the file's pages in place (today:
 /// Metal), anything else or unset: off. On a fabric that cannot adopt, `on` still works and takes
 /// one copy; `auto` leaves such a fabric on the packed path, which is faster there.
-pub fn file_weights() -> bool {
-    match FILE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = match std::env::var("FERRIC_FILE_WEIGHTS").as_deref() {
-                Ok("auto") => cfg!(target_os = "macos"),
-                Ok("") | Ok("0") | Ok("off") | Err(_) => false,
-                Ok(_) => true,
-            };
-            FILE_MODE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
-    }
+///
+/// `experts` leaves only a mixture's routed experts in the file and copies or packs everything else as if the
+/// mode were off. It is for a fabric that cannot adopt: a weight every token uses is better packed there, and an
+/// expert can still be copied when it is picked ([`experts_in_file`]).
+pub fn file_weights() -> bool { file_mode() == 2 }
+/// Whether a mixture's routed experts stay in the file: with everything else, or by themselves.
+pub fn experts_in_file() -> bool { file_mode() >= 2 }
+/// Whether it is the experts alone that are to stay there.
+pub(crate) fn only_experts_in_file() -> bool { file_mode() == 3 }
+/// 1: off, 2: on, 3: experts only.
+fn file_mode() -> u8 {
+    if let Some(m) = LOADING.get() { return m; }
+    let m = FILE_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if m != 0 { return m; }
+    let m = mode_of(&std::env::var("FERRIC_FILE_WEIGHTS").unwrap_or_default());
+    FILE_MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+    m
+}
+fn mode_of(mode: &str) -> u8 {
+    match mode { "auto" if cfg!(target_os = "macos") => 2, "auto" | "" | "0" | "off" => 1, "experts" => 3, _ => 2 }
 }
 static FILE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! { static LOADING: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) }; }
+/// Run a loader with this mode whatever the process's is: for a family that decides by itself where its weights lie.
+/// `None` leaves the mode as it is.
+pub(crate) fn loading_as<R>(mode: Option<&str>, load: impl FnOnce() -> R) -> R {
+    struct Back(Option<u8>);
+    impl Drop for Back { fn drop(&mut self) { LOADING.set(self.0); } }
+    let _back = Back(LOADING.get());
+    if let Some(m) = mode { LOADING.set(Some(mode_of(m))); }
+    load()
+}
 
 /// Turn file-backed weights on or off for models loaded from now on (see [`file_weights`]).
-/// `"auto"` means on only where pages are adopted in place.
-pub fn set_file_weights(mode: &str) {
-    let on = match mode { "auto" => cfg!(target_os = "macos"), "" | "0" | "off" => false, _ => true };
-    FILE_MODE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
+/// `"auto"` means on only where pages are adopted in place, `"experts"` a mixture's experts alone.
+pub fn set_file_weights(mode: &str) { FILE_MODE.store(mode_of(mode), std::sync::atomic::Ordering::Relaxed); }
 
-/// Whether a model loaded now would be read from its file as it runs: the mode is on, and either this fabric reads the
-/// file's pages where they lie or what is held of them is bounded (`FERRIC_FILE_BUDGET_MB`). Otherwise the mode only
-/// changes how the one copy is made.
+/// Whether this fabric reads the pages of this source's file where they lie. Elsewhere a weight that stays in the file is
+/// copied when it is used.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn stays_in_file(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
-    file_weights() && (ferric_tensor::filew::bounded()
-        || g.tensor_file_range("token_embd.weight").and_then(|(p, _, _)| file_map(p)).is_some_and(|m| ferric_tensor::filew::adopts(ctx, &m)))
+pub(crate) fn reads_in_place(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
+    g.tensor_file_range("token_embd.weight").and_then(|(p, _, _)| file_map(p)).is_some_and(|m| ferric_tensor::filew::adopts(ctx, &m))
 }
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn stays_in_file(_ctx: &Arc<Context>, _g: &impl GgufSource) -> bool { false }
 
 /// Whether `name` can be served from the file itself: the mode is on, the source knows where the
 /// tensor lies on disk, and its format has a file-backed kernel.
@@ -709,7 +718,7 @@ pub(crate) fn qm_pair(ctx: &Arc<Context>, g: &impl GgufSource, a: &str, b: &str)
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn file_experts(ctx: &Arc<Context>, g: &impl GgufSource, il: usize, ne: usize, eff: usize, d: usize) -> Option<Vec<Expert>> {
     use ferric_tensor::filew::QFile;
-    if !file_weights() { return None; }
+    if !experts_in_file() { return None; }
     let part = |name: &str, rows: usize, cols: usize| -> Option<Vec<QFile>> {
         let name = format!("blk.{il}.{name}.weight");
         let t = g.tensor(&name)?;
@@ -1103,7 +1112,8 @@ impl Qwen35 {
             layers.push(Self::load_layer(ctx, g, il, &cfg, conv_dim, rref)?);
             // MoE layers allocate ~500 buffers (~300 MB) each; flush per layer so pending buffer
             // initializations commit — past ~10 GB un-flushed, Metal silently zeroes later buffers.
-            if cfg.is_moe() { ctx.flush(); }
+            // A dense model needs it too: until then every upload copy stays in memory beside its weight.
+            ctx.flush();
         }
 
         // The MTP ("nextn") draft block: a standard attn+FFN layer stored after the main layers, plus

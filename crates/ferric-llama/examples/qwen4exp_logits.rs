@@ -2,7 +2,7 @@
 //! (`dumplogits`, built from llama.cpp): float32, `n_vocab` per row, one row per prompt position,
 //! then one row per greedy step.
 //!
-//!   qwen4exp_logits <model-00001-of-0000N.gguf> <id,id,...|@file> <out.bin> [--gen N] [--step] [--chunk N] [--tail K] [--from K] [--against dump.bin]
+//!   qwen4exp_logits <model-00001-of-0000N.gguf> <id,id,...|@file> <out.bin> [--gen N] [--step] [--chunk N] [--tail K] [--from K] [--against dump.bin] [--bound-gb N]
 //!
 //! `--step` feeds the prompt one token at a time (the cached decode path) instead of one prefill;
 //! `--chunk N` feeds it N tokens at a time (a prefill against a filled cache), and `--tail K`
@@ -10,7 +10,8 @@
 //! only the prompt rows from position K on (a long prompt's dump is otherwise gigabytes); the
 //! greedy rows are always written. `--against` compares every row written with the same row of an earlier dump
 //! (two ways through the model on one file) and prints the largest and the median difference; when the greedy ids
-//! part, the rows after that are left out.
+//! part, the rows after that are left out. `--bound-gb N` keeps the process within N GB while it runs, as the server's
+//! `--fit-gb` does after its plan; for a model that stays in its file (`FERRIC_FILE_WEIGHTS`).
 use ferric_core::Context;
 use ferric_gguf::GgufFile;
 use ferric_llama::qwen4exp::{Cache, Qwen4Exp};
@@ -21,7 +22,7 @@ fn main() {
     if a.len() < 4 { eprintln!("usage: {} model ids|@file out.bin [--gen N] [--step] [--chunk N] [--tail K] [--from K]", a[0]); std::process::exit(2); }
     let id_text = match a[2].strip_prefix('@') { Some(p) => std::fs::read_to_string(p).expect("ids file"), None => a[2].clone() };
     let ids: Vec<u32> = id_text.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.parse().expect("id")).collect();
-    let (mut n_gen, mut chunk, mut from, mut tail, mut against) = (0usize, 0usize, 0usize, 0usize, None);
+    let (mut n_gen, mut chunk, mut from, mut tail, mut against, mut bound) = (0usize, 0usize, 0usize, 0usize, None, 0f64);
     let mut i = 4;
     while i < a.len() {
         match a[i].as_str() {
@@ -30,13 +31,26 @@ fn main() {
             "--chunk" => { i += 1; chunk = a[i].parse().unwrap(); }
             "--from" => { i += 1; from = a[i].parse().unwrap(); }
             "--against" => { i += 1; against = Some(a[i].clone()); }
+            "--bound-gb" => { i += 1; bound = a[i].parse().unwrap(); }
             "--tail" => { i += 1; tail = a[i].parse().unwrap(); }
             o => panic!("unknown {o}"),
         }
         i += 1;
     }
     let ctx = std::sync::Arc::new(pollster::block_on(Context::new()).expect("gpu"));
+    let gb = (1u64 << 30) as f64;
+    if bound > 0.0 {
+        ferric_tensor::filew::watch(&ctx);
+        ferric_tensor::bound::ask((bound * gb) as u64);
+    }
     let g = GgufFile::open(&a[1]).expect("open");
+    if bound > 0.0 {
+        // What it settles at is counted as the server counts it.
+        let before = ferric_tensor::filew::footprint().unwrap_or(0);
+        let (m, need) = ferric_llama::fit::survey(&g, |dry| Qwen4Exp::load(&ctx, dry)).expect("load");
+        let settled = before + ferric_llama::fit::stays(&need, m.cfg.n_vocab);
+        assert!(ferric_tensor::bound::set(Some(ferric_tensor::bound::Bound { total: (bound * gb) as u64, work: 512 << 20, settled })), "this system does not say what a process takes");
+    }
     let t0 = std::time::Instant::now();
     let m = Qwen4Exp::load(&ctx, &g).expect("load");
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
@@ -102,6 +116,7 @@ fn main() {
         eprintln!("selector: {} queries past the budget, {} of {} scored blocks dropped, {} queries with a tie at the cut",
                   st.queries, st.dropped, st.scored, st.ties_at_cut);
     }
+    if bound > 0.0 { println!("at most {:.2} GB of the {bound} allowed; weights held now {:.2}", ferric_tensor::bound::peak() as f64 / gb, ferric_tensor::filew::held().0 as f64 / gb); }
     println!("n_vocab={nv} n={}", ids.len());
     if n_gen > 0 { println!("gen={}", out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")); }
 }

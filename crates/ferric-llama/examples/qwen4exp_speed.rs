@@ -5,7 +5,8 @@
 //!
 //! For every prompt: the prompt in one call, then greedy steps, each with the dispatches, submissions and
 //! readbacks it took, the time the host waited in a readback, and the ids chosen. The first repetition compiles
-//! kernels; the last is printed. `--kernels` (with `FERRIC_GPUPROF=1`) repeats the prompt and four steps with every
+//! kernels; the last is printed. With the experts copied as they are picked (`FERRIC_FILE_WEIGHTS=experts`, bounded by
+//! `FERRIC_FILE_BUDGET_MB`), also how many had to be, and what was read from the drive. `--kernels` (with `FERRIC_GPUPROF=1`) repeats the prompt and four steps with every
 //! dispatch timed on the device's own clock and prints the sums by kernel: read those as shares, not as a speed.
 //! `scripts/qwen4exp_speed.sh` puts the reference server's numbers beside them.
 use ferric_core::Context;
@@ -18,14 +19,27 @@ use std::time::Instant;
 
 fn argmax(v: &[f32]) -> u32 { (0..v.len()).fold(0, |b, j| if v[j] > v[b] { j } else { b }) as u32 }
 
-struct Cost { s: f64, dispatches: u64, submits: u64, reads: u64, read_s: f64 }
+struct Cost { s: f64, dispatches: u64, submits: u64, reads: u64, read_s: f64, /** Picks, those that were copied first, their bytes, and bytes read from the drive. */ picks: [f64; 4] }
+impl Cost {
+    /// For `n` tokens, a line about the experts when any were picked on the host.
+    fn say_picks(&self, n: f64) {
+        let [picks, copied, bytes, drive] = self.picks;
+        if picks > 0.0 { println!("    experts: {:.0} picked a token (each once a pass), {:.1}% copied first, {:.0} MB a token; {:.0} MB a token from the drive", picks / n, 100.0 * copied / picks, bytes / n / 1e6, drive / n / 1e6); }
+    }
+}
+fn picks() -> [f64; 4] {
+    let h = ferric_tensor::filew::held_stats();
+    [h.chosen_uses as f64, h.chosen_adopted as f64, h.chosen_adopted_bytes as f64, ferric_tensor::filew::storage_read().unwrap_or(0) as f64]
+}
 fn measured<R>(f: impl FnOnce() -> R) -> (R, Cost) {
     ferric_tensor::reset_op_counters();
+    let before = picks();
     let t = Instant::now();
     let r = f();
     let s = t.elapsed().as_secs_f64();
     let ((dispatches, submits), (reads, ns)) = (ferric_tensor::op_counters(), ferric_tensor::read_counters());
-    (r, Cost { s, dispatches, submits, reads, read_s: ns as f64 / 1e9 })
+    let after = picks();
+    (r, Cost { s, dispatches, submits, reads, read_s: ns as f64 / 1e9, picks: std::array::from_fn(|i| after[i] - before[i]) })
 }
 
 fn main() {
@@ -87,8 +101,10 @@ fn main() {
             let n = (n_gen - 1).max(1) as u64;
             println!("  {} ids: prompt {:.0} ms ({:.0}/s), {} dispatches in {} submissions, {} readbacks, {:.0} ms waiting in them",
                      ids.len(), p.s * 1e3, ids.len() as f64 / p.s, p.dispatches, p.submits, p.reads, p.read_s * 1e3);
+            p.say_picks(ids.len() as f64);
             println!("    decode {:.1}/s ({:.1} ms a token): {} dispatches in {} submissions, {} readbacks, {:.1} ms waiting in them",
                      n as f64 / d.s, d.s * 1e3 / n as f64, d.dispatches / n, d.submits / n, d.reads / n, d.read_s * 1e3 / n as f64);
+            d.say_picks(n as f64);
             println!("    gen={}", out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
         }
         if kernels {

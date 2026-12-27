@@ -30,12 +30,15 @@ pub mod dtype; // f16/bf16 half-precision storage + on-device dequant
 pub mod bound; // keeping weights held, sequence state and working memory within N bytes
 #[cfg(not(target_arch = "wasm32"))]
 pub mod filew; // file-backed weights: the model file's pages are the device buffer, no copies
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mlxq; // matrices as MLX writes them to safetensors (8-bit affine, BF16), read from the file's own bytes
 pub mod survey; // what a loader will hold, found by running it on nothing
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
 mod attn; // causal attention in one kernel for every head width, off Metal
 mod lanes; // the norms and the delta net's steps, a row to a workgroup, off Metal
+mod four; // convolution, matrix product and attention of picture networks, four numbers at a time
 pub mod nn; // transformer blocks expressed on the general runtime
 pub mod optim; // optimizers (Adam)
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
@@ -1093,8 +1096,10 @@ impl Tensor {
                 }
             }
         }
+        if let Some(y) = x.conv2d_by_four(&wc, None, stride, pad, (ho, wo)) { return y; }
         let out = empty(&self.ctx, n * ho * wo * o);
         let (grid, rs) = groups2d(n * ho * wo * o);
+        work(n * ho * wo * o * kh * kw * c);
         run(&self.ctx, CONV2D_WGSL, "conv2d",
             &[&x.buf, &wc.buf, &out,
               &u32buf(&self.ctx, &[n as u32, h as u32, wd as u32, c as u32, kh as u32, kw as u32,
@@ -2572,6 +2577,39 @@ async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     staging.unmap();
     drop(staging);
     #[cfg(not(target_arch = "wasm32"))]
+    bound::idle();
+    out
+}
+
+/// The first `n` f32s of `buf` in the middle of a pass, which goes on in the batch that is open: for a few numbers the
+/// host needs many times a pass. The copy is the last command of what was recorded so far, not a submission of its
+/// own, into `to` (`MAP_READ`, the caller's to keep); and the host asks for up to `spin` whether it is there before it goes to
+/// sleep, since waking up takes about as long as the device needs for a block of a model.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_between(ctx: &Context, buf: &wgpu::Buffer, n: usize, to: &wgpu::Buffer, spin: std::time::Duration) -> Vec<f32> {
+    let bytes = (n * 4) as u64;
+    let mut segs = BATCH.with(|b| b.borrow_mut().as_mut().map(std::mem::take)).unwrap_or_default();
+    BATCH_MS.set(0.0);
+    if !matches!(segs.last(), Some(Seg::Wgsl(..))) { segs.push(Seg::Wgsl(ctx.device.create_command_encoder(&Default::default()), Vec::new(), None)); }
+    #[allow(irrefutable_let_patterns)] // `Seg` has a second variant on macOS only
+    if let Some(Seg::Wgsl(enc, _, pass)) = segs.last_mut() {
+        drop(pass.take()); // before the encoder is used: see `submit_segments`
+        enc.copy_buffer_to_buffer(buf, 0, to, 0, bytes);
+    }
+    submit_segments(ctx, segs);
+    let t = profclock::now();
+    let (tx, rx) = flume::bounded(1);
+    to.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    let mapped = loop {
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        if let Ok(r) = rx.try_recv() { break r; }
+        if t.elapsed() > spin { let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely()); break rx.recv().expect("mapped or lost"); }
+        std::hint::spin_loop();
+    };
+    mapped.expect("map for reading");
+    READS.with(|c| { let (n, ns) = c.get(); c.set((n + 1, ns + profclock::elapsed_ns(&t))); });
+    let out = bytemuck::cast_slice(&to.slice(..bytes).get_mapped_range().expect("mapped")).to_vec();
+    to.unmap();
     bound::idle();
     out
 }
@@ -4462,6 +4500,9 @@ mod conv_tests {
         check(2, 9, 7, 3, 3, 3, 5, (2, 2), (1, 1)); // strided + batch + rectangular
         check(1, 6, 6, 2, 5, 3, 4, (1, 1), (2, 1)); // asymmetric kernel + pads
         check(2, 16, 16, 8, 3, 3, 16, (1, 1), (1, 1)); // a real CNN-ish layer
+        check(2, 9, 7, 8, 3, 3, 4, (2, 2), (1, 1)); // strided, by four
+        check(1, 6, 5, 4, 5, 3, 12, (1, 2), (2, 1)); // asymmetric, by four
+        check(1, 3, 2, 4, 4, 4, 4, (1, 1), (2, 3)); // a kernel wider than the picture
     }
 }
 

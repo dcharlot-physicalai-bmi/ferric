@@ -105,6 +105,7 @@ pub mod hyv4;
 pub mod glimmer_vision; // Muse Glimmer ViT: mmproj in, image tokens out
 /// Qwen3-VL vision tower — patch embed, 24 blocks, 2x2 merge, merger + 3 deepstack mergers.
 pub mod qwen3vl_vision;
+pub mod depthpro2; // Apple Depth Pro 2: a picture in, how far away every pixel is out
 /// Qwen3-VL image preprocessing — smart_resize, patch rows. Resampler NOT included.
 pub mod qwen3vl_image;
 /// Qwen3-VL mRoPE position index for mixed text+image sequences.
@@ -113,6 +114,8 @@ pub mod qwen3vl_rope;
 pub mod qwen25vl_vision;
 pub mod parakeet;       // NVIDIA Parakeet / Nemotron-ASR: Conformer encoder + RNN-T decoder
 pub mod mimo_asr;       // Xiaomi MiMo-V2.5-ASR: audio tokenizer (RVQ) + patch encoder + Qwen2 LM
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cohere_asr;     // Cohere Transcribe 2.0 from its MLX safetensors folder: Conformer encoder + cached decoder
 pub mod unipc;
 
 pub mod arch;

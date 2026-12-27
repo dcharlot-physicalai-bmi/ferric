@@ -56,6 +56,7 @@ impl Experts {
         let gate_up = match gate_up_ty {
             40 => Slab::Nvfp4(Nvfp4Weights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
             13 if d.is_multiple_of(256) => Slab::Q5K(Q5_KWeights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
+            8 => Slab::Q8(Q8_0Weights::from_bytes(ctx, gate_up, n_expert * 2 * ff, d)),
             _ => return None,
         };
         let down = match down_ty {
@@ -262,7 +263,7 @@ impl Dev {
             situ_linear_beta: c.situ_linear_beta, expert_weights_scale: c.expert_weights_scale, softcap: c.softcap,
         };
         let k = Kernels::new(ctx, &dims)?;
-        let forms = [0, 1].map(|f| dev_layers.iter().any(|l| l.filed.as_ref().is_some_and(|e| e.form == f)));
+        let forms = std::array::from_fn(|f| dev_layers.iter().any(|l| l.filed.as_ref().is_some_and(|e| e.form == f)));
         let fk = forms.contains(&true).then(|| ink2::FileKernels::new(ctx, &dims, forms));
         let o = dims.offsets();
         let w = Work::new(ctx, &dims, c.n_vocab);

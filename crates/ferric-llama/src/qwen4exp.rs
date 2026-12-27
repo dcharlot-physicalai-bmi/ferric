@@ -87,20 +87,26 @@
 //! authors' own class; the numbers are in the registry note in `arch.rs`. Hold ferric to the reference's
 //! float kernels there, not to its batched ones: on picture rows those two are whole logits apart.
 //!
-//! **Two ways to run it.** Off Metal everything runs on the device (the `dev` module, kernels in
-//! `ferric_tensor::dtype::q4x`): some 670 dispatches a token in 8 submissions, with one readback, the logits. What that
-//! path computes for a row does not depend on the rows beside it or on how a prompt was cut, to the last bit
+//! **Two ways to run it.** The device path (the `dev` module, kernels in
+//! `ferric_tensor::dtype::q4x`) takes some 670 dispatches a token in 8 submissions, with one readback, the logits. What it
+//! computes for a row does not depend on the rows beside it or on how a prompt was cut, to the last bit
 //! (`the_device_path_is_the_host_path_and_rows_never_meet`), so a prompt, a decode step and a batch agree exactly. The
 //! host path below, one tensor operation after another with each block's experts chosen on the host, is what it was
-//! checked against; it runs on Metal by default, where weights left in the model file need that choice on the host,
-//! and wherever a file has formats or shapes the device kernels do not take. `FERRIC_Q4_HOST` says which.
+//! checked against, and runs wherever a file has formats or shapes the device kernels do not take.
 //! `scripts/qwen4exp_speed.sh` times it beside the reference's server.
+//!
+//! **Where the weights lie decides which** (`Qwen4Exp::choose`, one rule on every platform). A model that fits what
+//! may be used is held whole and runs on the device, on Metal several times as fast as from the host, whatever
+//! `--file-weights` says. One that does not fit stays in its file: read there in place and run from the host where the
+//! device can do that (Metal), and elsewhere with the experts copied into device buffers as they are picked
+//! (`ferric_tensor::dtype::q4x::slots`), the same kernels and the same bits as whole, with a readback a block.
+//! `FERRIC_Q4_HOST` overrules it; which it was is said on stderr.
 //!
 //! **Left out, on purpose:** video; the draft block after a picture; sequence edits other than
 //! appending. On the host path each expert is its own packed weight (its formats, IQ4_XS, Q4_K, Q5_K and Q6_K, are not
 //! all ones the generic slab kernels take) and the router's choice is read back once per block per call.
 //!
-//! **Experts left in the model file** (`--file-weights`): since the choice is on the host before any
+//! **Experts read in place** (a model that does not fit, on Metal): since the host path's choice is made before any
 //! expert runs, each expert can be its own span of the mapped file, adopted when it is chosen
 //! (`qwen35::file_experts`, `ferric_tensor::filew`). Same kernels' arithmetic, same bits; nothing is
 //! read at load, and what is held can be bounded far below the model's size (docs/FILE-WEIGHTS.md).
@@ -123,6 +129,7 @@ use crate::toktable::TokTable;
 use ferric_core::Context;
 use ferric_gguf::{GgufSource, Meta};
 use ferric_tensor::{nn, MropeMode, QMatrix, Tensor};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 #[path = "qwen4exp_dev.rs"]
@@ -520,8 +527,67 @@ impl Cache {
     pub fn rope_pos(&self, i: usize) -> [u32; 3] { rope_pos(&self.spans, i) }
 }
 
+/// Where the weights lie while the model runs, and with that which way its passes take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// All in memory; the pass runs on the device ([`dev`]).
+    Whole,
+    /// The experts in the file, copied into places in device memory as a router picks them; the pass runs on the device.
+    Experts,
+    /// All in the file, whose pages the device reads where they lie; the pass runs from the host.
+    File,
+    /// Where `--file-weights` says; the pass runs from the host.
+    Host,
+}
+
+/// What is known when it is decided where the weights lie.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct Asked {
+    /// The device kernels can run this file.
+    runs: bool,
+    /// It fits with its weights in memory, and with all but its experts there and some room for those.
+    fits: bool,
+    fits_but_experts: bool,
+    /// Said by whoever planned the load ([`hold`]).
+    said: Option<Held>,
+    /// `FERRIC_FILE_WEIGHTS=experts`, and `FERRIC_Q4_HOST=0`.
+    only_experts: bool,
+    device: bool,
+    /// The device reads the file's pages in place.
+    in_place: bool,
+    /// What the process takes can be looked at while the model runs, or nobody asked for a bound.
+    kept: bool,
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn held(a: Asked) -> Held {
+    if let Some(said) = a.said && (a.runs || matches!(said, Held::File | Held::Host)) { return said; }
+    if !a.runs { if a.in_place && !a.fits && !a.only_experts { Held::File } else { Held::Host } }
+    else if a.only_experts { Held::Experts }
+    else if a.fits { Held::Whole }
+    // Copying the experts is about four times as fast as running from the host, where there is room to.
+    else if a.in_place && !a.device && !(a.kept && a.fits_but_experts) { Held::File }
+    else if a.kept { Held::Experts }
+    else { Held::Whole } // and whoever asked for the bound finds that it does not fit
+}
+
+/// A model that has room for its weights and no more than a few thousand tokens is better off with its weights in the
+/// file and room for a conversation of this many.
+#[cfg(not(target_arch = "wasm32"))]
+const LONG: usize = 16384;
+
+/// Room for the experts, beside all else, from which it pays to copy them.
+#[cfg(not(target_arch = "wasm32"))]
+const PLACES: u64 = 512 << 20;
+
+/// The next loads have their weights here, if the device kernels can run the file where that takes them: a server that
+/// plans a load has counted what the loader cannot know of, a picture tower. `None` leaves it to the loader.
+pub fn hold(said: Option<Held>) { SAID.store(said.map_or(0, |h| h as u8 + 1), Relaxed); }
+fn said() -> Option<Held> { [None, Some(Held::Whole), Some(Held::Experts), Some(Held::File), Some(Held::Host)][SAID.load(Relaxed) as usize] }
+static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub struct Qwen4Exp {
     pub cfg: Cfg,
+    held: Held,
     ctx: Arc<Context>,
     tok_embd: TokTable,
     emb_type: u32,
@@ -807,11 +873,15 @@ impl Qwen4Exp {
     /// As [`Self::load`]; with `draft`, also the next-N draft block (`blk.<n_layer>` and its
     /// `nextn.*` weights: another 512 expert buffers), for [`Self::draft_wide`].
     pub fn load_with(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool) -> Result<Qwen4Exp, String> {
-        Self::load_on(ctx, g, draft, Self::wants_device(ctx, g))
+        Self::load_held(ctx, g, draft, Self::choose(ctx, g, draft))
     }
 
-    /// As [`Self::load_with`], on the device path or the host path whatever the fabric's default is.
-    pub fn load_on(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool, device: bool) -> Result<Qwen4Exp, String> {
+    /// As [`Self::load_with`], with the weights where the caller says.
+    pub fn load_held(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool, held: Held) -> Result<Qwen4Exp, String> {
+        crate::qwen35::loading_as(match held { Held::Experts => Some("experts"), Held::File => Some("on"), Held::Whole | Held::Host => None },
+                                  || Self::load_as(ctx, g, draft, held))
+    }
+    fn load_as(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool, held: Held) -> Result<Qwen4Exp, String> {
         let cfg = Cfg::from_gguf(g)?;
         let (d, hcd) = (cfg.d, cfg.hc * cfg.d);
         if cfg.n_expert == 0 { return Err("qwen4exp: a file with no experts (dense feed-forward) is not handled".into()); }
@@ -834,12 +904,13 @@ impl Qwen4Exp {
         let head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         let ties_libcxx = std::env::var("FERRIC_QWEN4_TIES").as_deref() == Ok("libcxx");
 
-        let on_device = if device && !ties_libcxx {
-            match dev::Dev::load(ctx, g, &cfg, head) {
+        let on_device = if matches!(held, Held::Whole | Held::Experts) && !ties_libcxx {
+            match dev::Dev::load(ctx, g, &cfg, head, held == Held::Experts) {
                 Ok(d) => Some(Box::new(d)),
-                Err(e) => { eprintln!("qwen4exp: the device kernels cannot run this file ({e}); it takes the host path"); None }
+                Err(e) => { if !ferric_tensor::survey::on() { eprintln!("qwen4exp: the device kernels cannot run this file ({e}); it takes the host path"); } None }
             }
         } else { None };
+        let held = if on_device.is_some() || held == Held::File { held } else { Held::Host };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in if on_device.is_some() { 0..0 } else { 0..cfg.n_layer } {
             layers.push(Self::load_block(ctx, g, &cfg, il, cfg.recurrent[il], cfg.compress[il])?);
@@ -905,21 +976,55 @@ impl Qwen4Exp {
             sel_stats: Mutex::new(SelectorStats::default()),
             lm_head,
             tok_embd, emb_type, emb_row_bytes, layers, nextn, head_hc, ple_table,
-            cfg, ctx: ctx.clone(),
+            held, cfg, ctx: ctx.clone(),
         })
     }
 
-    /// Whether the forward pass is to run on the device ([`dev`]): off Metal, unless the weights stay in the model file,
-    /// where the experts' choice has to come back to the host. A fabric that cannot read the file's pages in place would
-    /// copy them all the same (`--file-weights`), so there it is the device, unless the experts are held to a budget.
-    /// `FERRIC_Q4_HOST=1` keeps it on the host path anywhere, `FERRIC_Q4_HOST=0` takes the device anywhere.
-    fn wants_device(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
-        match std::env::var("FERRIC_Q4_HOST").as_deref() {
-            Ok("0") => true,
-            Ok(_) => false,
-            Err(_) => cfg!(not(target_arch = "wasm32")) && ctx.backend != ferric_tensor::dtype::q4x::METAL && !crate::qwen35::stays_in_file(ctx, g),
-        }
+    /// Where the weights are to lie. It is decided here and nowhere else, the same way on every platform:
+    ///
+    /// - A model that fits what this process may take ([`ferric_tensor::bound::may_take`]: what is left of `--fit-gb`, or
+    ///   without it of the memory available now, less what is left to others) is held whole and runs on the device, with or
+    ///   without `--file-weights`. So does one where the system does not say how much there is.
+    /// - One that does not fit has its experts stay in the file and copied as they are picked. Where there is no room for the
+    ///   rest either, and the device reads the file's pages in place, all of it stays there and is run from the host.
+    ///
+    /// `FERRIC_Q4_HOST=1` takes the host path whatever fits, with the weights where `--file-weights` says; `=0` keeps to
+    /// the device path, with the experts copied as they are picked where they do not all fit. Which it is, is said on
+    /// stderr when the model is loaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn choose(ctx: &Arc<Context>, g: &impl GgufSource, draft: bool) -> Held {
+        use crate::qwen35::{file_weights, only_experts_in_file, reads_in_place};
+        let say = |s: String| if !ferric_tensor::survey::on() { eprintln!("qwen4exp: {s}"); };
+        let forced = std::env::var("FERRIC_Q4_HOST").ok();
+        if forced.as_deref().is_some_and(|v| v != "0") { say("the pass runs from the host (FERRIC_Q4_HOST)".into()); return Held::Host; }
+        // What it would take whole, with a conversation of some length: found by running the loader on nothing.
+        let Ok((m, need)) = crate::fit::survey(g, |dry| Self::load_held(ctx, dry, draft, Held::Whole)) else { return Held::Host }; // the loader will say what it is
+        let (runs, takes) = (m.on_device(), crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)));
+        let may = ferric_tensor::bound::may_take(ctx);
+        let fits = may.is_none_or(|may| takes <= may) && !(file_weights() && ferric_tensor::filew::budget().is_some_and(|b| need.copied > b));
+        let fits_but_experts = runs && !fits && crate::fit::survey(g, |dry| Self::load_held(ctx, dry, draft, Held::Experts))
+            .is_ok_and(|(m, need)| may.is_none_or(|may| crate::fit::takes(&need, m.cfg.n_vocab, m.state_bytes(LONG)) + PLACES <= may));
+        let held = held(Asked { runs, fits, fits_but_experts, said: said(), only_experts: only_experts_in_file(),
+                                device: forced.is_some(), in_place: reads_in_place(ctx, g),
+                                kept: !ferric_tensor::bound::asked() || ferric_tensor::filew::footprint().is_some() });
+        let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
+        let why = match may {
+            _ if !runs => "the device kernels cannot run this file".into(),
+            Some(may) => format!("in memory it takes about {:.1} GB with a conversation in it, and {:.1} may be taken", gb(takes), gb(may)),
+            None => format!("in memory it takes about {:.1} GB with a conversation in it, and this system does not say how much may be taken", gb(takes)),
+        };
+        say(format!("{}: {why}", match held {
+            Held::Whole => "all weights in memory, the pass on the device",
+            Held::Experts => "the experts stay in the file and are copied as they are picked, the pass on the device",
+            Held::File => "the weights stay in the file and are read there in place, the pass from the host",
+            Held::Host => "the pass from the host",
+        }));
+        held
     }
+    #[cfg(target_arch = "wasm32")]
+    fn choose(_: &Arc<Context>, _: &impl GgufSource, _: bool) -> Held { Held::Host }
+    /// Where the weights lie.
+    pub fn held(&self) -> Held { self.held }
     /// Whether the forward pass runs on the device.
     pub fn on_device(&self) -> bool { self.dev.is_some() }
 
@@ -1915,7 +2020,7 @@ mod tests {
     /// it drops cells from the twelfth on. The weights are noise: this checks that the ways through the
     /// code agree with each other, not that they are the model's. The attention blocks are made loud
     /// (`loud`): with plain noise their output is 1e-5 of the residual, and a wrong position would pass.
-    struct Tiny { md: std::collections::HashMap<String, Meta>, t: Tensors, table: std::path::PathBuf }
+    struct Tiny { md: std::collections::HashMap<String, Meta>, t: Tensors, table: std::path::PathBuf, /** What lies in that file, and where: the n-gram table and the experts. */ at: std::collections::HashMap<String, (u64, u64)> }
 
     impl Drop for Tiny { fn drop(&mut self) { std::fs::remove_file(&self.table).ok(); } }
 
@@ -1936,7 +2041,7 @@ mod tests {
         }
         fn dequant(&self, name: &str) -> Result<Vec<f32>, String> { self.t.get(name).map(|t| t.1.clone()).ok_or_else(|| format!("no tensor {name}")) }
         fn tensor_file_range(&self, name: &str) -> Option<(std::path::PathBuf, u64, u64)> {
-            (name == "per_layer_token_embd.weight").then(|| (self.table.clone(), 0, std::fs::metadata(&self.table).unwrap().len()))
+            self.at.get(name).map(|(off, len)| (self.table.clone(), *off, *len))
         }
     }
 
@@ -2045,9 +2150,19 @@ mod tests {
         }
         // the n-gram table is read from a file, row by row
         let table = std::env::temp_dir().join(format!("ferric-tiny-qwen4-{tag}-{}", std::process::id()));
-        let bytes: Vec<u8> = t["per_layer_token_embd.weight"].1.iter().flat_map(|x: &f32| x.to_le_bytes()).collect();
-        std::fs::write(&table, bytes).unwrap();
-        Tiny { md, t, table }
+        let mut m = Tiny { md, t, table, at: Default::default() };
+        let mut bytes = m.raw("per_layer_token_embd.weight").unwrap();
+        m.at.insert("per_layer_token_embd.weight".into(), (0, bytes.len() as u64));
+        for il in 0..4 {
+            for what in ["gate", "up", "down"] {
+                let name = format!("blk.{il}.ffn_{what}_exps.weight");
+                let raw = m.raw(&name).unwrap();
+                m.at.insert(name, (bytes.len() as u64, raw.len() as u64));
+                bytes.extend(raw);
+            }
+        }
+        std::fs::write(&m.table, bytes).unwrap();
+        m
     }
 
     fn device() -> Option<Arc<Context>> {
@@ -2151,7 +2266,7 @@ mod tests {
     fn the_device_path_is_the_host_path_and_rows_never_meet() {
         let Some(ctx) = device() else { return };
         let src = small("dev");
-        let (slow, fast) = (Qwen4Exp::load_on(&ctx, &src, false, false).unwrap(), Qwen4Exp::load_on(&ctx, &src, false, true).unwrap());
+        let (slow, fast) = (Qwen4Exp::load_held(&ctx, &src, false, Held::Host).unwrap(), Qwen4Exp::load_held(&ctx, &src, false, Held::Whole).unwrap());
         assert!(!slow.on_device() && fast.on_device(), "the device path did not take this model");
         let ids: Vec<u32> = (0..70u32).map(|i| (i * i * 7 + 3 * i + 1) % 61).collect();
         let want = host(&slow.forward(&ids, &mut Cache::new(&slow.cfg)));
@@ -2205,6 +2320,55 @@ mod tests {
         let ((h0, l0), (h1, l1)) = (shown(&slow), shown(&fast));
         let top = h0.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(worst(&h0, &h1) / top < 2e-5 && worst(&l0, &l1) / scale < 2e-5, "a picture: {:.2e}, the step after it {:.2e}", worst(&h0, &h1) / top, worst(&l0, &l1) / scale);
+    }
+    /// Experts copied from the file as a router picks them, with places for about half of them, against the same model
+    /// with all of them in memory: the same bits, for a prompt that picks more of a block's than it has places for, a
+    /// token at a time, and several sequences at once.
+    #[test]
+    fn experts_copied_as_they_are_picked_change_no_bit() {
+        let Some(ctx) = device() else { return };
+        let src = small("places");
+        let (whole, some) = (Qwen4Exp::load_held(&ctx, &src, false, Held::Whole).unwrap(), Qwen4Exp::load_held(&ctx, &src, false, Held::Experts).unwrap());
+        assert_eq!((whole.held(), some.held()), (Held::Whole, Held::Experts), "the device path did not take this model");
+        let ids: Vec<u32> = (0..70u32).map(|i| (i * i * 5 + 11 * i + 2) % 61).collect();
+        ferric_tensor::filew::set_budget(Some(60 << 20)); // of 96 MB
+        let run = |m: &Qwen4Exp| {
+            let mut out = host(&m.forward(&ids, &mut Cache::new(&m.cfg)));
+            let mut a = Cache::new(&m.cfg);
+            for i in &ids[..30] { out.extend(host(&m.forward_last(&[*i], &mut a))); }
+            let (mut b, mut c) = (a.clone(), Cache::new(&m.cfg));
+            out.extend(host(&m.forward_last(&ids[40..47], &mut c)));
+            for i in 30..36 { out.extend(host(&m.forward_batch(&[ids[i], ids[i + 9], ids[i + 21]], &mut [&mut a, &mut b, &mut c]))); }
+            out
+        };
+        let (x, y) = (run(&whole), run(&some));
+        ferric_tensor::filew::set_budget(None);
+        let copied = ferric_tensor::filew::held_stats().chosen_adopted;
+        assert!(x.iter().any(|v| *v != 0.0) && copied > 4 * 16, "{copied} experts were copied: they all had a place");
+        assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "off by {:.2e}", worst(&x, &y));
+    }
+    /// Where the weights lie, for everything the choice depends on.
+    #[test]
+    fn a_model_that_fits_is_held_whole_and_one_that_does_not_stays_in_its_file() {
+        let a = Asked { runs: true, fits: true, fits_but_experts: true, said: None, only_experts: false, device: false, in_place: true, kept: true };
+        assert_eq!(held(a), Held::Whole);
+        assert_eq!(held(Asked { in_place: false, ..a }), Held::Whole);
+        let short = Asked { fits: false, ..a };
+        assert_eq!(held(short), Held::Experts);
+        assert_eq!(held(Asked { in_place: false, ..short }), Held::Experts);
+        assert_eq!(held(Asked { fits_but_experts: false, ..short }), Held::File);
+        assert_eq!(held(Asked { fits_but_experts: false, in_place: false, ..short }), Held::Experts, "and the bound says what is short");
+        assert_eq!(held(Asked { fits_but_experts: false, device: true, ..short }), Held::Experts, "FERRIC_Q4_HOST=0");
+        assert_eq!(held(Asked { kept: false, ..short }), Held::File, "a bound nobody can look at");
+        assert_eq!(held(Asked { kept: false, in_place: false, ..short }), Held::Whole, "a bound nobody can look at");
+        for said in [Held::Whole, Held::Experts, Held::File] { assert_eq!(held(Asked { said: Some(said), ..short }), said, "decided before the load"); }
+        assert_eq!(held(Asked { only_experts: true, ..a }), Held::Experts);
+        assert_eq!(held(Asked { runs: false, ..a }), Held::Host);
+        assert_eq!(held(Asked { runs: false, said: Some(Held::Whole), ..a }), Held::Host, "the device kernels cannot");
+        assert_eq!(held(Asked { runs: false, ..short }), Held::File);
+        assert_eq!(held(Asked { runs: false, in_place: false, ..short }), Held::Host);
+        for h in [None, Some(Held::Whole), Some(Held::Experts), Some(Held::File), Some(Held::Host)] { hold(h); assert_eq!(said(), h); }
+        hold(None);
     }
     fn all_row(m: &Qwen4Exp, ids: &[u32]) -> Vec<f32> { host(&m.forward_last(ids, &mut Cache::new(&m.cfg))) }
 }

@@ -3,11 +3,14 @@
 
     scripts/fit_check.py <ferric-serve binary> <model.gguf> [N ...] [--short] [--tokens 48] [--times 1] [--at-once K] [--picture] [--arg X ...]
 
-One server at a time: first `--file-weights on` (no bound), then `--fit-gb N` for each N. Each is asked
+One server at a time: first with no bound (on macOS `--file-weights on`, elsewhere as it is), then `--fit-gb N` for each N. Each is asked
 two things at temperature 0: a short prompt and one of about 500 tokens. Printed for each:
 
   charged     the most the system ever charged the process (macOS lifetime peak of phys_footprint, the
-              figure Activity Monitor shows as Memory), when it was ready and after each answer
+              figure Activity Monitor shows as Memory), when it was ready and after each answer.
+              On Linux: its own memory and its device buffers, looked at from here every 20 ms: /proc/<pid>/status (RssAnon,
+              RssShmem, VmSwap) and the driver's word for the buffers, /proc/<pid>/fdinfo (AMD) or nvidia-smi
+              (twice a second). What is held is in it there.
   with held   the most that and the weights held as device buffers ever came to together, as the server
               itself counts it (/metrics, ferric_memory_peak_bytes). Weights read from the file are not charged to a
               process, so this is the larger and the stricter figure; N bounds this one.
@@ -21,7 +24,7 @@ drive again: a machine with no room for more than N. --arg passes an argument on
 
 Exit 0 when every text is the unbounded one, none is empty, and every peak is within N. Run it under gpu-lock.
 """
-import base64, ctypes, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, ctypes, glob, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 
 P2 = ("Water is made of two hydrogen atoms and one oxygen atom. When it freezes it expands, which is why ice floats. "
       "The boiling point at sea level is one hundred degrees Celsius, and it falls as you climb a mountain because")
@@ -31,9 +34,48 @@ AT_ONCE, PICTURE = 0, False
 PROMPTS = [("short", "The capital of France is"), ("long", P3)]
 GB = 1 << 30
 
+def fields(path):
+    with open(path) as f: return dict((k.strip(), v.split()) for k, _, v in (l.partition(":") for l in f))
+class Watch(threading.Thread):
+    """What a process of ours takes on Linux, looked at until it ends: `now`, and the most it was."""
+    DRM = ("drm-memory-vram", "drm-memory-gtt", "drm-memory-cpu")
+    def __init__(self, pid):
+        super().__init__(daemon=True)
+        self.pid, self.now, self.peak, self.asked, self.smi = pid, 0, 0, 0.0, 0
+        self.start()
+    def device(self):
+        seen, total = set(), None
+        for f in glob.glob(f"/proc/{self.pid}/fdinfo/*"):
+            try: d = fields(f)
+            except OSError: continue
+            if "drm-client-id" not in d or self.DRM[0] not in d or d["drm-client-id"][0] in seen: continue
+            seen.add(d["drm-client-id"][0])
+            total = (total or 0) + 1024 * sum(int(d[k][0]) for k in self.DRM if k in d)
+        if total is not None: return total
+        if time.time() - self.asked > 0.5:
+            try: out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+            except OSError: return 0
+            self.smi = sum(int(v) << 20 for p, _, v in (l.partition(",") for l in out.splitlines()) if p.strip() == str(self.pid) and v.strip().isdigit())
+            self.asked = time.time()
+        return self.smi
+    def look(self):
+        s = fields(f"/proc/{self.pid}/status")
+        self.now = 1024 * sum(int(s[k][0]) for k in ("RssAnon", "RssShmem", "VmSwap")) + self.device()
+        self.peak = max(self.peak, self.now)
+    def run(self):
+        while True:
+            try: self.look()
+            except (OSError, KeyError): return
+            time.sleep(0.02)
+WATCHED = {}
+
 libc = ctypes.CDLL(None, use_errno=True)
 def rusage(pid):
-    """(phys_footprint now, its lifetime peak, bytes read from storage) of a process of ours; macOS."""
+    """(charged now, the most it was, bytes read from storage) of a process of ours; macOS keeps the first two itself."""
+    if sys.platform == "linux":
+        w = WATCHED[pid]
+        w.look()
+        return w.now, w.peak, int(fields(f"/proc/{pid}/io")["read_bytes"][0])
     buf = (ctypes.c_uint64 * 64)()
     if libc.proc_pid_rusage(pid, 4, buf) != 0: raise OSError(ctypes.get_errno(), "proc_pid_rusage")
     v = buf[2:]  # past the 16-byte uuid
@@ -96,6 +138,7 @@ def look(port, n):
 def run(binary, model, label, extra, n, env):
     port, log = free_port(), tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
     p = subprocess.Popen([binary, model, "--name", "m", "--port", str(port)] + extra, stdout=log, stderr=log, env={**os.environ, **env})
+    if sys.platform == "linux": WATCHED[p.pid] = Watch(p.pid)
     try:
         t0 = time.time()
         while True:
@@ -112,8 +155,8 @@ def run(binary, model, label, extra, n, env):
         ready = time.time() - t0
         now, peak, read = rusage(p.pid)
         out = {"texts": [], "peak": 0, "held": 0}
-        log.seek(0); said = [l for l in log.read().splitlines() if "holding at most" in l]
-        print(f"{label}: ready in {ready:.1f} s; charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + (f"\n    {said[0]}" if said else ""))
+        log.seek(0); said = [l for l in log.read().splitlines() if "holding at most" in l or l.startswith("qwen4exp:")]
+        print(f"{label}: ready in {ready:.1f} s; charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + "".join(f"\n    {l}" for l in said))
         for name, prompt in PROMPTS:
             text, first, rate, usage = ask(port, prompt, n)
             now, peak, read2 = rusage(p.pid)
@@ -122,6 +165,8 @@ def run(binary, model, label, extra, n, env):
                   f"charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + (f", with held {both/GB:.2f} (weights held now {held/GB:.2f})" if both else "") + f"; read {(read2-read)/GB:.2f} GB")
             read = read2
             out["texts"].append(text)
+            if not text:
+                log.seek(0); print("      no text; the server's last words: " + " | ".join(log.read().strip().splitlines()[-3:])[-900:])
         def more(what, f):
             t = time.time()
             out["texts"] += f()
@@ -162,7 +207,7 @@ def main():
     if len(pos) < 2: raise SystemExit(__doc__)
     binary, model, ns = pos[0], pos[1], [float(x) for x in pos[2:]]
     print(f"{os.path.basename(model)}, {os.path.getsize(model)/GB:.2f} GB")
-    base = run(binary, model, "no bound", ["--file-weights", "on"] + extra, n, {})
+    base = run(binary, model, "no bound", (["--file-weights", "on"] if sys.platform == "darwin" else []) + extra, n, {})
     if base is None: return 2
     for t in base["texts"]: print(f"    says: {t[:160]!r}")
     bad = 0
