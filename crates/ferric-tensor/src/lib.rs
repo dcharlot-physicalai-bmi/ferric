@@ -30,6 +30,8 @@ pub mod dtype; // f16/bf16 half-precision storage + on-device dequant
 pub mod bound; // keeping weights held, sequence state and working memory within N bytes
 #[cfg(not(target_arch = "wasm32"))]
 pub mod filew; // file-backed weights: the model file's pages are the device buffer, no copies
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mlxq; // matrices as MLX writes them to safetensors (8-bit affine, BF16), read from the file's own bytes
 pub mod survey; // what a loader will hold, found by running it on nothing
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)

@@ -72,6 +72,7 @@ mod batchapi;
 pub mod fit;
 mod local;
 mod folder;
+mod speech;
 pub use local::LocalModel;
 pub mod template;
 mod specgate;
@@ -118,6 +119,8 @@ impl Model {
             R::Parakeet => Err("a speech recogniser: it takes a WAVEFORM and returns text, and has \
                                 no KV cache, no LM head and no token input. Use the parakeet \
                                 examples; it cannot serve chat or completions"),
+            R::CohereAsr => Err("a speech recogniser: it takes a waveform and returns text. Start the \
+                                 server on its folder; it answers /v1/audio/transcriptions, not chat"),
         }
     }
 
@@ -143,7 +146,7 @@ impl Model {
             R::Inkling2 => Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(ctx, g)?, ctx.clone()),
             // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
             R::Qwen4 => Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load_with(ctx, g, q4_draft_k().is_some())?),
-            R::Cosmos | R::Parakeet | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
+            R::Cosmos | R::Parakeet | R::CohereAsr | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
         })
     }
 
@@ -2657,6 +2660,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, Vec<
             headers.push((k, v));
         }
     }
+    // curl asks before it sends more than a megabyte, and waits a second for an answer.
+    if headers.iter().any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue")) { stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?; }
     let mut body = vec![0u8; content_length];
     if content_length > 0 { reader.read_exact(&mut body).ok()?; }
     Some((method, path, body, headers))
@@ -3121,7 +3126,8 @@ mod batching_support {
                 assert!(matches!(a.runtime, ferric_llama::arch::Runtime::Bert
                                           | ferric_llama::arch::Runtime::ModernBert
                                           | ferric_llama::arch::Runtime::Cosmos
-                                          | ferric_llama::arch::Runtime::Parakeet),
+                                          | ferric_llama::arch::Runtime::Parakeet
+                                          | ferric_llama::arch::Runtime::CohereAsr),
                         "{} is Status::Verified but this server refuses it: {why}", a.name);
             }
         }
@@ -3143,7 +3149,7 @@ mod batching_support {
         let mut expect: Vec<&str> = REGISTRY.iter()
             .filter(|a| a.status.runnable()
                         && matches!(a.runtime, Runtime::Bert | Runtime::ModernBert
-                                               | Runtime::Cosmos | Runtime::Parakeet))
+                                               | Runtime::Cosmos | Runtime::Parakeet | Runtime::CohereAsr))
             .map(|a| a.name).collect();
         refused.sort(); expect.sort();
         assert_eq!(refused, expect,
