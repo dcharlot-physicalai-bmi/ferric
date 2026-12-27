@@ -256,6 +256,7 @@ pub struct Kernels {
     pub pick: Kernel,
     pub situ_nvfp4: Kernel,
     pub situ_q5k: Kernel,
+    pub situ_q8: Kernel,
     pub down_nvfp4: Kernel,
     pub down_q8: Kernel,
     /// The same experts for many rows at once: rows gathered by expert, a weight read once for 8 of them.
@@ -361,7 +362,7 @@ impl Kernels {
             ("ink2.pick", pick), ("ink2.group", format!("{h}{}", GROUP_WGSL.replace("__NEN__", &c.n_expert.to_string()))),
             ("ink2.situ_grouped", tiled(SITU_TILED_WGSL, c.d / 64, SITU_LANES)), ("ink2.down_grouped", tiled(DOWN_TILED_WGSL, c.ff / 64, DOWN_LANES)),
             ("ink2.sum", format!("{h}{SUM_WGSL}")),
-            ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
+            ("ink2.situ_nvfp4", situ(&nvfp4)), ("ink2.situ_q5k", situ(&q5k)), ("ink2.situ_q8", situ(&q8)), ("ink2.down_nvfp4", down(&nvfp4)), ("ink2.down_q8", down(&q8)),
             ("ink2.cap", format!("{ACCURATE_WGSL}{CAP_WGSL}").replace("__CAP__", &f(c.softcap)).replace("__INV__", &f(1.0 / c.softcap))),
         ]
     }
@@ -378,7 +379,7 @@ impl Kernels {
             mix: k("ink2.mix"), msg: k("ink2.msg"), fin: k("ink2.fin"), fout: k("ink2.fout"),
             ctrl_low: k("ink2.ctrl_low"), ctrl_mix: k("ink2.ctrl_mix"), norm: k("ink2.norm"), dense: k("ink2.dense"),
             kv: [k("ink2.kv_w"), k("ink2.kv_f")], att: [k("ink2.att_w"), k("ink2.att_f")], att_join: [k("ink2.join_w"), k("ink2.join_f")], pick: k("ink2.pick"),
-            situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"),
+            situ_nvfp4: k("ink2.situ_nvfp4"), situ_q5k: k("ink2.situ_q5k"), situ_q8: k("ink2.situ_q8"),
             down_nvfp4: k("ink2.down_nvfp4"), down_q8: k("ink2.down_q8"),
             group: k("ink2.group"), situ_grouped: k("ink2.situ_grouped"), down_grouped: k("ink2.down_grouped"), sum: k("ink2.sum"),
             q8: Default::default(), k_cap: k("ink2.cap"),
@@ -430,7 +431,7 @@ impl Kernels {
         let (form, a, b) = match w {
             SlabRef::Nvfp4(w) => (SlabKernel::SituNvfp4, &w.codes, &w.aux),
             SlabRef::Q5K(w) => (SlabKernel::SituQ5K, &w.codes, &w.aux),
-            SlabRef::Q8(_) => unreachable!("no gate|up kernel for Q8_0 slabs"),
+            SlabRef::Q8(w) => (SlabKernel::SituQ8, &w.codes, &w.scales),
         };
         Slab { bg: self.slab(form).bind(ctx, &[x, a, b, out, selw, scale]), form }
     }
@@ -445,7 +446,7 @@ impl Kernels {
     }
     fn slab(&self, form: SlabKernel) -> &Kernel {
         match form {
-            SlabKernel::SituNvfp4 => &self.situ_nvfp4, SlabKernel::SituQ5K => &self.situ_q5k,
+            SlabKernel::SituNvfp4 => &self.situ_nvfp4, SlabKernel::SituQ5K => &self.situ_q5k, SlabKernel::SituQ8 => &self.situ_q8,
             SlabKernel::DownNvfp4 => &self.down_nvfp4, SlabKernel::DownQ8 => &self.down_q8,
         }
     }
@@ -455,6 +456,7 @@ impl Kernels {
         let g = match s.form {
             SlabKernel::SituNvfp4 => (c.ff.div_ceil(64 / split(c.d / 64, SITU_LANES)), c.n_used, t),
             SlabKernel::SituQ5K => (c.ff.div_ceil(64 / split(c.d / 256, SITU_LANES)), c.n_used, t),
+            SlabKernel::SituQ8 => (c.ff.div_ceil(64 / split(c.d / 32, SITU_LANES)), c.n_used, t),
             SlabKernel::DownNvfp4 | SlabKernel::DownQ8 => (c.d, t, 1),
         };
         self.slab(s.form).go(ctx, &s.bg, g);
@@ -466,7 +468,7 @@ impl Kernels {
 pub enum SlabRef<'a> { Nvfp4(&'a Nvfp4Weights), Q5K(&'a Q5_KWeights), Q8(&'a Q8_0Weights) }
 
 #[derive(Clone, Copy)]
-enum SlabKernel { SituNvfp4, SituQ5K, DownNvfp4, DownQ8 }
+enum SlabKernel { SituNvfp4, SituQ5K, SituQ8, DownNvfp4, DownQ8 }
 /// A bound expert slab.
 pub struct Slab { form: SlabKernel, bg: BindGroup }
 
@@ -513,12 +515,12 @@ fn row_dot_in_file(form: u32, w: &str, at: &str, i: usize) -> String {
 }
 
 /// The forms a layer's experts may have in the file: ggml types of gate|up and down.
-pub const FILE_FORMS: [(u32, u32); 2] = [(40, 40), (13, 8)];
+pub const FILE_FORMS: [(u32, u32); 3] = [(40, 40), (13, 8), (8, 8)];
 
 /// The kernels for experts in the file. `row`: a row's K experts in one dispatch, as the slab kernels run
 /// them, each expert's span a binding; one pair for each of [`FILE_FORMS`] in use. `tiled`: one NVFP4 expert
 /// over tiles of its rows ([`GROUP_WGSL`]).
-pub struct FileKernels { row: [Option<(Kernel, Kernel)>; 2], tiled: Option<(Kernel, Kernel)> }
+pub struct FileKernels { row: [Option<(Kernel, Kernel)>; FILE_FORMS.len()], tiled: Option<(Kernel, Kernel)> }
 
 /// An expert's two spans, gate|up and down: the buffer, and the byte it starts at.
 pub type ExpertSpans = [(std::sync::Arc<Buffer>, u32); 2];
@@ -526,7 +528,7 @@ pub type ExpertSpans = [(std::sync::Arc<Buffer>, u32); 2];
 impl FileKernels {
     /// Lanes a gate|up and a down row are split over: the slab kernels' choice, which decides the order of a sum.
     fn parts(c: &Dims, form: usize) -> (usize, usize) {
-        let (up, down) = [(64, 64), (256, 32)][form];
+        let (up, down) = [(64, 64), (256, 32), (32, 32)][form];
         (split(c.d / up, SITU_LANES), split(c.ff / down, DOWN_LANES).min(256 / c.n_used))
     }
     fn header(c: &Dims) -> String { format!("{}{NVFP4_VEC}", Kernels::header(c)) }
@@ -555,7 +557,7 @@ impl FileKernels {
         let down = swap(&s, "wg.y", "F[2].x").replace("__XTYPE__", "vec4<f32>").replace("__ROWDOT__", &dots(down_ty, 4))
             .replace("__LANES__", &(down_parts * c.n_used).to_string());
         let h = Self::header(c);
-        let labels = [["ink2.situ_file_nvfp4", "ink2.down_file_nvfp4"], ["ink2.situ_file_q5k", "ink2.down_file_q8"]][form];
+        let labels = [["ink2.situ_file_nvfp4", "ink2.down_file_nvfp4"], ["ink2.situ_file_q5k", "ink2.down_file_q8"], ["ink2.situ_file_q8", "ink2.down_file_q8"]][form];
         [(labels[0], Self::finish(c, &format!("{h}{situ}"), situ_parts)), (labels[1], Self::finish(c, &format!("{h}{down}"), down_parts))]
     }
     /// One NVFP4 expert: `F` is its span's first word and its first tile.
@@ -575,9 +577,9 @@ impl FileKernels {
     pub fn runs_on(ctx: &Context, n_used: usize) -> bool { n_used <= 8 && ctx.device.limits().max_storage_buffers_per_shader_stage as usize >= n_used + 4 }
 
     /// `forms`: which of [`FILE_FORMS`] the model's layers have.
-    pub fn new(ctx: &Context, c: &Dims, forms: [bool; 2]) -> FileKernels {
+    pub fn new(ctx: &Context, c: &Dims, forms: [bool; FILE_FORMS.len()]) -> FileKernels {
         let pair = |s: [(&'static str, String); 2]| (Kernel::new(ctx, s[0].0, &s[0].1), Kernel::new(ctx, s[1].0, &s[1].1));
-        FileKernels { row: [0, 1].map(|i| forms[i].then(|| pair(Self::row_sources(c, i)))), tiled: forms[0].then(|| pair(Self::tiled_sources(c))) }
+        FileKernels { row: std::array::from_fn(|i| forms[i].then(|| pair(Self::row_sources(c, i)))), tiled: forms[0].then(|| pair(Self::tiled_sources(c))) }
     }
 
     /// Row `row` through its K experts, given in the order of its slots: what the two slab kernels do for that row.
