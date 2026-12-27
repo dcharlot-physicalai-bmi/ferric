@@ -34,6 +34,7 @@ pub mod survey; // what a loader will hold, found by running it on nothing
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
+mod four; // convolution, matrix product and attention of picture networks, four numbers at a time
 pub mod nn; // transformer blocks expressed on the general runtime
 pub mod optim; // optimizers (Adam)
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
@@ -1086,8 +1087,10 @@ impl Tensor {
                 }
             }
         }
+        if let Some(y) = x.conv2d_by_four(&wc, None, stride, pad, (ho, wo)) { return y; }
         let out = empty(&self.ctx, n * ho * wo * o);
         let (grid, rs) = groups2d(n * ho * wo * o);
+        work(n * ho * wo * o * kh * kw * c);
         run(&self.ctx, CONV2D_WGSL, "conv2d",
             &[&x.buf, &wc.buf, &out,
               &u32buf(&self.ctx, &[n as u32, h as u32, wd as u32, c as u32, kh as u32, kw as u32,
@@ -4417,6 +4420,9 @@ mod conv_tests {
         check(2, 9, 7, 3, 3, 3, 5, (2, 2), (1, 1)); // strided + batch + rectangular
         check(1, 6, 6, 2, 5, 3, 4, (1, 1), (2, 1)); // asymmetric kernel + pads
         check(2, 16, 16, 8, 3, 3, 16, (1, 1), (1, 1)); // a real CNN-ish layer
+        check(2, 9, 7, 8, 3, 3, 4, (2, 2), (1, 1)); // strided, by four
+        check(1, 6, 5, 4, 5, 3, 12, (1, 2), (2, 1)); // asymmetric, by four
+        check(1, 3, 2, 4, 4, 4, 4, (1, 1), (2, 3)); // a kernel wider than the picture
     }
 }
 

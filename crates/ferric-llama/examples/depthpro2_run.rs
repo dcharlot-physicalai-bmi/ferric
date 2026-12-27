@@ -2,7 +2,7 @@
 //!
 //! `depthpro2_run <folder> <out-prefix> <a.ppm> [b.ppm ...] [--taps] [--each]`: the pictures as one clip, or with
 //! `--each` one by one. Writes `<out-prefix>.<i>.f32` (values row by row) and, with `--taps`, `<out-prefix>.tap<k>.f32`
-//! for the first picture. Prints the size and the times.
+//! for the first picture. Prints the size and the times. `FERRIC_GPUPROF=1`: also where the device's time goes.
 use ferric_llama::depthpro2::DepthPro2;
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,6 +36,12 @@ async fn run() {
             all = m.infer(&pics.iter().collect::<Vec<_>>()).await.expect("infer");
         }
         println!("run {turn}: {} pictures of {}x{} in {:.0} ms", pics.len(), pics[0].w, pics[0].h, t.elapsed().as_secs_f64() * 1e3);
+    }
+    if ferric_tensor::gpu_prof_start(&ctx) {
+        m.infer(&pics.iter().collect::<Vec<_>>()).await.expect("infer");
+        let by = ferric_tensor::gpu_prof_take();
+        println!("on the device: {:.0} ms", by.iter().map(|k| k.2).sum::<f64>());
+        for (kernel, n, ms) in by.iter().take(16) { println!("  {ms:8.1} ms  {n:5} x {kernel}"); }
     }
     for (i, v) in all.iter().enumerate() { write(&format!("{out}.{i}.f32"), v); }
 }

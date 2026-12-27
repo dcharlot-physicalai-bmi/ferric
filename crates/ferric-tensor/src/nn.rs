@@ -308,6 +308,26 @@ pub fn bidirectional_attention(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usiz
     probs.matmul(&vh).permute(&[1, 0, 2]).reshape(&[t, d])
 }
 
+/// Every query looks at every key, `q` `[Tq, heads * dh]`, `k` and `v` `[Tk, heads * dh]`: [`full_attention_kv`] in one
+/// kernel, without a table of all scores, for as many as a large picture has.
+///
+/// A head that kernel cannot cut up is done by the general operations, with the queries in groups, so that no table of
+/// scores is larger than half a GiB: past 4 GiB a device does not bind it, and one long dispatch trips a display driver's
+/// watchdog. Every query is computed on its own, so the grouping does not change a bit.
+pub fn look_at_all(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> Tensor {
+    q.look_at_all(k, v, heads).unwrap_or_else(|| in_groups(q, k, v, heads, 1 << 27))
+}
+pub(crate) fn in_groups(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize, most_scores: usize) -> Tensor {
+    let t = q.shape[0];
+    let group = (most_scores / (heads * k.shape[0])).max(1);
+    let mut parts: Vec<Tensor> = (0..t).step_by(group)
+        .map(|i| full_attention_kv(&q.narrow(0, i, group.min(t - i)).contiguous(), k, v, heads, heads)).collect();
+    while parts.len() > 1 {
+        parts = parts.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
+    }
+    parts.remove(0)
+}
+
 /// Rectangular full (non-causal) attention: `Tq` queries over `Tk` keys/values, no mask — the
 /// diffusion-tower stream of Cosmos's dual-stream joint attention (Q_DM over [K_AR; K_DM]).
 pub fn full_attention_kv(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize) -> Tensor {

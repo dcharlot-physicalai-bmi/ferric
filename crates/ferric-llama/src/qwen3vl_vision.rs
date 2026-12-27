@@ -67,7 +67,7 @@ struct Block {
 enum Lin { Plain(Tensor), Rows(FloatMat) }
 trait Through { fn through(&self, w: &Lin, pipes: &Pipes) -> Tensor; }
 impl Through for Tensor {
-    fn through(&self, w: &Lin, pipes: &Pipes) -> Tensor { match w { Lin::Plain(w) => self.matmul(w), Lin::Rows(w) => w.mul(pipes, self) } }
+    fn through(&self, w: &Lin, pipes: &Pipes) -> Tensor { match w { Lin::Plain(w) => self.matmul_and_bias(w, None), Lin::Rows(w) => w.mul(pipes, self) } }
 }
 
 /// A merger: LayerNorm, then two linears with an exact-erf GELU between.
@@ -289,28 +289,6 @@ impl VisionTower {
     }
 }
 
-/// Scores per buffer in [`full_attention`]: half a GiB of f32.
-pub(crate) const MAX_SCORES: usize = 1 << 27;
-
-/// Full attention, `[T, heads*dh]`, with the queries taken in groups so that no buffer of scores is
-/// larger than half a GiB: a picture of 2,048 tokens is 8,192 patches, whose scores in one piece
-/// would be 4 GiB, past what a device binds, and one dispatch long enough to trip a display driver's
-/// watchdog. Every query row is computed on its own, so the grouping does not change the result.
-pub(crate) fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize, max_scores: usize) -> Tensor {
-    let t = q.shape[0];
-    let group = (max_scores / (heads * t)).max(1);
-    if t <= group { return ferric_tensor::nn::bidirectional_attention(q, k, v, heads, heads); }
-    let mut parts: Vec<Tensor> = (0..t).step_by(group).map(|i| {
-        let qi = q.narrow(0, i, group.min(t - i)).contiguous();
-        ferric_tensor::nn::full_attention_kv(&qi, k, v, heads, heads)
-    }).collect();
-    while parts.len() > 1 {
-        parts = parts.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
-    }
-    parts.remove(0)
-}
-
-
 /// `(row, col)` of token `i` in the spatial-merge sweep, for a `gh x gw` patch grid at merge `m`.
 ///
 /// ⛔ This sweep is load-bearing THREE times over and every way of getting it wrong is silent.
@@ -431,14 +409,13 @@ impl VisionTower {
             let k = k.rope_mrope(heads, dh, 10_000.0, &pos, sections, MropeMode::Vision);
             // ⚠ FULL attention on every layer. Qwen2.5-VL is the one with a windowed pattern;
             // this tower reads no window config and passes no mask.
-            let att = full_attention(&q, &k, &v, heads, MAX_SCORES);
+            let att = ferric_tensor::nn::look_at_all(&q, &k, &v, heads);
             let x = x.add(&att.through(&b.proj_w, &self.pipes).add(&b.proj_b));
             let h2 = x.layernorm(&b.ln2_w, &b.ln2_b, c.eps);
             // tanh GELU here; the mergers use the exact erf one.
             x.add(&h2.through(&b.fc1_w, &self.pipes).add(&b.fc1_b).gelu_tanh().through(&b.fc2_w, &self.pipes).add(&b.fc2_b))
             };
-            // One submission a block, unless the picture is so large that its scores should not all be held at once.
-            x = if n <= 2048 { ferric_tensor::batch(&self.ctx, || block(&x)) } else { block(&x) };
+            x = ferric_tensor::batch(&self.ctx, || block(&x));
 
             if let Some(k) = c.deepstack.iter().position(|&d| d == il) {
                 deep_out.push(self.merge_and_project(&x, &self.deep[k], n, m2));
@@ -515,20 +492,6 @@ mod sweep_tests {
         assert_ne!(block_order(2, 4, 4), (0..16u32).collect::<Vec<_>>());
         // merge 1 IS raster order; that is the degenerate case the others must not be confused with.
         assert_eq!(block_order(1, 3, 5), (0..15u32).collect::<Vec<_>>());
-    }
-
-    /// Queries in groups or all at once: the same rows, to the bit.
-    #[test]
-    fn grouping_the_queries_does_not_change_attention() {
-        let Ok(ctx) = pollster::block_on(Context::new()) else { eprintln!("no GPU context — skipping"); return };
-        let ctx = Arc::new(ctx);
-        let (t, heads, dh) = (37usize, 4usize, 8usize);
-        let x = |k: f32| Tensor::from_vec(&ctx, &(0..t * heads * dh).map(|i| ((i as f32) * k).sin()).collect::<Vec<_>>(), &[t, heads * dh]);
-        let (q, k, v) = (x(0.37), x(0.91), x(1.7));
-        let run = |max: usize| pollster::block_on(full_attention(&q, &k, &v, heads, max).to_vec());
-        let whole = run(MAX_SCORES);
-        assert!(whole.iter().any(|x| *x != 0.0));
-        for rows in [1usize, 5, 36] { assert_eq!(run(rows * heads * t), whole, "{rows} rows at a time"); }
     }
 
     #[test]

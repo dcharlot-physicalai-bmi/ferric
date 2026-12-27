@@ -309,20 +309,12 @@ impl VisionTower {
         for (il, b) in self.blocks.iter().enumerate() {
             let h = x.layernorm(&b.ln1.0, &b.ln1.1, c.eps);
             let (q, k, v) = (rope(&lin(&h, &b.q)), rope(&lin(&h, &b.k)), lin(&h, &b.v));
-            // All rows see all rows. The queries go in slices because the score matrix of a full
-            // 4096-patch picture is 1 GB per block in one piece.
-            let mut att: Option<Tensor> = None;
-            let mut at = 0;
-            while at < n + 1 {
-                let len = 1024.min(n + 1 - at);
-                let part = nn::full_attention_kv(&q.narrow(0, at, len).contiguous(), &k, &v, c.n_head, c.n_head);
-                att = Some(match att { None => part, Some(p) => p.cat(&part, 0) });
-                at += len;
-            }
-            x = x.add(&lin(&att.unwrap(), &b.o).mul(&b.ls1));
+            // All rows see all rows.
+            let att = nn::look_at_all(&q, &k, &v, c.n_head);
+            x = x.add(&lin(&att, &b.o).mul(&b.ls1));
             let h = x.layernorm(&b.ln2.0, &b.ln2.1, c.eps);
             x = x.add(&lin(&lin(&h, &b.up).gelu(), &b.down).mul(&b.ls2));
-            // Lets the device free a block's score matrices before the next one asks for its own.
+            // Lets the device free what a block worked with before the next one asks for its own.
             if n > 2048 { self.ctx.flush(); }
             tap(&format!("layer_out-{il}"), &x);
         }

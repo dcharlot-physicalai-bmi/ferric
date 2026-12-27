@@ -40,8 +40,7 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 struct Lin { w: Tensor, b: Option<Tensor> }
 impl Lin {
     fn of(&self, x: &Tensor) -> Tensor {
-        let y = x.matmul(&self.w);
-        match &self.b { Some(b) => y.add(b), None => y }
+        x.matmul_and_bias(&self.w, self.b.as_ref())
     }
 }
 
@@ -50,21 +49,19 @@ struct Conv { w: Tensor, b: Option<Tensor>, stride: usize, pad: usize }
 impl Conv {
     fn of(&self, x: &Tensor) -> Tensor {
         let (h, w, c) = (x.shape[0], x.shape[1], x.shape[2]);
-        let y = x.reshape(&[1, h, w, c]).conv2d(&self.w, (self.stride, self.stride), (self.pad, self.pad));
-        let y = y.reshape(&[y.shape[1], y.shape[2], y.shape[3]]);
-        match &self.b { Some(b) => y.add(b), None => y }
+        let y = x.reshape(&[1, h, w, c]).conv2d_and_bias(&self.w, self.b.as_ref(), (self.stride, self.stride), (self.pad, self.pad));
+        y.reshape(&[y.shape[1], y.shape[2], y.shape[3]])
     }
 }
 
-/// A transposed convolution with its stride equal to its kernel: `w` is `[in, k * k * out]`.
+/// A transposed convolution with its stride equal to its kernel: `w` is `[in, k * k * out]`, and `b` its bias for each.
 struct Spread { w: Tensor, b: Option<Tensor>, k: usize }
 impl Spread {
     fn of(&self, x: &Tensor) -> Tensor {
         let (h, w, c, k) = (x.shape[0], x.shape[1], x.shape[2], self.k);
         let out = self.w.shape[1] / (k * k);
-        let y = x.reshape(&[h * w, c]).matmul(&self.w);
-        let y = y.reshape(&[h, w, k, k, out]).permute(&[0, 2, 1, 3, 4]).reshape(&[h * k, w * k, out]);
-        match &self.b { Some(b) => y.add(b), None => y }
+        let y = x.reshape(&[h * w, c]).matmul_and_bias(&self.w, self.b.as_ref());
+        y.reshape(&[h, w, k, k, out]).permute(&[0, 2, 1, 3, 4]).reshape(&[h * k, w * k, out])
     }
 }
 
@@ -131,7 +128,8 @@ impl Reader<'_> {
     fn spread(&self, at: &str, n: usize, k: usize, bias: bool) -> Result<Spread, String> {
         let w = self.host(&format!("{at}.weight"), &[n, n, k, k])?;
         let w = Tensor::from_vec(self.ctx, &w, &[n, n, k, k]).permute(&[0, 2, 3, 1]).reshape(&[n, k * k * n]);
-        Ok(Spread { w, b: bias.then(|| self.vec1(&format!("{at}.bias"), n)).transpose()?, k })
+        let b = bias.then(|| self.host(&format!("{at}.bias"), &[n])).transpose()?;
+        Ok(Spread { w, b: b.map(|b| Tensor::from_vec(self.ctx, &b.repeat(k * k), &[k * k * n])), k })
     }
     fn residual(&self, at: &str, n: usize) -> Result<Residual, String> {
         Ok(Residual {
@@ -247,7 +245,7 @@ impl DepthPro2 {
         let all = b.qkv.of(&norm(x, &b.ln1));
         let part = |i: usize| all.narrow(1, i * d, d);
         let (q, k) = (part(0).rope_with_table(cos, sin, h, 64, false), part(1).rope_with_table(cos, sin, h, 64, false));
-        let seen = crate::qwen3vl_vision::full_attention(&q, &k, &part(2).contiguous(), h, crate::qwen3vl_vision::MAX_SCORES);
+        let seen = ferric_tensor::nn::look_at_all(&q, &k, &part(2).contiguous(), h);
         let x = x.add(&b.proj.of(&seen).mul(&b.g1));
         x.add(&b.fc2.of(&b.fc1.of(&norm(&x, &b.ln2)).gelu()).mul(&b.g2))
     }
@@ -261,20 +259,22 @@ impl DepthPro2 {
         let mut x: Vec<Tensor> = frames.iter().map(|f| self.prefix.cat(&self.patch.of(f), 0)).collect();
         let mut taps = vec![Vec::new(); many];
         for (i, b) in self.blocks.iter().enumerate() {
-            if self.across.contains(&i) {
-                let first = |t: &Tensor| t.narrow(0, 0, PREFIX);
-                let mean = x[1..].iter().fold(first(&x[0]).contiguous(), |sum, t| sum.add(&first(t)));
-                let mean = mean.mul(&mean.scalar(1.0 / many as f32));
-                let all = x.iter().fold(mean, |all, t| all.cat(&t.narrow(0, PREFIX, n), 0));
-                let out = self.block(b, &all, &together);
-                x = x.iter().enumerate().map(|(f, t)| first(t).cat(&out.narrow(0, PREFIX + f * n, n), 0)).collect();
-            } else {
-                x = x.iter().map(|t| self.block(b, t, &alone)).collect();
-            }
-            if self.taps.contains(&i) {
-                for (f, t) in x.iter().enumerate() { taps[f].push(t.narrow(0, PREFIX, n).contiguous()); }
-            }
-            self.ctx.flush();
+            ferric_tensor::batch(&self.ctx, || {
+                if self.across.contains(&i) {
+                    let first = |t: &Tensor| t.narrow(0, 0, PREFIX);
+                    let mean = x[1..].iter().fold(first(&x[0]).contiguous(), |sum, t| sum.add(&first(t)));
+                    let mean = mean.mul(&mean.scalar(1.0 / many as f32));
+                    let all = x.iter().fold(mean, |all, t| all.cat(&t.narrow(0, PREFIX, n), 0));
+                    let out = self.block(b, &all, &together);
+                    x = x.iter().enumerate().map(|(f, t)| first(t).cat(&out.narrow(0, PREFIX + f * n, n), 0)).collect();
+                } else {
+                    x = x.iter().map(|t| self.block(b, t, &alone)).collect();
+                }
+                if self.taps.contains(&i) {
+                    for (f, t) in x.iter().enumerate() { taps[f].push(t.narrow(0, PREFIX, n).contiguous()); }
+                }
+            });
+            self.let_go(many * n);
         }
         taps
     }
@@ -287,19 +287,26 @@ impl DepthPro2 {
             let x = match &self.grow[i] { Some(up) => up.of(&x), None => x };
             self.convs[i].of(&if i == 3 { self.shrink.of(&x) } else { x })
         };
-        let mut x = level(3);
+        let mut x = ferric_tensor::batch(&self.ctx, || level(3));
         for i in (0..4).rev() {
             let f = &self.fusions[i];
-            if let Some(skip) = &f.skip { x = x.add(&skip.of(&level(i))); }
-            x = f.up.of(&f.refine.of(&x));
-            let (h, w, c) = (x.shape[0], x.shape[1], x.shape[2]);
-            x = f.out.of(&x.reshape(&[h * w, c])).reshape(&[h, w, c]);
-            self.ctx.flush();
+            x = ferric_tensor::batch(&self.ctx, || {
+                if let Some(skip) = &f.skip { x = x.add(&skip.of(&level(i))); }
+                let x = f.up.of(&f.refine.of(&x));
+                let (h, w, c) = (x.shape[0], x.shape[1], x.shape[2]);
+                f.out.of(&x.reshape(&[h * w, c])).reshape(&[h, w, c])
+            });
+            self.let_go(gh * gw);
         }
-        let x = self.head.2.of(&self.head.1.of(&self.head.0.of(&x))).relu();
-        let (h, w) = (x.shape[0], x.shape[1]);
-        self.head.3.of(&x.reshape(&[h * w, 32])).relu().reshape(&[h, w, 1])
+        ferric_tensor::batch(&self.ctx, || {
+            let x = self.head.2.of(&self.head.1.of(&self.head.0.of(&x))).relu();
+            let (h, w) = (x.shape[0], x.shape[1]);
+            self.head.3.of(&x.reshape(&[h * w, 32])).relu().reshape(&[h, w, 1])
+        })
     }
+
+    /// Wait for the work so far where a picture is large, so that the memory of one step serves the next.
+    fn let_go(&self, patches: usize) { if patches > 4096 { self.ctx.flush(); } }
 
     /// Whether a picture of this size goes through: its widest layer, 32 numbers a pixel, has to fit one binding.
     pub fn takes(&self, w: usize, h: usize) -> Result<(), String> {
