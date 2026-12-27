@@ -213,6 +213,7 @@ impl Model {
     fn forward_cached_last(&self, tokens: &[u32], cache: &mut ModelCache) -> Tensor {
         let tokens = self.feed_ahead(tokens, cache);
         if let (Model::Dense(m), ModelCache::Dense(c)) = (self, &mut *cache) { return m.forward_cached_last(tokens, c); }
+        if let (Model::Hybrid(m), ModelCache::Hybrid(c)) = (self, &mut *cache) { return m.forward_cached_last(tokens, c, m.cfg.n_layer); }
         if let (Model::Inkling2(m, ctx), ModelCache::Inkling2(c)) = (self, &mut *cache) {
             // Heads only the last row, like the dense runtime: the head is a 200k-row matmul per row.
             let row = m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));

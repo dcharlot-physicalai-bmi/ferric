@@ -42,19 +42,21 @@ pub enum Fmt {
     Q6K,
     /// The file's own blocks.
     Q4K, Q5K, Iq4Xs,
+    /// The two buffers of `Q4_KWeights`, `Q5_KWeights` and `Q2_0Weights`.
+    Q4KSplit, Q5KSplit, Q2,
 }
 impl Fmt {
     /// Bindings of one matrix.
-    fn n_bufs(self) -> usize { if matches!(self, Fmt::Q8 | Fmt::Q6K) { 2 } else { 1 } }
+    fn n_bufs(self) -> usize { if matches!(self, Fmt::Q8 | Fmt::Q6K | Fmt::Q4KSplit | Fmt::Q5KSplit | Fmt::Q2) { 2 } else { 1 } }
     /// The format of file blocks read in place, by ggml type.
     pub fn of_file(ggml_type: u32) -> Option<Fmt> {
         match ggml_type { 0 => Some(Fmt::F32), 12 => Some(Fmt::Q4K), 13 => Some(Fmt::Q5K), 23 => Some(Fmt::Iq4Xs), 30 => Some(Fmt::Bf16), 1 => Some(Fmt::F16), _ => None }
     }
     /// Weights in a block.
     #[cfg(not(target_arch = "wasm32"))]
-    fn per(self) -> usize { if matches!(self, Fmt::Q4K | Fmt::Q5K | Fmt::Iq4Xs | Fmt::Q6K) { 256 } else { 32 } }
+    fn per(self) -> usize { match self { Fmt::Q4K | Fmt::Q4KSplit | Fmt::Q5K | Fmt::Q5KSplit | Fmt::Iq4Xs | Fmt::Q6K => 256, Fmt::Q2 => 128, _ => 32 } }
     pub fn label(self) -> &'static str {
-        match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs" }
+        match self { Fmt::F32 => "f32", Fmt::Bf16 => "bf16", Fmt::F16 => "f16", Fmt::Q8 => "q8", Fmt::Q6K => "q6k", Fmt::Q4K => "q4k", Fmt::Q5K => "q5k", Fmt::Iq4Xs => "iq4xs", Fmt::Q4KSplit => "q4k/2", Fmt::Q5KSplit => "q5k/2", Fmt::Q2 => "q2" }
     }
 }
 
@@ -88,13 +90,20 @@ impl Mat {
     /// The buffers of a packed matrix, shared, not copied. `None`: a format or a split these kernels do not read.
     pub fn of(m: &QMatrix) -> Option<Mat> {
         let [s] = m.shards.as_slice() else { return None };
-        let (fmt, bufs) = match s {
-            QShard::Q8_0(w) => (Fmt::Q8, vec![(*w.codes).clone(), (*w.scales).clone()]),
-            QShard::Q6_K(w) => (Fmt::Q6K, vec![(*w.codes).clone(), (*w.aux).clone()]),
-            QShard::Half(w) => (if w.bf16 { Fmt::Bf16 } else { Fmt::F16 }, vec![(*w.words).clone()]),
+        Mat::of_shard(s)
+    }
+    pub(super) fn of_shard(s: &QShard) -> Option<Mat> {
+        let (fmt, rows, cols, bufs) = match s {
+            QShard::Q8_0(w) => (Fmt::Q8, w.rows, w.cols, vec![&w.codes, &w.scales]),
+            QShard::Q6_K(w) => (Fmt::Q6K, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q4_K(w) => (Fmt::Q4KSplit, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q5_K(w) => (Fmt::Q5KSplit, w.rows, w.cols, vec![&w.codes, &w.aux]),
+            QShard::Q2_0(w) if !super::q2_0_transposed() => (Fmt::Q2, w.rows, w.cols, vec![&w.codes, &w.scales]),
+            QShard::Half(w) => (if w.bf16 { Fmt::Bf16 } else { Fmt::F16 }, w.rows, w.cols, vec![&w.words]),
+            QShard::Dense(w) => return w.mat.clone(),
             _ => return None,
         };
-        m.cols.is_multiple_of(32).then(|| Mat { fmt, rows: m.rows, cols: m.cols, bufs: bufs.into_iter().map(Part::whole).collect() })
+        cols.is_multiple_of(32).then(|| Mat { fmt, rows, cols, bufs: bufs.into_iter().map(|b| Part::whole((**b).clone())).collect() })
     }
     pub fn nbytes(&self) -> u64 { self.bufs.iter().map(|b| b.len).sum() }
 }
@@ -325,18 +334,29 @@ fn decoder(fmt: Fmt, name: &str, at: usize, nu: usize, base: &str) -> String {
                 let l = b * 12u + 4u * hf + 2u * (j & 1u); let h = b * 12u + 8u + 2u * hf; let n = vec4<u32>(4u * (j >> 1u)); let t = vec4<u32>(2u * j);\n\
                 let l0 = N_w[l] >> n; let l1 = N_w[l + 1u] >> n; let h0 = N_w[h] >> t; let h1 = N_w[h + 1u] >> t;\n\
                 return W8({}); }}\n", (0..8).map(|i| format!("N_x(l{0}.{1}, h{0}.{1}, s{0})", i / 4, ["x", "y", "z", "w"][i % 4])).collect::<Vec<_>>().join(", ")),
+        // 128 values of two bits, 0 1 2 for -1 0 1, and a scale.
+        Fmt::Q2 => "@group(0) @binding(A0) var<storage,read> N_w: array<vec2<u32>>;\n@group(0) @binding(A1) var<storage,read> N_s: array<u32>;\n\
+            fn N_x(w: u32, s: vec4<u32>, d: f32) -> vec4<f32> { return d * (vec4<f32>((vec4<u32>(w) >> s) & vec4<u32>(3u)) - 1.0); }\n\
+            fn N(o: u32, u: u32) -> W8 { let b = o * NU + u; let sw = unpack2x16float(N_s[b >> 3u]); let d = select(sw.y, sw.x, (b & 4u) == 0u); let p = N_w[b];\n\
+                let s0 = vec4<u32>(0u, 2u, 4u, 6u); let s1 = s0 + 8u; let s2 = s0 + 16u; let s3 = s0 + 24u;\n\
+                return W8(N_x(p.x, s0, d), N_x(p.x, s1, d), N_x(p.x, s2, d), N_x(p.x, s3, d), N_x(p.y, s0, d), N_x(p.y, s1, d), N_x(p.y, s2, d), N_x(p.y, s3, d)); }\n".to_string(),
         // A block's first vector is `d | dmin`, then 12 bytes of 6-bit scales and minimums.
-        Fmt::Q4K | Fmt::Q5K => {
-            let five = fmt == Fmt::Q5K;
+        Fmt::Q4K | Fmt::Q5K | Fmt::Q4KSplit | Fmt::Q5KSplit => {
+            let five = matches!(fmt, Fmt::Q5K | Fmt::Q5KSplit);
+            // Where a block's three parts lie, in vectors: in the file's order, or with the head apart and the fifth bits last.
+            let (step, head, low, high) = match fmt {
+                Fmt::Q4K => (9, "N_w[b]", 1, 0), Fmt::Q5K => (11, "N_w[b]", 3, 1),
+                Fmt::Q4KSplit => (8, "N_s[(o * NU + u) >> 3u]", 0, 0), _ => (10, "N_s[(o * NU + u) >> 3u]", 0, 8) };
+            let more = if fmt.n_bufs() == 2 { "@group(0) @binding(A1) var<storage,read> N_s: array<vec4<u32>>;\n" } else { "" };
             let one = |i: usize| format!("fma(ds, vec4<f32>(unpack4xU8(w{}.{})), dm)", i / 4, ["x", "y", "z", "w"][i % 4]);
-            let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + 1u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
+            let word = |i: usize| if five { format!("((N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)) | (((N_w[b + {high}u + {i}u] >> vec4<u32>(s)) & vec4<u32>(0x01010101u)) << vec4<u32>(4u))") }
                                   else { format!("(N_w[c + {i}u] >> n) & vec4<u32>(0x0f0f0f0fu)") };
-            format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n\
-                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {}u; let hd = N_w[b]; let dd = unpack2x16float(hd.x);\n\
+            format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec4<u32>>;\n{more}\
+                fn N(o: u32, u: u32) -> W8 {{ let s = u & 7u; let b = BASE + ((o * NU + u) >> 3u) * {step}u; let hd = {head}; let dd = unpack2x16float(hd.x);\n\
                     let j = 8u * (s & 3u); let p = hd.y >> j; let q = hd.z >> j; let r = hd.w >> j; var sc = p & 63u; var mn = q & 63u;\n\
                     if (s >= 4u) {{ sc = (r & 15u) | ((p >> 2u) & 48u); mn = ((r >> 4u) & 15u) | ((q >> 2u) & 48u); }}\n\
-                    let ds = vec4<f32>(dd.x * f32(sc)); let dm = vec4<f32>(-(dd.y * f32(mn))); let c = b + {}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
-                    let w0 = {}; let w1 = {};\n return W8({}); }}\n", if five { 11 } else { 9 }, if five { 3 } else { 1 }, word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
+                    let ds = vec4<f32>(dd.x * f32(sc)); let dm = vec4<f32>(-(dd.y * f32(mn))); let c = b + {low}u + 2u * (s >> 1u); let n = vec4<u32>(4u * (s & 1u));\n\
+                    let w0 = {}; let w1 = {};\n return W8({}); }}\n", word(0), word(1), (0..8).map(one).collect::<Vec<_>>().join(", "))
         }
         // Low nibbles are values 0..16 of a sub-block, high nibbles 16..32. See `IQ4_POLY` for the codebook.
         Fmt::Iq4Xs => format!("@group(0) @binding(A0) var<storage,read> N_w: array<vec2<u32>>;\n{}\
@@ -365,11 +385,18 @@ pub enum Form { Few, Many }
 
 /// Lanes that share one thread's work when there are many rows: a run each ([`many`]), or one for a row too short to share.
 fn many_lanes(c: Cut, share: bool) -> usize { if share && c.lanes > 8 { c.runs } else { 1 } }
-/// How a weight row of `units` runs of 32 is summed: `lanes` shares of consecutive units, each summed first to last; the
+/// How a weight row of `units` runs of 32 is summed: `lanes` shares of units ([`Cut::unit`]), each summed first to last; the
 /// shares of each of `runs` runs added in order; the runs added in order. Fixed by the matrix's shape, never by the row
 /// count, so few rows (a share a lane) and many rows (one thread for all of it) give the same bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cut { pub lanes: usize, pub runs: usize }
+impl Cut {
+    /// WGSL for unit `i` of the `k` in share `l`: consecutive ones, or in long shares every `lanes`-th, so that the lanes of
+    /// a workgroup read one stretch of the row together and go through it once. With 17 units a share (5,120 x 17,408, Q2_0)
+    /// lanes that keep apart took a Radeon 8060S 2.7 times as long over one row and 5.6 times over eight; with up to 5
+    /// it made no difference.
+    fn unit(self, k: usize, l: &str, i: &str) -> String { if k < 8 { format!("{l} * {k}u + {i}") } else { format!("{l} + {i} * {}u", self.lanes) } }
+}
 /// How the form for many rows is laid out: outputs a thread computes, and whether the lanes of a workgroup share a weight
 /// row ([`many`]). Changes no bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,7 +404,8 @@ pub struct Layout { pub each: usize, pub share: bool }
 /// The layouts a device is given: `small`, and `large` from so many rows and so many threads with work of their own on; and
 /// the routed experts', which have a few rows each whatever the prompt's length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: LargeFrom, pub experts: Layout, /** Outputs a lane computes for few rows, for a matrix with fewer than 8,192. */ pub few_each: usize }
+pub struct Tune { pub small: Layout, pub large: Layout, pub large_from: LargeFrom, pub experts: Layout, /** Outputs a lane computes for few rows, for a matrix with fewer than 8,192. */ pub few_each: usize,
+                  /** Rows of `x` of more bytes than the first are multiplied in pieces of the second ([`shard`]). */ pub pieces: (usize, usize) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LargeFrom { pub rows: usize, pub threads: usize }
 pub fn cut(outputs: usize, units: usize) -> Cut {
@@ -457,7 +485,7 @@ fn few(head: &str, f: &Few) -> String {
     let (k, per) = (f.nu / lanes, lanes / runs);
     let v = ["x", "y", "z", "w"];
     let run = format!("{}\n{}{}", loads("x", "xu"), f.decode, (0..c).map(|j| add_products(&format!("a.{}", v[j]), "x", &format!("w{j}"))).collect::<String>());
-    let walk = if k == 1 { format!("{{ let u = lane; let xu = xb + u * 8u; {run} }}") } else { format!("for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = lane * {k}u + i; let xu = xb + u * 8u; {run} }}") };
+    let walk = if k == 1 { format!("{{ let u = lane; let xu = xb + u * 8u; {run} }}") } else { format!("for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = {}; let xu = xb + u * 8u; {run} }}", f.cut.unit(k, "lane", "i")) };
     format!("{head}var<workgroup> red: array<vec4<f32>, 64>;\n@compute @workgroup_size(64)\n\
         fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
         let t = lid.x; let lane = t % {lanes}u; let g = wg.x * {}u + t / {lanes}u; {} let live = g < {}u && {};\n\
@@ -492,7 +520,7 @@ fn many(head: &str, m: &Many) -> String {
     let fold = |to: &str, from: &str| each(&|i, j| format!("{to}{i}_{j} = {to}{i}_{j} + {from}{i}_{j}; "));
     // shares of one unit need no sum of their own, and runs of one share none either
     let (one, inner) = if k == 1 { (format!("{{ let u = l;\n{run} }}\n"), "a") } else {
-        (format!("{} for (var u = l * {k}u; u < l * {k}u + {k}u; u = u + 1u) {{\n{run}}}\n{}\n", zero("a"), fold("r", "a")), "r") };
+        (format!("{} for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = {};\n{run}}}\n{}\n", zero("a"), m.cut.unit(k, "l", "i"), fold("r", "a")), "r") };
     let walk = |q: &str| format!("for (var l = {q} * {per}u; l < {q} * {per}u + {per}u; l = l + 1u) {{\n{one}}}\n");
     let head = format!("{head}{}@compute @workgroup_size(64)\nfn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n",
                        if share > 1 { format!("var<workgroup> red: array<array<f32, {}>, 64>;\n", 8 * c) } else { String::new() });
@@ -511,11 +539,13 @@ impl Tune {
     /// An NVIDIA Thor starts workgroups slowly: a whole row a thread is 2.5 times as fast there as sharing it, once
     /// that gives threads enough. A Radeon 8060S is 2 to 6 times as fast sharing rows while the matrix comes from memory,
     /// which is what a prompt of up to a few hundred rows waits for, and a little slower once the later rows find it in
-    /// a cache. Other devices take the Radeon's: it is the one that cannot fall far behind.
+    /// a cache. It also reads a prompt's rows again for every few outputs, from memory where they are too long for a cache:
+    /// 504 rows of 17,408 (35 MB) took 85 ms at once and 49 in pieces, while shorter ones (10 MB) lost by it.
+    /// Other devices take the Radeon's: it is the one that cannot fall far behind.
     pub fn of(ctx: &Context) -> Tune {
         let (shared, whole) = (Layout { each: 4, share: true }, |each| Layout { each, share: false });
-        if ctx.adapter_name.contains("NVIDIA") { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 12, threads: 8000 }, experts: whole(4), few_each: 2 } }
-        else { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 256, threads: 0 }, experts: shared, few_each: 4 } }
+        if ctx.adapter_name.contains("NVIDIA") { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 12, threads: 8000 }, experts: whole(4), few_each: 2, pieces: (usize::MAX, usize::MAX) } }
+        else { Tune { small: shared, large: whole(2), large_from: LargeFrom { rows: 256, threads: 0 }, experts: shared, few_each: 4, pieces: (16 << 20, 4 << 20) } }
     }
 }
 
@@ -524,8 +554,25 @@ impl Tune {
 pub struct Pipes(std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Kernel>>>);
 impl Pipes {
     pub fn get(&self, ctx: &Context, label: &'static str, src: String) -> std::sync::Arc<Kernel> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).entry(src).or_insert_with_key(|s| std::sync::Arc::new(Kernel::new(ctx, label, s))).clone()
+        self.all(ctx, vec![(label, src)]).pop().expect("one for one")
     }
+    /// The kernels of these sources, those not known yet compiled at the same time: a driver takes 50 to 350 ms for one
+    /// and does several in the time of one. One after the other they were 7 s of a Qwen4's load on a Thor.
+    pub fn all(&self, ctx: &Context, src: Vec<(&'static str, String)>) -> Vec<std::sync::Arc<Kernel>> {
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new: Vec<&(&'static str, String)> = Vec::new();
+        for s in &src { if !known.contains_key(&s.1) && !new.iter().any(|n| n.1 == s.1) { new.push(s); } }
+        for (s, k) in new.iter().zip(compile(ctx, &new)) { known.insert(s.1.clone(), std::sync::Arc::new(k)); }
+        src.iter().map(|s| known[&s.1].clone()).collect()
+    }
+}
+/// Kernels compiled at the same time, in the order of their sources.
+fn compile(ctx: &Context, src: &[&(&'static str, String)]) -> Vec<Kernel> {
+    if cfg!(target_arch = "wasm32") || src.len() < 2 { return src.iter().map(|(l, s)| Kernel::new(ctx, l, s)).collect(); }
+    std::thread::scope(|t| {
+        let all: Vec<_> = src.iter().map(|(l, s)| t.spawn(move || Kernel::new(ctx, l, s))).collect();
+        all.into_iter().map(|k| k.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
 }
 
 /// A compiled multiply with its bindings: for few rows, for many, and for very many.
@@ -537,6 +584,7 @@ impl Mul {
     /// `rows`: a uniform `[row count, first row of x, first vector of the weights, first row of out]`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(ctx: &Context, pipes: &Pipes, label: &'static str, w: &Mat, shapes: [&Shape; 3], large_from: LargeFrom, x: &Buffer, out: &Buffer, rows: &Buffer, more: &[&Buffer]) -> Mul {
+        pipes.all(ctx, (0..3).map(|i| (label, mul_source(w.fmt, w.rows, w.cols, shapes[i], if i == 0 { Form::Few } else { Form::Many }))).collect());
         Mul { of: (0..3).map(|i| Bound::new(ctx, pipes, label, w, i, shapes[i], [x, out, rows], more)).collect(), large_from }
     }
     pub fn go(&self, ctx: &Context, t: usize) { self.go_as(ctx, t, form(t, self.large_from, self.of[2].threads)) }
@@ -565,6 +613,120 @@ impl Bound {
 }
 /// Rows from which a weight is read once for 8 of them.
 const MANY_FROM: usize = 12;
+
+// ---- any family's weights -------------------------------------------------------------------
+
+type Shards = std::collections::HashMap<(usize, Fmt, usize, usize, usize), (std::sync::Arc<Kernel>, usize)>;
+thread_local! {
+    static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Compiled multiplies of whole matrices, and the workgroups along their outputs, by device and shape.
+    static SHARDS: std::cell::RefCell<Shards> = Default::default();
+    /// What multiplies were seen to take, by device, format and form: see [`cost`].
+    static COSTS: std::cell::RefCell<std::collections::HashMap<(usize, &'static str, usize), Cost>> = Default::default();
+}
+/// Give this thread the kernels every format had to itself before ([`shard`]), or take them away: for comparing the two.
+pub fn each_its_own(on: bool) { OLD.set(on); }
+
+/// Whether `ctx`'s weights are multiplied by [`shard`]. Vulkan only: Metal's kernels and their choice were measured there and
+/// stay. `FERRIC_MATMUL=each` keeps the kernels every format has to itself, and so does asking for one of those by name.
+pub(crate) fn shards(ctx: &Context) -> bool {
+    if ctx.backend != wgpu::Backend::Vulkan || OLD.get() { return false; }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ASKED.get_or_init(|| std::env::var("FERRIC_MATMUL").is_ok_and(|v| v == "each")
+        || ["FERRIC_Q2_0_KERNEL", "FERRIC_Q2_0_SPLITK_MAX", "FERRIC_COOP", "FERRIC_COOP16", "FERRIC_Q4K_TRANS"].iter().any(|v| std::env::var_os(v).is_some()))
+}
+
+/// **`x [T][cols] * W^T` for the weights of every family**, with the multiply above. `None`: a format or a shape it does not
+/// read, or not on this device.
+pub(super) fn shard(x: &crate::Tensor, s: &QShard) -> Option<crate::Tensor> {
+    let ctx = &x.ctx;
+    if !shards(ctx) && !matches!(s, QShard::Dense(w) if w.mat.is_some()) { return None; }
+    let w = Mat::of_shard(s)?;
+    let (cols, lead) = x.shape.split_last()?;
+    assert_eq!(*cols, w.cols, "inner dim mismatch: x[..,{cols}] vs W[..,{}]", w.cols);
+    let shape = [lead, &[w.rows]].concat();
+    let t: usize = lead.iter().product();
+    let x = x.contiguous();
+    let out = work(ctx, t * w.rows);
+    let tune = Tune::of(ctx);
+    let piece = if t * w.cols * 4 > tune.pieces.0 { (tune.pieces.1 / (w.cols * 4) / 8 * 8).max(8) } else { t.max(1) };
+    let each = |l: Layout| [l.each, 2, 1].into_iter().find(|e| *e <= l.each && w.rows.is_multiple_of(*e)).unwrap_or(1);
+    let few = Layout { each: if w.rows < 8192 { tune.few_each } else { FEW.each }, share: false };
+    let f = form(t.min(piece), tune.large_from, w.rows / each(tune.large));
+    let device = (&ctx.device as *const wgpu::Device) as usize;
+    let (k, groups) = SHARDS.with(|c| c.borrow_mut().entry((device, w.fmt, w.rows, w.cols, f)).or_insert_with(|| {
+        let l = [few, tune.small, tune.large][f];
+        let (e, c) = (each(l), cut(w.rows, w.cols / 32));
+        let k = Kernel::new(ctx, "matmul_any/8", &mul_source(w.fmt, w.rows, w.cols, &Shape { share: l.share, ..Shape::plain(w.cols, w.rows, e) }, if f == 0 { Form::Few } else { Form::Many }));
+        (std::sync::Arc::new(k), (w.rows / e).div_ceil(64 / if f == 0 { c.lanes } else { many_lanes(c, l.share) }))
+    }).clone());
+    // Rows `a .. a + n`.
+    let go = |a: usize, n: usize| {
+        let g = crate::unibuf(ctx, &[n as u32, a as u32, 0, a as u32]);
+        let mut b = vec![(0, whole(&x.buf)), (1, whole(&out)), (2, whole(&g))];
+        b.extend(w.bufs.iter().enumerate().map(|(i, b)| (3 + i as u32, b.bound())));
+        k.go(ctx, &k.bind_at(ctx, b), if f == 0 { (groups, n, 1) } else { (n.div_ceil(8), groups, 1) });
+    };
+    let Some(budget) = crate::submission_budget_ms(ctx) else { go(0, t); return Some(crate::Tensor::from_parts(ctx, out, shape)) };
+    let (row, step) = ((w.rows * w.cols) as f64, if f == 0 { 1 } else { 8 });
+    let c = cost(ctx, (device, w.fmt.label(), f), row, step, t, budget, &go);
+    let n = c.rows(row, step, budget).min(piece.next_multiple_of(step));
+    for a in (0..t).step_by(n) {
+        let n = n.min(t - a);
+        crate::charge(ctx, c.ms(row, n), budget);
+        go(a, n);
+    }
+    Some(crate::Tensor::from_parts(ctx, out, shape))
+}
+
+/// What a multiply of a format takes here, for keeping submissions short ([`crate::charge`]): milliseconds for a multiply-add
+/// of each of `n` rows are `once + n * more`. The weights are read once however many rows want them, so a rate seen with 8
+/// rows says little about 500: taken for theirs it cut a prompt's multiplies so small that they stayed that slow.
+#[derive(Clone, Copy)]
+struct Cost { once: f64, more: f64, /** The most rows it was timed with. */ seen: usize }
+/// What to expect of one of these kernels before it is timed: 32 G multiply-adds a second, about half of the lowest rate seen
+/// (58, on a Radeon 8060S beside other work). At the 8 of the older kernels eight rows of a 27B's largest matrix were too
+/// much to time, and so went out eight at a time for good.
+const SLOW: Cost = Cost { once: 0.0, more: 0.5 / 32e6, seen: 0 };
+impl Cost {
+    /// To expect of `n` rows of `row` weights: **twice what was seen**.
+    fn ms(&self, row: f64, n: usize) -> f64 { 2.0 * row * (self.once + n as f64 * self.more) }
+    /// Rows, whole steps of them, that fit a budget.
+    fn rows(&self, row: f64, step: usize, budget: f64) -> usize { (((budget / (2.0 * row) - self.once) / self.more).max(0.0) as usize / step * step).max(step) }
+}
+
+/// The cost of a kernel, timed the first time it has rows worth timing, and again when it may have twice as many as it was
+/// ever timed with. The rows timed are the caller's own, done once more. Changes no result, since where a multiply is
+/// cut changes none.
+fn cost(ctx: &Context, key: (usize, &'static str, usize), row: f64, step: usize, t: usize, budget: f64, go: &dyn Fn(usize, usize)) -> Cost {
+    let mut c = COSTS.with(|r| r.borrow().get(&key).copied()).unwrap_or(SLOW);
+    let least = step.min(t);
+    if c.seen == 0 && (row * (least as f64) < 16e6 || SLOW.ms(row, least) > budget) { return c; }
+    let timed = |n: usize, times: usize| {
+        let at = crate::profclock::now();
+        for _ in 0..times { go(0, n); }
+        submit(ctx);
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        crate::profclock::elapsed_ns(&at) as f64 / 1e6
+    };
+    loop {
+        // no more than the budget holds by what is known
+        let n = if c.seen == 0 { least } else { c.rows(row, step, budget).min(t) };
+        if n < 2 * c.seen || n == 0 { break; }
+        // What the rows wait for; then the multiply, once to compile it and touch the weights, once to see how often it goes
+        // into a few milliseconds, and that often: a submission has costs of its own.
+        timed(n, 0);
+        if c.seen == 0 { timed(n, 1); }
+        let one = timed(n, 1);
+        let times = (6.0 / one.max(0.01)).ceil().clamp(1.0, 32.0) as usize;
+        let ms = if times == 1 { one } else { timed(n, times) / times as f64 } / row;
+        // A line through this and what was known; at first, and where more rows took no longer, one through zero.
+        let (was, more) = (c.once + c.seen as f64 * c.more, if c.seen == 0 { 0.0 } else { (ms - c.once - c.seen as f64 * c.more) / (n - c.seen) as f64 });
+        c = if more > 0.0 && more * n as f64 <= ms && ms > was { Cost { once: ms - more * n as f64, more, seen: n } } else { Cost { once: 0.0, more: ms / n as f64, seen: n } };
+        COSTS.with(|m| m.borrow_mut().insert(key, c));
+    }
+    c
+}
 
 /// **A 16- or 32-bit float matrix for many rows at once**: `Tensor::matmul` with a weight read once for every 8 rows, for
 /// a tower's or a projector's layers on a device whose own matrix units ferric does not use.
@@ -610,7 +772,7 @@ const FEW: Layout = Layout { each: 4, share: false };
 const FLOAT_ROWS: usize = 2048;
 
 /// exp and the sigmoid to about one unit in the last place, whatever the device's own are (see `ink2`).
-const ACCURATE: &str = r#"
+pub(crate) const ACCURATE: &str = r#"
 fn xexp(x: f32) -> f32 {
     let v = clamp(x, -87.0, 88.0);
     let k = round(v * 1.4426950408889634);
@@ -772,14 +934,16 @@ impl Kernels {
             return Err(format!("this device takes {} storage buffers a kernel and workgroups of {} with {} bytes", l.max_storage_buffers_per_shader_stage, l.max_compute_invocations_per_workgroup, l.max_compute_workgroup_storage_size));
         }
         let src = Self::sources(dims);
-        let has = |label: &'static str| src.iter().find(|s| s.0 == label).map(|(l, s)| Kernel::new(ctx, l, s));
-        let k = |label: &'static str| has(label).expect("a kernel of this module");
+        let mut made: Vec<Option<Kernel>> = compile(ctx, &src.iter().collect::<Vec<_>>()).into_iter().map(Some).collect();
+        let mut has = |label: &'static str| src.iter().position(|s| s.0 == label).and_then(|i| made[i].take());
+        let (ple_gate, ple_add) = (has("q4x.ple_gate"), has("q4x.ple_add"));
+        let mut k = |label: &'static str| has(label).expect("a kernel of this module");
         Ok(Kernels {
             dims: dims.clone(), pipes: Pipes::default(), tune: Tune::of(ctx),
             comb: [k("q4x.norm"), k("q4x.start"), k("q4x.comb"), k("q4x.comb_moe")],
             gdn_in: k("q4x.gdn_in"), delta: k("q4x.delta"), kv: k("q4x.kv"), att: k("q4x.att"), join: k("q4x.join"),
             keys: k("q4x.keys"), pool: k("q4x.pool"), select: k("q4x.select"), pick: k("q4x.pick"), group: k("q4x.group"), sum: k("q4x.sum"),
-            ple_gate: has("q4x.ple_gate"), ple_add: has("q4x.ple_add"),
+            ple_gate, ple_add,
         })
     }
 
@@ -891,10 +1055,10 @@ impl Kernels {
             (k, bg)
         };
         debug_assert_eq!(nb, up.bufs.len());
-        let p = |l: &'static str, s: String| self.pipes.get(ctx, l, s);
+        let k = self.pipes.all(ctx, vec![("q4x.exp_glu", glu_few), ("q4x.exp_down", down_few), ("q4x.exp_glu/8", glu_many), ("q4x.exp_down/8", down_many)]);
         Ok(Experts {
-            few: [bind(p("q4x.exp_glu", glu_few), [b.x, b.act, b.selw, b.rows], &[gate, up]), bind(p("q4x.exp_down", down_few), [b.act, b.out, b.selw, b.rows], &[down])],
-            many: [bind(p("q4x.exp_glu/8", glu_many), [b.x, b.act, b.order, b.tiles], &[gate, up]), bind(p("q4x.exp_down/8", down_many), [b.act, b.each, b.order, b.tiles], &[down])],
+            few: [bind(k[0].clone(), [b.x, b.act, b.selw, b.rows], &[gate, up]), bind(k[1].clone(), [b.act, b.out, b.selw, b.rows], &[down])],
+            many: [bind(k[2].clone(), [b.x, b.act, b.order, b.tiles], &[gate, up]), bind(k[3].clone(), [b.act, b.each, b.order, b.tiles], &[down])],
         })
     }
     /// The most groups of 8 rows of one expert that `t` rows can make.
@@ -1466,13 +1630,17 @@ mod tests {
         let d = a3b();
         d.check().unwrap();
         let mut all: Vec<(String, String)> = Kernels::sources(&d).into_iter().map(|(l, s)| (l.to_string(), s)).collect();
-        for fmt in [Fmt::F32, Fmt::Bf16, Fmt::F16, Fmt::Q8, Fmt::Q6K, Fmt::Q4K, Fmt::Q5K, Fmt::Iq4Xs] {
-            for (rows, cols) in [(12352, 2048), (260, 8192), (2048, 512), (248320, 2048), (8192, 256)] {
+        for fmt in [Fmt::F32, Fmt::Bf16, Fmt::F16, Fmt::Q8, Fmt::Q6K, Fmt::Q4K, Fmt::Q5K, Fmt::Iq4Xs, Fmt::Q4KSplit, Fmt::Q5KSplit, Fmt::Q2] {
+            for (rows, cols) in [(12352, 2048), (260, 8192), (2048, 512), (248320, 2048), (8192, 256), (5120, 17408)] {
                 for form in [Form::Few, Form::Many] { for each in [1, 2, 4] { for share in [false, true] { all.push((format!("{fmt:?} {rows} x {cols} {form:?} {each} {share}"), mul_source(fmt, rows, cols, &Shape { share, ..Shape::plain(cols, rows, each) }, form))); } } }
             }
         }
         for (label, src) in all {
             let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
+            // **Nothing else holds a kernel to the memory its workgroup may share**: wgpu does not look, and an NVIDIA Thor
+            // (48 KB) lost its channel (Xid 13) over kernels that wanted 56 and 64 KB. 16 KB is what every device has.
+            let shared: u32 = module.global_variables.iter().filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup).map(|(_, v)| module.types[v.ty].inner.size(module.to_ctx())).sum();
+            assert!(shared <= 16 << 10, "{label}: {shared} bytes of workgroup memory");
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
             // A binding the kernel never reads is dropped from the derived layout, and the bind group would
