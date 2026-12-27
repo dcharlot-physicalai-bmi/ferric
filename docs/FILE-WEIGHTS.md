@@ -145,8 +145,12 @@ check, the same text in every row):
 | | 3 | 2.81 | 9.1 s | 19.1, 18.5 |
 
 On Metal, then, copying Qwen4's experts as they are picked is some three times as fast as reading them in place, and its last
-digits are those of the model held whole. So that is what happens wherever there is room for everything but the experts and half a
-GB of those; below that, and down to 3 GB, the file is read in place.
+digits are those of the model held whole. So that is what happens wherever there is room for everything but the experts, half a
+GB of those and a conversation of 8,192 tokens, which is from 6 GB for UD-Q4_K_M; below that, and down to 3 GB, the file is read in
+place. The room for a conversation is smaller that way: 8,192 tokens at 6 GB, where in place it is 82,176. A context asked for by name
+(`--ctx-size`) that does not fit beside copied experts is served from the file in place. M3 Ultra, 27 December 2026, after 5 and 504
+tokens, the same text everywhere: 67.8 and 71.7 tokens/s with no bound; 31.5 and 28.0 at 6 GB (5.89 GB at most); 6.6 and 6.6 at 5 GB;
+7.4 and 6.3 at 6 GB with `--ctx-size 65536`.
 
 On a quieter processor, before the last change to how room is made, the first of the two speeds was: LFM3 32.0 with no bound, 29.7
 and 29.5 within 1.25 and 1; Bonsai 5.1, and 4.8 within 5, 4 and 3; Qwen4 5.3, and 5.3, 5.2 and 4.8 within 8, 4 and 3; Inkling
