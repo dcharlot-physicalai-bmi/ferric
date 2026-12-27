@@ -423,8 +423,6 @@ impl Dev {
             if want[kind] <= d.cap[kind] { continue; }
             // A buffer only grows while nothing has wrapped yet, so its rows keep their places.
             let keep = live.min(d.cap[kind]);
-            #[cfg(not(target_arch = "wasm32"))]
-            ferric_tensor::bound::stays(kinds.iter().filter(|k| **k == kind).count() * (want[kind] - d.cap[kind]) * kd * 8);
             for (slot, _) in d.slots.iter_mut().zip(&kinds).filter(|(_, k)| **k == kind) {
                 let (k, v) = (ink2::work(&self.ctx, want[kind] * kd), ink2::work(&self.ctx, want[kind] * kd));
                 if keep > 0 {

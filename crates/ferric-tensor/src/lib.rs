@@ -1544,7 +1544,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = grown_rows(self.cap, need, width * 4);
+            let new_cap = grown_rows(self.cap, need);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 // carry the existing rows into the bigger buffer (amortized — happens log(T) times)
@@ -1570,7 +1570,7 @@ impl KvBuf {
         assert_eq!(width, self.width, "KvBuf width changed");
         let need = self.len + t;
         if self.cap < need {
-            let new_cap = grown_rows(self.cap, need, width * 4);
+            let new_cap = grown_rows(self.cap, need);
             let nb = Arc::new(empty(ctx, new_cap * width));
             if self.len > 0 {
                 let old = Tensor::from_arc(ctx, self.buf.clone().unwrap(), &[self.len, width]);
