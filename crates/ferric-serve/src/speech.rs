@@ -75,7 +75,7 @@ fn answer(r: &Transcript, a: &Ask, secs: f64, name: &str, energy: Value) -> Valu
 impl FolderModel for Speech {
     fn what(&self) -> &'static str { "turns speech into text" }
     fn answers(&self) -> &'static [(&'static str, &'static str)] {
-        &[("POST /v1/audio/transcriptions", "multipart/form-data: `file`, a recording (WAV, MP3, M4A, MP4, FLAC, Ogg Vorbis, CAF); optional `language`, `transcript_mode`, `response_format`")]
+        &[("POST /v1/audio/transcriptions", "multipart/form-data: `file`, a recording (WAV, MP3, M4A, MP4, FLAC, Ogg, WebM, CAF); optional `language`, `transcript_mode`, `response_format`")]
     }
     fn answer(&self, at: &Served, method: &str, path: &str, body: &[u8], headers: &[(String, String)], s: &mut TcpStream) -> bool {
         if (method, path) != ("POST", PATH) { return false; }
