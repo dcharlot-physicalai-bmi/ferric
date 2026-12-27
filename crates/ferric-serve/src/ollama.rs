@@ -282,8 +282,7 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, body: &[u8], strea
             "message": {"role": "assistant", "content": ""}, "done_reason": "load", "done": true}));
     }
     let r = match prepare(eng, &req, &messages) { Ok(r) => r, Err(e) => return err(stream, 400, &e) };
-    let has_tools = r["tools"].as_array().is_some_and(|t| !t.is_empty()) || !mcps.borrow().openai_tools().is_empty();
-    // Ollama streams unless told not to. The tool path answers once, as one final line.
+    // Ollama streams unless told not to. Tool calls come with the final line.
     let streaming = req["stream"].as_bool().unwrap_or(true);
     let t0 = Instant::now();
     let mut first: Option<Instant> = None;
@@ -297,7 +296,7 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, body: &[u8], strea
         match res {
             Err(e) => send_line(stream, &json!({"error": e})),
             Ok(res) => {
-                let mut msg = json!({"role": "assistant", "content": if has_tools { res.text.clone() } else { String::new() }});
+                let mut msg = json!({"role": "assistant", "content": ""});
                 if !res.tool_calls.is_empty() { msg["tool_calls"] = json!(ollama_tool_calls(&res.tool_calls)); }
                 let mut last = json!({"model": model, "created_at": now(), "message": msg,
                                       "done_reason": if res.finish == "length" { "length" } else { "stop" }, "done": true});

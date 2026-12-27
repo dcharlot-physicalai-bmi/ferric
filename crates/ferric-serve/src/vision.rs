@@ -475,7 +475,7 @@ impl Engine {
             ctx, model: Model::Dense(model), aux: shared.aux.clone(), card, chat_template, reasoning_markers,
             energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
             // Image prompts never use it (see the module docs); a text turn on this model may.
-            prefix_cache: None, spec_gate, bpe, spm: None, add_space_prefix: false, tokens, u2b, im_start, im_end,
+            kept: None, prefix_cache: None, spec_gate, bpe, spm: None, add_space_prefix: false, tokens, u2b, im_start, im_end,
             bos_id: None, add_bos: false, eos_id: eos.first().copied(), add_eos: false, pooling: None, eos, name,
             token_bytes, specials, rstrip_after: Default::default(), template, prefix: std::cell::RefCell::new(None),
             n_ctx, sequences: if crate::fit::on() { 1 } else { usize::MAX }, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults: Default::default(),

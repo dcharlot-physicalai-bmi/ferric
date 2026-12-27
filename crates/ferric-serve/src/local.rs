@@ -31,7 +31,7 @@ impl LocalModel {
     pub fn name(&self) -> &str { &self.eng.name }
 
     /// A `/v1/chat/completions` body → a `chat.completion` object. `on_delta(text, is_reasoning)` receives
-    /// the answer as it streams (never called for a tool call, whose answer is known only at the end).
+    /// the answer as it streams, up to where a tool call begins (the calls are known only at the end).
     pub fn chat(&self, req: &Value, mut on_delta: impl FnMut(&str, bool)) -> Result<Value, String> {
         if req["n"].as_u64().is_some_and(|n| n > 1) { return Err("`n` > 1 is served over HTTP; ask one choice at a time here".into()); }
         let opts = self.eng.gen_opts(req, true)?;

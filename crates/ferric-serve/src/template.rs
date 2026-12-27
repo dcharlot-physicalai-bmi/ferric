@@ -198,11 +198,30 @@ impl ChatTemplate {
         ctx.insert("eos_token".into(), Value::String(self.eos.clone()));
         for (k, v) in kwargs { ctx.insert(k.clone(), v.clone()); }
         let t = self.env.get_template("chat").map_err(|e| e.to_string())?;
-        t.render(J::from_serialize(&Value::Object(ctx))).map_err(|e| {
-            // A template's own raise_exception (e.g. "roles must alternate") is the model's rule; say so.
-            format!("the model's chat template refused this conversation: {e}")
-        })
+        let refused = match t.render(J::from_serialize(&Value::Object(ctx.clone()))) { Ok(text) => return Ok(text), Err(e) => e };
+        // A template may know the efforts by other words than the request, and refuse those it does not know
+        // (Qwen4's knows `off`, `low`, `high` and `xhigh`). Then the nearest that it takes is meant.
+        if let Some(effort) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
+            for word in nearest_efforts(effort) {
+                ctx.insert("reasoning_effort".into(), Value::String(word.to_string()));
+                if let Ok(text) = t.render(J::from_serialize(&Value::Object(ctx.clone()))) { return Ok(text); }
+            }
+        }
+        // A template's own raise_exception (e.g. "roles must alternate") is the model's rule; say so.
+        Err(format!("the model's chat template refused this conversation: {refused}"))
     }
+}
+
+/// Other words for this effort, the nearest first, and of two as near the higher. No thinking is never taken for some, nor
+/// some for none.
+fn nearest_efforts(effort: &str) -> Vec<&'static str> {
+    const NONE: [&str; 2] = ["none", "off"];
+    const SOME: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    if NONE.contains(&effort) { return NONE.into_iter().filter(|w| *w != effort).collect(); }
+    let Some(at) = SOME.iter().position(|w| *w == effort) else { return Vec::new() };
+    let mut others: Vec<usize> = (0..SOME.len()).filter(|&i| i != at).collect();
+    others.sort_by_key(|&i| (i.abs_diff(at), i < at));
+    others.into_iter().map(|i| SOME[i]).collect()
 }
 
 #[cfg(test)]
@@ -253,6 +272,18 @@ mod tests {
         assert_eq!(strip_generation_tags("a{%- generation %}b{% endgeneration -%}c"), "a{%- if true %}b{% endif -%}c");
         let t = ChatTemplate::compile("x{% generation %}{{ 1 + 1 }}{% endgeneration %}y", "", "").unwrap();
         assert_eq!(t.render(&[], None, true, &Default::default()).unwrap(), "x2y");
+    }
+
+    #[test]
+    fn an_effort_the_template_calls_something_else_is_said_in_its_words() {
+        let src = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('Unexpected ' ~ reasoning_effort) }}{% endif %}{% if enable_thinking and reasoning_effort == 'off' %}{{ raise_exception('Conflicting') }}{% endif %}{{ reasoning_effort }}";
+        let t = ChatTemplate::compile(src, "", "").unwrap();
+        let of = |effort: &str| t.render(&[], None, true, &crate::template_kwargs(&json!({"reasoning_effort": effort})));
+        for (asked, said) in [("none", "off"), ("low", "low"), ("medium", "high"), ("high", "high"), ("max", "xhigh")] { assert_eq!(of(asked).as_deref(), Ok(said), "{asked}"); }
+        // What it means to refuse it still refuses, in the words that were asked.
+        assert!(of("banana").unwrap_err().contains("Unexpected banana"));
+        // One that takes any word is given the word that was asked.
+        assert_eq!(ChatTemplate::compile("{{ reasoning_effort }}", "", "").unwrap().render(&[], None, true, &crate::template_kwargs(&json!({"reasoning_effort": "none"}))).as_deref(), Ok("none"));
     }
 
     #[test]

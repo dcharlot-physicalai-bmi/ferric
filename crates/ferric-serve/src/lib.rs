@@ -72,13 +72,14 @@ mod batchapi;
 pub mod fit;
 mod local;
 mod folder;
+mod kept;
 mod say;
 mod sound;
 mod speech;
 pub use local::LocalModel;
 pub mod template;
 mod specgate;
-use genopts::{GenOpts, Emitter};
+use genopts::{GenOpts, Emitter, ToolHold};
 use ferric_core::Context;
 use ferric_gguf::{GgufFile, Meta};
 use ferric_llama::{qwen3, qwen35};
@@ -565,6 +566,8 @@ pub(crate) struct Engine {
     /// now the longest cached whole-chunk prefix is copied and only the rest is computed. `FERRIC_PREFIX_CACHE`
     /// = sequences kept (default 8; 0 = off).
     prefix_cache: Option<std::cell::RefCell<ferric_llama::prefix::PrefixCache>>,
+    /// The same for Qwen4, whose state only goes forward: where its conversations stood. As many, by the same setting.
+    kept: Option<std::cell::RefCell<kept::Kept<ferric_llama::qwen4exp::Cache>>>,
     /// Whether speculative decoding pays for itself on this request, learned from observed draft
     /// acceptance. Behind a mutex because the serving path shares one `Engine` across connections and
     /// this is the only mutable state on it — a `Mutex` rather than an atomic because the estimator is
@@ -851,12 +854,11 @@ impl Engine {
                 Err(e) => { eprintln!("ferric-serve: ⚠ {e}; falling back to the vocabulary-family template"); None }
             }
         };
-        Engine { ctx, model, bpe, spm, add_space_prefix, tokens, u2b, im_start, im_end, bos_id, add_bos, eos_id, add_eos, pooling, eos, name, token_bytes, specials, template, prefix: std::cell::RefCell::new(None), spec_gate, aux: shared.aux.clone(), card, chat_template, reasoning_markers, energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
-                 prefix_cache: {
-                     let n: usize = std::env::var("FERRIC_PREFIX_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-                     let n = n.min(plan.map_or(usize::MAX, |p| p.kept));
-                     (n > 0).then(|| std::cell::RefCell::new(ferric_llama::prefix::PrefixCache::new(n)))
-                 },
+        let most: usize = std::env::var("FERRIC_PREFIX_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let most = most.min(plan.map_or(usize::MAX, |p| p.kept));
+        let kept = match (&model, im_start) { (Model::Qwen4(_), Some(turn)) if most > 0 => Some(std::cell::RefCell::new(kept::Kept::new(most, turn))), _ => None };
+        Engine { ctx, model, kept, bpe, spm, add_space_prefix, tokens, u2b, im_start, im_end, bos_id, add_bos, eos_id, add_eos, pooling, eos, name, token_bytes, specials, template, prefix: std::cell::RefCell::new(None), spec_gate, aux: shared.aux.clone(), card, chat_template, reasoning_markers, energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
+                 prefix_cache: (most > 0).then(|| std::cell::RefCell::new(ferric_llama::prefix::PrefixCache::new(most))),
                  rstrip_after, n_ctx, sequences: plan.map_or(usize::MAX, |p| p.sequences), vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults }
     }
 
@@ -1319,7 +1321,10 @@ impl Engine {
         }
         // ⛔ An image prompt never touches the prefix cache: two images of one size are the SAME ids.
         let mm = opts.image.clone();
-        let (mut cache, skip) = if mm.is_some() { (self.model.new_cache(), 0) } else { self.seeded_cache(prompt, &opts.lora) };
+        let (mut cache, mut skip) = if mm.is_some() { (self.model.new_cache(), 0) } else { self.seeded_cache(prompt, &opts.lora) };
+        if let (None, Some(kept), Model::Qwen4(m), ModelCache::Qwen4(c)) = (&mm, &self.kept, &self.model, &mut cache) {
+            skip = kept.borrow_mut().read(prompt, c, |tokens, c| { m.forward_last(tokens, c); });
+        }
         let mut delta = 0i64;
         let n_vocab = self.model.n_vocab();
         let mut rng: u64 = opts.rng; // fixed default seed → reproducible sampling; `seed` overrides it
@@ -2011,7 +2016,7 @@ pub fn run() {
     if let Some(path) = &path {
         let resolved = resolve_model(path);
         eprintln!("ferric-serve: loading {resolved} …");
-        let key = std::fs::canonicalize(&resolved).map(|p| p.to_string_lossy().into_owned()).unwrap_or(resolved.clone());
+        let key = models::Hub::key_of(std::path::Path::new(&resolved));
         hub.name(&key, name.clone());
         let bytes = models::model_bytes(std::path::Path::new(&resolved));
         // A model named on the command line that will not load stops the server: a server that will not
@@ -2353,8 +2358,9 @@ pub(crate) fn template_kwargs(req: &Value) -> serde_json::Map<String, Value> {
 
 /// **The chat core both API dialects share** (OpenAI `/v1/chat/completions`, Ollama `/api/chat`), so they
 /// cannot disagree about what a conversation means. `req` is OpenAI-shaped. `on_delta` receives the
-/// streamed text and its logprob entries; it is not called on the tool path, whose answer is only known
-/// once the model has finished (a tool call is parsed from the whole output).
+/// text as it comes and its logprob entries. With tools offered, what may be the start of a call is held back
+/// until it is known not to be one ([`genopts::ToolHold`]); and when this server itself answers calls (MCP),
+/// the text goes out once the last round is done.
 pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req: &Value,
                        mut on_delta: impl FnMut(&str, &[Value], bool)) -> Result<ChatResult, String> {
     let empty = vec![];
@@ -2373,6 +2379,11 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
     let via_template = eng.template_handles_tools();
     let tools_arg = (via_template && !tools.is_empty()).then_some(tools.as_slice());
     if !tools.is_empty() {
+        // The answer goes out as it comes, up to where a call begins. Not while this server answers calls itself:
+        // then what comes is not the answer until no call is in it.
+        let live = mcps.borrow().openai_tools().is_empty();
+        opts.with_specials |= live;
+        let plain = |t: &str| if eng.reasoning_markers.is_some() { t.to_string() } else { eng.specials.iter().fold(t.to_string(), |t, (s, _)| if t.contains(s.as_str()) { t.replace(s.as_str(), "") } else { t }) };
         if !via_template { inject_tools(&mut messages, &tools); }
         // Server-side agent loop: generate → parse tool_calls → execute the MCP-owned ones and feed
         // results back → repeat. Non-MCP tool calls are returned to the client (standard OpenAI flow).
@@ -2382,7 +2393,13 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
             let (prompt, image) = eng.chat_prompt(&messages, tools_arg, &kwargs)?;
             opts.image = image;
             let max = eng.budget(prompt.len(), &opts)?;
-            let out = eng.generate(&prompt, max, &opts, None, |_, _| {});
+            let (mut sp, mut hold, mut shown) = (splitter(&prompt), ToolHold::new(&tools), String::new());
+            let out = eng.generate(&prompt, max, &opts, None, |d, _| if live {
+                let (r, c) = match sp.as_mut() { Some(sp) => sp.push(d), None => (String::new(), d.to_string()) };
+                if !r.is_empty() { on_delta(&r, &[], true); }
+                let c = plain(&hold.push(&c));
+                if !c.is_empty() { shown.push_str(&c); on_delta(&c, &[], false); }
+            });
             ptok += out.prompt_tokens; gtok += out.gen_tokens;
             energies.push(out.energy.clone());
             // Reasoning first (a thinking model reasons before it calls), then the answer part is parsed:
@@ -2398,12 +2415,22 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
             if mcp_calls.is_empty() {
                 let finish = if calls.is_empty() { out.finish } else { "tool_calls" };
                 // With a call, `content` is the visible text before it (often empty); without, the answer.
-                let text = if calls.is_empty() { if reasoning.is_empty() { out.text } else { answer.trim().to_string() } } else {
+                let text = if calls.is_empty() && live {
+                    let (r, c) = sp.as_mut().map(|sp| sp.finish()).unwrap_or_default();
+                    if !r.is_empty() { on_delta(&r, &[], true); }
+                    let c = plain(&(hold.push(&c) + &hold.rest()));
+                    if !c.is_empty() { on_delta(&c, &[], false); }
+                    (shown + &c).trim_end().to_string()
+                } else if calls.is_empty() { if reasoning.is_empty() { out.text } else { answer.trim().to_string() } } else {
                     let special: Vec<&str> = eng.specials.iter().map(|(t, _)| t.as_str()).collect();
                     let mut t = before_call;
                     for sp in special { t = t.replace(sp, ""); }
                     t.trim().to_string()
                 };
+                if !live {
+                    if !reasoning.is_empty() { on_delta(&reasoning, &[], true); }
+                    if !text.is_empty() { on_delta(&text, &[], false); }
+                }
                 return Ok(ChatResult { text, reasoning, tool_calls: calls, prompt_tokens: ptok, gen_tokens: gtok, finish, logprobs: Vec::new(), energy: sum_energy(&energies), stop_seq: out.stop_seq.clone() });
             }
             messages.push(json!({"role": "assistant", "content": out.text}));
@@ -2460,35 +2487,6 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, stream: &mut TcpSt
     let id = "chatcmpl-ferric";
     let streaming = req["stream"].as_bool().unwrap_or(false);
     let usage = |r: &ChatResult| json!({"prompt_tokens": r.prompt_tokens, "completion_tokens": r.gen_tokens, "total_tokens": r.prompt_tokens + r.gen_tokens});
-    if streaming && has_tools {
-        // A tool call is parsed from the whole output, so the answer exists only at the end — but a client
-        // that asked for a stream must still get SSE (a JSON body breaks it). The tool calls go out as one
-        // delta, with the index/id/type/function shape streaming clients accumulate.
-        let r = run_chat(eng, mcps, &req, |_, _, _| {});
-        write_sse_headers(stream);
-        let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(),
-            "model": eng.name, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-        send_sse(stream, &chunk(json!({"role": "assistant"}), Value::Null));
-        match &r {
-            Err(e) => { send_sse(stream, &json!({"error": {"message": e, "type": "server_error"}})); }
-            Ok(r) if !r.tool_calls.is_empty() => {
-                let calls: Vec<Value> = r.tool_calls.iter().enumerate().map(|(i, c)| json!({"index": i,
-                    "id": c["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{i}")), "type": "function",
-                    "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}})).collect();
-                send_sse(stream, &chunk(json!({"tool_calls": calls}), Value::Null));
-            }
-            Ok(r) => { send_sse(stream, &chunk(json!({"content": r.text}), Value::Null)); }
-        }
-        let finish = r.as_ref().map(|r| r.finish).unwrap_or("stop");
-        let mut last = chunk(json!({}), json!(finish));
-        if let Ok(r) = &r { last["energy"] = r.energy.clone(); }
-        send_sse(stream, &last);
-        if let (Ok(r), true) = (&r, req["stream_options"]["include_usage"].as_bool() == Some(true)) {
-            send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name, "choices": [], "usage": usage(r)}));
-        }
-        let _ = stream.write_all(b"data: [DONE]\n\n");
-        return;
-    }
     if streaming {
         write_sse_headers(stream);
         send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
@@ -2500,6 +2498,15 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, stream: &mut TcpSt
         });
         let (finish, u) = match &r { Ok(r) => (r.finish, Some(usage(r))), Err(_) => ("stop", None) };
         if let Err(e) = &r { send_sse(stream, &json!({"error": {"message": e, "type": "server_error"}})); }
+        // A tool call is parsed from the whole output, so the calls go out at the end as one delta, with the
+        // index/id/type/function shape streaming clients accumulate.
+        if let Ok(r) = &r && !r.tool_calls.is_empty() {
+            let calls: Vec<Value> = r.tool_calls.iter().enumerate().map(|(i, c)| json!({"index": i,
+                "id": c["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{i}")), "type": "function",
+                "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}})).collect();
+            send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
+                "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": Value::Null}]}));
+        }
         let mut last = json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
         if let Ok(r) = &r { last["energy"] = r.energy.clone(); }

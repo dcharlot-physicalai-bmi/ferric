@@ -755,6 +755,19 @@ fn open_one(path: &std::path::Path) -> Result<(HashMap<String, Meta>, Vec<Tensor
     }
 }
 
+/// Where a file is, with every link followed, so that one file under two names is one file.
+///
+/// A link into a store that names its files by what is in them stays a link: the hub's own cache keeps
+/// `model-00001-of-00002.gguf` as a link to `blobs/1a9a…`, and only the link's name says that it is a GGUF
+/// and what its other parts are called. Followed to its end, a model in parts could not be opened.
+pub fn real_path(p: &std::path::Path) -> std::path::PathBuf {
+    let whole = std::fs::canonicalize(p).unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let named = |q: &std::path::Path| q.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !named(p) || named(&whole) { return whole; }
+    let folder = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    match (std::fs::canonicalize(folder), p.file_name()) { (Ok(d), Some(name)) => d.join(name), _ => whole }
+}
+
 /// Rebuild a shard path for `no` (0-based) from any sibling's path.
 ///
 /// `llama-gguf-split` names parts `<prefix>-%05d-of-%05d.gguf`, so the shape is recovered by finding
@@ -2212,5 +2225,34 @@ mod type_name_tests {
             assert_eq!(type_name(ty), Some(n));
         }
         assert_eq!(type_name(1042), None, "an internal id is not a file type");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod real_path_tests {
+    use super::real_path;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_link_into_a_store_keeps_the_name_that_its_parts_are_found_by() {
+        let top = std::env::temp_dir().join(format!("ferric-real-path-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("blobs/1a")).unwrap();
+        std::fs::create_dir_all(top.join("model")).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        // The hub's cache: a name, a link to what is in it, and from there to the store.
+        std::fs::write(top.join("blobs/1a/1a9a"), "one").unwrap();
+        symlink("blobs/1a/1a9a", top.join("d371")).unwrap();
+        let part = top.join("model/m-00001-of-00002.gguf");
+        symlink("../d371", &part).unwrap();
+        assert_eq!(real_path(&part), part);
+        // The same through a link to the folder, and it is one model still.
+        symlink("model", top.join("latest")).unwrap();
+        assert_eq!(real_path(&top.join("latest/m-00001-of-00002.gguf")), part);
+        // A link to a file with a name of its own is that file.
+        std::fs::write(top.join("model/two.gguf"), "two").unwrap();
+        symlink("two.gguf", top.join("model/also.gguf")).unwrap();
+        assert_eq!(real_path(&top.join("model/also.gguf")), top.join("model/two.gguf"));
+        assert_eq!(real_path(&top.join("latest")), top.join("model"));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }

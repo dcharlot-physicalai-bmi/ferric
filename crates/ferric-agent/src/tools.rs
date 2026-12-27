@@ -61,6 +61,11 @@ pub fn parse_tool_calls(text: &str) -> Vec<Value> {
     calls
 }
 
+/// What a call begins with, in every format [`parse_tool_calls_any`] reads: from there on an answer is a call, and not
+/// for showing. A bare object has no such sign, and one format writes the tool's name before it.
+pub const CALL_SIGNS: [&str; 9] = ["<|content_invoke_tool_json|>", "<function=", "<tool_call>", "<|tool_call>", "<|tool_call_start|>",
+    "[TOOL_CALLS]", "<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>", "<|python_tag|>"];
+
 /// **Tool calls in whichever format the model was trained to write** — read from its own chat template,
 /// so the parser must follow the model, not the other way round. Detects, in order:
 ///

@@ -195,7 +195,7 @@ impl Hub {
         card
     }
 
-    fn key_of(p: &Path) -> String { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned() }
+    pub(crate) fn key_of(p: &Path) -> String { ferric_gguf::real_path(p).to_string_lossy().into_owned() }
 }
 
 impl batch::Source for Hub {

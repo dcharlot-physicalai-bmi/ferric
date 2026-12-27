@@ -684,9 +684,12 @@ impl Emitter {
 
     /// `full` is the decode of every accepted token so far. Returns the text that may be released now.
     /// Mirrors the old loop's guard: nothing is released until the decode grows on a char boundary, so a
-    /// multi-byte character split across tokens is never cut.
+    /// multi-byte character split across tokens is never cut. The decode shows the part of one that is there as
+    /// U+FFFD; that waits for the rest. (Released, it was a wrong character, and nothing after it ever came: the
+    /// whole one is longer, so what had been sent no longer ended on a boundary.)
     pub fn update(&mut self, full: &str) -> Option<String> {
         if self.hit_stop { return None; }
+        let full = full.trim_end_matches('\u{FFFD}');
         if !(full.len() > self.text.len() && full.is_char_boundary(self.text.len())) { return None; }
         self.text = full.to_string();
         if self.stop.is_empty() { return self.release(self.text.len()); }
@@ -806,6 +809,45 @@ impl ReasoningSplit {
         let rest = std::mem::take(&mut self.buf);
         if self.inside { self.reasoning.push_str(&rest); (rest, String::new()) } else { self.content.push_str(&rest); (String::new(), rest) }
     }
+}
+
+/// **An answer that may turn into a tool call**, shown as it comes. A call is parsed from the whole answer, and nobody
+/// is to see one being written: from its first sign on everything is held back, and so is what could still become one.
+/// The space before it is held too.
+pub(crate) struct ToolHold { signs: Vec<String>, buf: String, call: bool }
+
+impl ToolHold {
+    pub fn new(tools: &[Value]) -> ToolHold {
+        let mut signs: Vec<String> = ferric_agent::tools::CALL_SIGNS.iter().map(|s| s.to_string()).collect();
+        // Inkling writes the tool's name before the sign.
+        signs.extend(tools.iter().filter_map(|t| t["function"]["name"].as_str()).map(|n| format!("{n}{}", ferric_agent::tools::CALL_SIGNS[0])));
+        ToolHold { signs, buf: String::new(), call: false }
+    }
+
+    /// What can be shown now.
+    pub fn push(&mut self, piece: &str) -> String {
+        self.buf.push_str(piece);
+        if self.call { return String::new(); }
+        let b = &self.buf;
+        let sign = self.signs.iter().filter_map(|s| b.find(s.as_str())).min();
+        let object = b.match_indices('{').find_map(|(i, _)| may_be_call(&b[i + 1..]).map(|sure| (i, sure)));
+        let begun = self.signs.iter().filter_map(|s| (1..s.len().min(b.len() + 1)).rev()
+            .find(|&k| s.is_char_boundary(k) && b.ends_with(&s[..k])).map(|k| b.len() - k)).min();
+        self.call = sign.is_some() || object.is_some_and(|(_, sure)| sure);
+        let cut = [sign, object.map(|(i, _)| i), begun].into_iter().flatten().min().unwrap_or(b.len());
+        let cut = b[..cut].trim_end().len();
+        self.buf.drain(..cut).collect()
+    }
+
+    /// It was no call after all: the rest of the answer.
+    pub fn rest(&mut self) -> String { std::mem::take(&mut self.buf) }
+}
+
+/// Whether what follows a `{` makes it a call written as a bare object: surely, not yet known, or (`None`) not.
+fn may_be_call(after: &str) -> Option<bool> {
+    let after = after.trim_start();
+    ["\"name\"", "\"arguments\"", "\"parameters\"", "\"type\""].iter()
+        .filter_map(|key| if after.starts_with(key) { Some(true) } else { key.starts_with(after).then_some(false) }).max()
 }
 
 /// Is this the Inkling chat template? The reference's own test (`is_inkling_template`).
@@ -981,6 +1023,30 @@ mod tests {
         let mut e = Emitter::new(&["zz".to_string(), "b".to_string()]);
         let out = run(&mut e, &["aaabzz"]);
         assert_eq!(out, "aaa");
+    }
+
+    /// `👋` is three tokens in some vocabularies: its first byte alone, then two, then the last.
+    #[test]
+    fn a_character_in_pieces_waits_until_it_is_whole_and_the_answer_goes_on() {
+        let mut e = Emitter::new(&[]);
+        let sent: Vec<_> = ["Hello! ", "Hello! \u{FFFD}", "Hello! \u{FFFD}", "Hello! 👋", "Hello! 👋 How are you?"].iter().map(|f| e.update(f)).collect();
+        assert_eq!(sent, [Some("Hello! ".to_string()), None, None, Some("👋".to_string()), Some(" How are you?".to_string())]);
+        assert_eq!(e.flush(), None);
+        assert_eq!(e.text, "Hello! 👋 How are you?");
+    }
+
+    #[test]
+    fn an_answer_is_shown_as_it_comes_and_a_call_is_not() {
+        let tools = [serde_json::json!({"function": {"name": "look"}})];
+        let shown = |pieces: &[&str]| { let mut h = ToolHold::new(&tools); (pieces.iter().map(|p| h.push(p)).collect::<Vec<_>>(), h.rest()) };
+        let all = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&["It is ", "high.", " a < b", ", [1]"]), (all(&["It is", " high.", " a < b", ", [1]"]), String::new()));
+        assert_eq!(shown(&["Let me see.\n\n", "<tool", "_call>\n<function=look>", "</function>"]).0, all(&["Let me see.", "", "", ""]));
+        assert_eq!(shown(&["[TOOL", "_BAR] x"]).0, all(&["", "[TOOL_BAR] x"]));
+        assert_eq!(shown(&["look", "<|content_invoke_tool_json|>{}"]).0, all(&["", ""]));
+        assert_eq!(shown(&["look", " there"]).0, all(&["", "look there"]));
+        assert_eq!(shown(&["{", "\n \"na", "me\": \"look\"}"]), (all(&["", "", ""]), "{\n \"name\": \"look\"}".to_string()));
+        assert_eq!(shown(&["fn a() {", " b }"]).0, all(&["fn a()", " { b }"]));
     }
 
     fn split_all(sp: &mut ReasoningSplit, pieces: &[&str]) -> (String, String) {
