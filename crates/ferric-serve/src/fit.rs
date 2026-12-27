@@ -14,8 +14,9 @@
 //!   anything is loaded, and one sentence says why and how much it would take.
 use crate::Model;
 use ferric_gguf::{GgufFile, GgufSource};
-use ferric_llama::fit::{survey, Need};
-use ferric_tensor::bound::margin;
+use ferric_llama::fit::{survey, Need, LEAST_WORK, PER_TOKEN, RUNTIME};
+use ferric_llama::qwen4exp::{hold_whole, Held};
+use ferric_tensor::bound::{self, margin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -30,16 +31,10 @@ const MB: u64 = 1 << 20;
 static BOUND: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// What the runtime takes beside weights and sequences once it has run, whatever the model: compiled
-/// kernels, small constant buffers, a request in hand, and some 300 MB in which Apple's driver keeps small
-/// buffers (heaps of 16 MB, twenty or so, however little is in them). Measured on an M3 Ultra.
-const RUNTIME: u64 = 420 * MB;
-/// And per word of the vocabulary: the tokenizer's tables.
-const PER_TOKEN: u64 = 420;
 /// The least working memory a forward pass is given, and the most. More of it does not make one faster
 /// (16 MB to 256 were tried on a small model, 64 to 800 on a 27B); it only lets a long prompt go through in
 /// longer passes.
-const WORK: (u64, u64) = (64 * MB, 768 * MB);
+const WORK: (u64, u64) = (LEAST_WORK, 768 * MB);
 /// A context shorter than this is not worth serving.
 const SHORTEST: usize = 1024;
 
@@ -53,8 +48,8 @@ pub(crate) fn refused() -> bool { REFUSED.load(Relaxed) }
 pub(crate) fn set(v: &str) -> Result<(), String> {
     let n = match v.trim() {
         "auto" => {
-            let (free, all) = memory().ok_or("--fit-gb auto: this system does not say how much memory is available; give a number")?;
-            let keep = (all / 16).max(2 << 30);
+            let (free, all) = bound::memory().ok_or("--fit-gb auto: this system does not say how much memory is available; give a number")?;
+            let keep = bound::for_others(all);
             let n = free.saturating_sub(keep);
             eprintln!("ferric-serve: --fit-gb auto: {:.1} GB of {:.0} are available, {:.1} are left to others: N = {:.1}",
                       free as f64 / GB, all as f64 / GB, keep as f64 / GB, n as f64 / GB);
@@ -66,29 +61,9 @@ pub(crate) fn set(v: &str) -> Result<(), String> {
         },
     };
     BOUND.store(n, Relaxed);
+    bound::ask(n);
     ferric_llama::qwen35::set_file_weights("on");
     Ok(())
-}
-
-/// `(available, installed)` memory in bytes. Available is what is not in use by programs or the system:
-/// file cache and purgeable memory count as available, since the system gives them up when asked.
-fn memory() -> Option<(u64, u64)> {
-    let all = crate::physical_memory()?;
-    if cfg!(target_os = "macos") {
-        let o = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
-        return Some((all.saturating_sub(vm_stat_used(&String::from_utf8_lossy(&o.stdout))?), all));
-    }
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()?;
-    Some((kb * 1024, all))
-}
-
-/// Bytes in use as `vm_stat` tells it: what programs allocated and cannot be thrown away, what is wired,
-/// and what the compressor holds (Activity Monitor's "Memory Used").
-fn vm_stat_used(out: &str) -> Option<u64> {
-    let page: u64 = out.split("page size of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
-    let n = |what: &str| -> Option<u64> { out.lines().find(|l| l.starts_with(what))?.split(':').nth(1)?.trim().trim_end_matches('.').parse().ok() };
-    Some((n("Anonymous pages")?.saturating_sub(n("Pages purgeable")?) + n("Pages wired down")? + n("Pages occupied by compressor")?) * page)
 }
 
 /// How a model is to be run within the bound.
@@ -205,14 +180,23 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     };
     // Asked for below where it is needed; another model may have been loaded with it.
     ferric_llama::inkling2::leave_experts_in_file(false);
+    hold_whole(None);
     let (mut model, mut need) = run("on")?;
     let (mut copies, mut mode) = (None, "on");
-    if !in_place(ctx, &g) {
+    let of_qwen4 = |m: &Model| if let Model::Qwen4(m) = m { Some(m.held()) } else { None };
+    // Qwen4's loader has decided for itself (`Qwen4Exp::choose`), and copies its experts where it must.
+    if !in_place(ctx, &g) && of_qwen4(&model) != Some(Held::Experts) {
         // This machine would copy every weight it is told to read from the file, so it had better pack them.
         if need.filed > 0 { (model, need) = run("off")?; }
         copies = Some(format!("{:?} on this machine copies weights and cannot read them from the file in place", ctx.backend));
     }
     let mut p = weigh(&model, need, copies.clone())?;
+    if p.is_err() && copies.is_none() && of_qwen4(&model) == Some(Held::Whole) {
+        // With its picture tower beside it, it does not fit after all.
+        hold_whole(Some(false));
+        (model, need) = run("on")?;
+        p = weigh(&model, need, None)?;
+    }
     if p.is_err() && copies.is_none() && matches!(model, Model::Inkling2(..)) {
         // Its experts are twice as fast packed, so they stay in the file only where they must.
         ferric_llama::inkling2::leave_experts_in_file(true);
@@ -235,6 +219,7 @@ pub(crate) fn plan(ctx: &Arc<ferric_core::Context>, path: &str, name: &str, aske
     }
     let p = p.map_err(refuse)?;
     ferric_llama::qwen35::set_file_weights(if need.filed == 0 { "off" } else { mode });
+    if let Some(held) = of_qwen4(&model) { hold_whole(Some(held == Held::Whole)); }
     begin(ctx, n, &p);
     drop(model);
     // A mixture leaves most of its weights alone; a dense model wants every one of them for every token.
@@ -259,12 +244,12 @@ static ROWS: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
 pub(crate) fn rows() -> usize { ROWS[0].load(Relaxed) }
 pub(crate) fn logit_rows() -> usize { ROWS[1].load(Relaxed) }
 /// Between two passes of a long prompt: see what the sequence has grown to before the next.
-pub(crate) fn between_passes() { if let Some(c) = CTX.get() { ferric_tensor::bound::settle(c); } }
+pub(crate) fn between_passes() { if let Some(c) = CTX.get() { bound::settle(c); } }
 static CTX: std::sync::OnceLock<Arc<ferric_core::Context>> = std::sync::OnceLock::new();
 
 fn begin(ctx: &Arc<ferric_core::Context>, n: u64, p: &Plan) {
     let _ = CTX.set(ctx.clone()); // the server has one
-    ferric_tensor::bound::set(Some(ferric_tensor::bound::Bound { total: n, work: p.work, settled: p.fixed }));
+    bound::set(Some(bound::Bound { total: n, work: p.work, settled: p.fixed }));
     ROWS[0].store(p.rows, Relaxed);
     ROWS[1].store(p.logit_rows, Relaxed);
 }
@@ -296,7 +281,7 @@ pub(crate) fn metrics() -> String {
     let gauge = |name: &str, help: &str, v: u64| format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n");
     gauge("ferric_memory_charged_bytes", "What the system charges this process for (weights read from the model file are not in it).", now)
         + &gauge("ferric_weights_held_bytes", "Weights of the model file held as device buffers.", ferric_tensor::filew::held().0)
-        + &gauge("ferric_memory_peak_bytes", "The most those two came to together so far.", ferric_tensor::bound::peak())
+        + &gauge("ferric_memory_peak_bytes", "The most those two came to together so far.", bound::peak())
         + &if on() { gauge("ferric_memory_bound_bytes", "What they are kept within (--fit-gb).", BOUND.load(Relaxed)) } else { String::new() }
 }
 
@@ -368,15 +353,6 @@ mod tests {
         assert_eq!(longest(1000, 49_950, per), 499);
         assert_eq!(longest(1_000_000, 1_000_000, per), 9984);
         assert_eq!(longest(1000, 50, per), 0);
-    }
-
-    #[test]
-    fn memory_in_use_is_read_from_vm_stat() {
-        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                              100.\n\
-                   Pages wired down:                         30.\nPages purgeable:                           5.\nAnonymous pages:                          60.\n\
-                   Pages stored in compressor:              900.\nPages occupied by compressor:             10.\n";
-        assert_eq!(vm_stat_used(out), Some((60 - 5 + 30 + 10) * 16384));
-        assert_eq!(vm_stat_used("no such thing"), None);
     }
 
     #[test]

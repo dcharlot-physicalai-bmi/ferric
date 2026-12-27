@@ -83,8 +83,9 @@ struct Stage { buf: Buffer, sent: Option<wgpu::SubmissionIndex> }
 /// Upload memory, twice. One turn of a long prompt loads no more than fits it, so that the device works on one turn
 /// while the next one is read.
 const STAGE: u64 = 32 << 20;
-/// Above the size up to which the graphics layer puts several buffers into one block of device memory.
-const ARENA: u64 = 512 << 20;
+/// About how large a buffer with places is: above the size up to which the graphics layer puts several buffers into one
+/// block of device memory, and below what a device may refuse.
+const ARENA: std::ops::Range<u64> = 512 << 20..1 << 30;
 /// What a bound range of a buffer starts on.
 const ALIGN: u64 = 256;
 
@@ -121,13 +122,14 @@ impl Slots {
         self.arenas[arena].blocks.iter().flat_map(|b| self.blocks[*b].from.iter().flat_map(|s| s.bytes())).map(|x| (x * n as u64).next_multiple_of(ALIGN)).sum()
     }
 
-    /// Hold no more than `room` bytes of experts. The first time, and with `grow` (between conversations) also when there is
+    /// Hold no more than `room` bytes of experts (`None`: nothing says how many, so all of them or what there is). The first time, and with `grow` (between conversations) also when there is
     /// room for a fifth more, as many as go into it. Never fewer than a row picks.
     pub fn fit(&mut self, ctx: &Context, k: &Kernels, bufs: &ExpertBufs, room: Option<u64>, grow: bool) -> Result<(), String> {
         let room = room.unwrap_or(u64::MAX);
         let first = self.arenas.is_empty();
         if first {
-            let n = self.of(self.n_expert).min(room).div_ceil(ARENA).clamp(1, 8.min(self.blocks.len() as u64)) as usize;
+            let all = self.of(self.n_expert).min(room);
+            let n = all.div_ceil(ARENA.start).min(8).max(all.div_ceil(ARENA.end.min(ctx.device.limits().max_buffer_size / 2))).clamp(1, self.blocks.len() as u64) as usize;
             // Neighbouring blocks lie apart, so that losing one buffer's experts is spread over the model.
             self.arenas = (0..n).map(|a| Arena { places: 0, buf: None, blocks: (a..self.blocks.len()).step_by(n).collect() }).collect();
             for (i, b) in self.blocks.iter_mut().enumerate() { b.arena = i % n; }

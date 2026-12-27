@@ -106,6 +106,73 @@ pub fn limit_work(ctx: &Context, work: u64) {
     if !on() && matches!(ctx.backend, wgpu::Backend::Metal) { WORK.store(work, Relaxed); }
 }
 
+// ---- before a model is loaded ----------------------------------------------------------------
+
+/// What the process will be kept within, said before anything is known about the model; 0 for nothing said.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+/// `total` bytes are what this process is going to be kept within ([`set`], once it is known how).
+pub fn ask(total: u64) { ASKED.store(total, Relaxed); }
+/// Whether there is, or is going to be, a bound.
+pub fn asked() -> bool { ASKED.load(Relaxed).max(TOTAL.load(Relaxed)) > 0 }
+
+/// How many bytes a model that is about to be loaded may take, everything it needs to run included: what is left of
+/// the bound, or without one what is available now less what is left to others. `None` where the system does not say.
+pub fn may_take(ctx: &Context) -> Option<u64> {
+    let total = match TOTAL.load(Relaxed) { 0 => ASKED.load(Relaxed), n => n };
+    let free = if total > 0 { total.saturating_sub(margin(total) + crate::filew::footprint().unwrap_or(0)) } else {
+        // A card with memory of its own: the machine's says nothing about it.
+        if ctx.device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu { return None; }
+        let (free, all) = memory()?;
+        free.saturating_sub(for_others(all))
+    };
+    Some(free.min(driver_most(ctx)))
+}
+/// Metal keeps no more than this in memory for the device at once, whatever is free; past it, buffers go in and out.
+#[cfg(target_os = "macos")]
+fn driver_most(ctx: &Context) -> u64 {
+    use objc2_metal::MTLDevice;
+    // SAFETY: the device is only asked for a number.
+    let Some(hal) = (unsafe { ctx.device.as_hal::<wgpu::hal::api::Metal>() }) else { return u64::MAX };
+    let d = hal.raw_device();
+    match d.recommendedMaxWorkingSetSize() { 0 => u64::MAX, most => most.saturating_sub(d.currentAllocatedSize() as u64) }
+}
+#[cfg(not(target_os = "macos"))]
+fn driver_most(_: &Context) -> u64 { u64::MAX }
+
+/// What is left to other programs where nobody says how much this one may use: a sixteenth of the machine's memory,
+/// 2 GB at the least.
+pub fn for_others(installed: u64) -> u64 { (installed / 16).max(2 << 30) }
+
+/// The machine's memory in bytes.
+pub fn installed() -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let o = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        return String::from_utf8_lossy(&o.stdout).trim().parse().ok();
+    }
+    meminfo("MemTotal:")
+}
+fn meminfo(what: &str) -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    Some(m.lines().find(|l| l.starts_with(what))?.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+/// `(available, installed)` memory in bytes. Available is what is not in use by programs or the system:
+/// file cache and purgeable memory count as available, since the system gives them up when asked.
+pub fn memory() -> Option<(u64, u64)> {
+    let all = installed()?;
+    if cfg!(target_os = "macos") {
+        let o = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
+        return Some((all.saturating_sub(vm_stat_used(&String::from_utf8_lossy(&o.stdout))?), all));
+    }
+    Some((meminfo("MemAvailable:")?, all))
+}
+/// Bytes in use as `vm_stat` tells it: what programs allocated and cannot be thrown away, what is wired,
+/// and what the compressor holds (Activity Monitor's "Memory Used").
+fn vm_stat_used(out: &str) -> Option<u64> {
+    let page: u64 = out.split("page size of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
+    let n = |what: &str| -> Option<u64> { out.lines().find(|l| l.starts_with(what))?.split(':').nth(1)?.trim().trim_end_matches('.').parse().ok() };
+    Some((n("Anonymous pages")?.saturating_sub(n("Pages purgeable")?) + n("Pages wired down")? + n("Pages occupied by compressor")?) * page)
+}
+
 /// Whether a bound is set.
 pub fn on() -> bool { TOTAL.load(Relaxed) > 0 }
 
@@ -295,6 +362,22 @@ mod tests {
             assert!((0..5 << 20).step_by(4093).all(|i| *z.add(i) == 0));
             a.dealloc(z, of(5 << 20));
         }
+    }
+
+    #[test]
+    fn memory_in_use_is_read_from_vm_stat() {
+        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                              100.\n\
+                   Pages wired down:                         30.\nPages purgeable:                           5.\nAnonymous pages:                          60.\n\
+                   Pages stored in compressor:              900.\nPages occupied by compressor:             10.\n";
+        assert_eq!(vm_stat_used(out), Some((60 - 5 + 30 + 10) * 16384));
+        assert_eq!(vm_stat_used("no such thing"), None);
+    }
+
+    #[test]
+    fn what_may_be_taken_leaves_something_to_others() {
+        assert_eq!((for_others(16 << 30), for_others(256 << 30)), (2 << 30, 16 << 30));
+        let (free, all) = memory().expect("this system says");
+        assert!(free > 0 && free <= all, "{free} of {all}");
     }
 
     #[test]

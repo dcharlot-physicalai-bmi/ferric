@@ -274,15 +274,11 @@ fn expert_files(g: &impl GgufSource, c: &Cfg) -> Result<Vec<q4x::slots::BlockFil
 }
 
 impl Dev {
-    pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str) -> Result<Dev, String> {
+    pub fn load(ctx: &Arc<Context>, g: &impl GgufSource, c: &Cfg, head: &str, picked: bool) -> Result<Dev, String> {
         let dims = dims(c)?;
         let k = Kernels::new(ctx, &dims)?; // first: if the device cannot run them, nothing has been read yet
         let mut layers = Vec::with_capacity(c.n_layer);
         // Every matrix of the blocks and the head (their vectors are too small to matter).
-        #[cfg(not(target_arch = "wasm32"))]
-        let picked = crate::qwen35::experts_when_picked();
-        #[cfg(target_arch = "wasm32")]
-        let picked = false;
         let expected = (0..c.n_layer).flat_map(|il| BLOCK_MATS.iter().filter(|n| !(picked && n.ends_with("_exps"))).map(move |n| format!("blk.{il}.{n}.weight"))).chain([head.to_string()])
             .filter_map(|n| g.tensor(&n).and_then(|t| ferric_gguf::type_size(t.ggml_type, t.dims.iter().product::<u64>() as usize).ok())).sum::<usize>() as u64;
         let src = From::new(ctx, g, expected, picked);
@@ -365,7 +361,9 @@ impl Dev {
         // A conversation that begins will go on for a while: places made now need not go at its next step.
         let begins = caches.iter().all(|c| c.pos == 0);
         if begins { takes = takes.max(self.state_bytes(2 * CELLS)); }
-        slots.fit(&self.ctx, &self.k, &expert_bufs(w), ferric_tensor::filew::room_beside(takes), begins).unwrap_or_else(|e| panic!("qwen4exp: {e}"));
+        // With no bound, what the machine has left when a conversation begins.
+        let room = ferric_tensor::filew::room_beside(takes).or_else(|| if begins { ferric_tensor::bound::may_take(&self.ctx).map(|m| (m + slots.bytes()).saturating_sub(takes)) } else { None });
+        slots.fit(&self.ctx, &self.k, &expert_bufs(w), room, begins).unwrap_or_else(|e| panic!("qwen4exp: {e}"));
     }
 
     /// The routed experts of block `il` for `t` rows whose picks have been made: they come back to the host, what is

@@ -23,7 +23,7 @@ use ferric_core::Context;
 #[path = "q4x_slots.rs"]
 pub mod slots;
 
-/// The fabric whose defaults are left as they are (see `Qwen4Exp::wants_device`).
+/// The fabric on which a few defaults elsewhere differ.
 pub const METAL: wgpu::Backend = wgpu::Backend::Metal;
 
 /// Copy the first `n` f32s of `src` to element `at` of `dst` (submits what was batched first).
@@ -110,7 +110,7 @@ pub type FilePart = (std::path::PathBuf, u64, u64);
 /// fills with zeros, a third splitting blocks); this keeps two upload buffers for the whole load and reuses them.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Loader<'a> { ctx: &'a Context, stage: [Buffer; 2], sent: std::cell::RefCell<[Option<wgpu::SubmissionIndex>; 2]>, turn: std::cell::Cell<usize>, threads: usize,
-                         pool: std::cell::RefCell<Pool> }
+                         pool: std::cell::RefCell<Pool>, bufs: std::cell::RefCell<Vec<Buffer>> }
 
 /// Upload memory, and the largest piece of a file one thread takes at a time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,10 +120,28 @@ const PIECE: usize = 2 << 20;
 
 /// Weights lie one after the other in a few large buffers. The graphics layer gives a buffer of up to 256 MB a block of
 /// device memory of that size to itself when it does not fit one it has, so a 150 MB tensor took 256 MB: 1.6 times the
-/// model, and on an NVIDIA Thor 16 of the 20 seconds a load took went into finding that memory.
+/// model, and on an NVIDIA Thor 16 of the 20 seconds a load took went into finding that memory. A tensor goes into the
+/// first of them with room for it.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct Pool { buf: Option<Buffer>, used: u64, left: u64 }
+struct Pool { /** Each one's size and how much of it is in use. */ bufs: Vec<(u64, u64)>, /** Still to come. */ left: u64, /** The largest there can be. */ most: u64 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Pool {
+    /// Where `len` bytes go: in which buffer, from where, and whether that buffer is a new one.
+    fn place(&mut self, len: u64) -> (usize, u64, bool) {
+        let at = self.bufs.iter().position(|(size, used)| size - used >= len);
+        let new = at.is_none();
+        let i = at.unwrap_or_else(|| {
+            // What is still to come, with a little for what the tensors' ends waste; never less than what is asked for.
+            self.bufs.push(((self.left + self.left / 64 + (1 << 20)).min(self.most).max(len).next_multiple_of(256), 0));
+            self.bufs.len() - 1
+        });
+        let off = self.bufs[i].1;
+        // 256: the largest alignment a device may ask of a bound range.
+        self.bufs[i].1 = (off + len).next_multiple_of(256);
+        self.left = self.left.saturating_sub(len);
+        (i, off, new)
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 const POOL: u64 = 1 << 30;
 
@@ -174,23 +192,18 @@ impl<'a> Loader<'a> {
         let stage = [0, 1].map(|_| ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.stage"), size: if crate::survey::on() { 256 } else { STAGE as u64 },
             usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
         Loader { ctx, stage, sent: Default::default(), turn: Default::default(), threads: std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12),
-                 pool: std::cell::RefCell::new(Pool { buf: None, used: 0, left: expected }) }
+                 pool: std::cell::RefCell::new(Pool { bufs: Vec::new(), left: expected, most: POOL.min(ctx.device.limits().max_buffer_size) }), bufs: Default::default() }
     }
     /// Room for `len` bytes.
     fn room(&self, len: u64) -> Part {
-        let mut p = self.pool.borrow_mut();
-        if p.buf.as_ref().is_none_or(|b| b.size() - p.used < len) {
-            // What is still to come, with a little for what the tensors' ends waste; never less than what is asked for.
-            let size = (p.left + p.left / 64 + (1 << 20)).min(POOL).min(self.ctx.device.limits().max_buffer_size).max(len).next_multiple_of(256);
-            p.buf = Some(self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size,
+        let mut pool = self.pool.borrow_mut();
+        let mut bufs = self.bufs.borrow_mut();
+        let (i, off, new) = pool.place(len);
+        if new {
+            bufs.push(self.ctx.device.create_buffer(&wgpu::BufferDescriptor { label: Some("q4x.w"), size: pool.bufs[i].0,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
-            p.used = 0;
         }
-        let part = Part { buf: p.buf.clone().expect("just made"), off: p.used, len };
-        // 256: the largest alignment a device may ask of a bound range.
-        p.used = (p.used + len).next_multiple_of(256);
-        p.left = p.left.saturating_sub(len);
-        part
+        Part { buf: bufs[i].clone(), off, len }
     }
 
     /// The tensors `parts`, all of one format and width, stacked on the output side. `Ok(None)`: a format or a size these
@@ -205,8 +218,9 @@ impl<'a> Loader<'a> {
         let blocks = rows * (cols / per);
         if (blocks * a) as u64 > self.ctx.max_binding { return Ok(None); }
         if crate::survey::on() {
-            // Nothing is read: the matrix is measured, and has its shape and a few bytes to bind.
-            crate::survey::read_straight((blocks * (a + b)) as u64);
+            // Nothing is read: the matrix takes its place in buffers that are not made, and has its shape and a few bytes to bind.
+            let mut pool = self.pool.borrow_mut();
+            for n in [a, b].into_iter().filter(|n| *n > 0) { let (i, _, new) = pool.place((blocks * n) as u64); if new { crate::survey::read_straight(pool.bufs[i].0); } }
             let n = if b > 0 { 2 } else { 1 };
             return Ok(Some(Mat { fmt, rows, cols, bufs: (0..n).map(|_| Part::whole(crate::empty(self.ctx, 64))).collect() }));
         }

@@ -538,6 +538,9 @@ fn holding<R>(f: impl FnOnce(&mut Holding) -> R) -> R {
 /// weights included; with both set the smaller room counts.
 pub fn set_budget(bytes: Option<u64>) { holding(|h| { h.budget_read = true; h.budget = bytes; }); }
 
+/// And that bound, if there is one.
+pub fn budget() -> Option<u64> { holding(|h| h.budget) }
+
 /// `(bytes held as device buffers now, spans let go so far)`. Reporting only.
 pub fn held() -> (u64, u64) { holding(|h| (h.bytes + SLOTS.load(std::sync::atomic::Ordering::Relaxed), h.releases)) }
 

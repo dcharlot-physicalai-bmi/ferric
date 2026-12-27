@@ -155,8 +155,8 @@ def run(binary, model, label, extra, n, env):
         ready = time.time() - t0
         now, peak, read = rusage(p.pid)
         out = {"texts": [], "peak": 0, "held": 0}
-        log.seek(0); said = [l for l in log.read().splitlines() if "holding at most" in l]
-        print(f"{label}: ready in {ready:.1f} s; charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + (f"\n    {said[0]}" if said else ""))
+        log.seek(0); said = [l for l in log.read().splitlines() if "holding at most" in l or l.startswith("qwen4exp:")]
+        print(f"{label}: ready in {ready:.1f} s; charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + "".join(f"\n    {l}" for l in said))
         for name, prompt in PROMPTS:
             text, first, rate, usage = ask(port, prompt, n)
             now, peak, read2 = rusage(p.pid)
@@ -165,6 +165,8 @@ def run(binary, model, label, extra, n, env):
                   f"charged {now/GB:.2f} GB, peak {peak/GB:.2f}" + (f", with held {both/GB:.2f} (weights held now {held/GB:.2f})" if both else "") + f"; read {(read2-read)/GB:.2f} GB")
             read = read2
             out["texts"].append(text)
+            if not text:
+                log.seek(0); print("      no text; the server's last words: " + " | ".join(log.read().strip().splitlines()[-3:])[-900:])
         def more(what, f):
             t = time.time()
             out["texts"] += f()
