@@ -55,7 +55,7 @@ for name, path, q, n, effort in jobs:
     if name in ("circle", "page"): pics[name] = r["messages"][0]["content"][0]
 # Several pictures in one conversation: beside each other in both orders, and one a turn with words between.
 which = {"type": "text", "text": "Which of these two pictures has words in it, the first or the second? Answer with one word."}
-ask = lambda name, messages: json.dump({"model": "check", "max_tokens": 80, "temperature": 0, "chat_template_kwargs": {"reasoning_effort": "none"}, "messages": messages}, open(f"{out}/{name}.req", "w"))
+ask = lambda name, messages: json.dump({"model": "check", "max_tokens": 300, "temperature": 0, "chat_template_kwargs": {"reasoning_effort": "none"}, "messages": messages}, open(f"{out}/{name}.req", "w"))
 ask("two", [{"role": "user", "content": [pics["circle"], pics["page"], which]}])
 ask("two-turned", [{"role": "user", "content": [pics["page"], pics["circle"], which]}])
 ask("three-turns", [{"role": "user", "content": [pics["circle"], {"type": "text", "text": "What is this?"}]}, {"role": "assistant", "content": "A shape."},
