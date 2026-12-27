@@ -105,6 +105,7 @@ pub mod hyv4;
 pub mod glimmer_vision; // Muse Glimmer ViT: mmproj in, image tokens out
 /// Qwen3-VL vision tower — patch embed, 24 blocks, 2x2 merge, merger + 3 deepstack mergers.
 pub mod qwen3vl_vision;
+pub mod depthpro2; // Apple Depth Pro 2: a picture in, how far away every pixel is out
 /// Qwen3-VL image preprocessing — smart_resize, patch rows. Resampler NOT included.
 pub mod qwen3vl_image;
 /// Qwen3-VL mRoPE position index for mixed text+image sequences.

@@ -290,13 +290,13 @@ impl VisionTower {
 }
 
 /// Scores per buffer in [`full_attention`]: half a GiB of f32.
-const MAX_SCORES: usize = 1 << 27;
+pub(crate) const MAX_SCORES: usize = 1 << 27;
 
 /// Full attention, `[T, heads*dh]`, with the queries taken in groups so that no buffer of scores is
 /// larger than half a GiB: a picture of 2,048 tokens is 8,192 patches, whose scores in one piece
 /// would be 4 GiB, past what a device binds, and one dispatch long enough to trip a display driver's
 /// watchdog. Every query row is computed on its own, so the grouping does not change the result.
-fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize, max_scores: usize) -> Tensor {
+pub(crate) fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize, max_scores: usize) -> Tensor {
     let t = q.shape[0];
     let group = (max_scores / (heads * t)).max(1);
     if t <= group { return ferric_tensor::nn::bidirectional_attention(q, k, v, heads, heads); }

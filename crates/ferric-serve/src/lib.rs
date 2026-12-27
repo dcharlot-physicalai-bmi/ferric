@@ -61,6 +61,7 @@ mod genopts;
 mod energy;
 mod dialects;
 mod audio;
+mod depth;
 mod ollama;
 mod models;
 mod images;
