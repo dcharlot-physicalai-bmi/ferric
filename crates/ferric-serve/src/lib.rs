@@ -1773,9 +1773,8 @@ fn now_unix() -> u64 { 1_700_000_000 } // static stamp (no wall clock needed for
 /// (no reqwest/hf-hub to vendor); a pure-Rust HTTPS client is the follow-up when the vendor tree grows.
 fn resolve_model(spec: &str) -> String {
     if std::path::Path::new(spec).exists() { return spec.to_string(); }
-    let (repo, file) = match spec.split_once(':') { Some((r, f)) => (r.to_string(), Some(f.to_string())), None => (spec.to_string(), None) };
-    if !repo.contains('/') { eprintln!("ferric-serve: '{spec}' is neither a local file nor an HF repo (owner/repo)"); std::process::exit(1); }
-    let file = file.unwrap_or_else(|| pick_gguf(&repo));
+    let Some((repo, file)) = hub_ref(spec) else { eprintln!("ferric-serve: '{spec}' is neither a local file nor an HF repo (owner/repo)"); std::process::exit(1) };
+    let file = file.map_or_else(|| pick_gguf(repo), str::to_string);
     let dir = format!("{}/{}", models::hub_dir().display(), repo.replace('/', "_"));
     std::fs::create_dir_all(&dir).ok();
     let dest = format!("{dir}/{}", file.rsplit('/').next().unwrap_or(&file));
@@ -1785,6 +1784,15 @@ fn resolve_model(spec: &str) -> String {
     let ok = std::process::Command::new("curl").args(["-L", "-f", "--progress-bar", "-C", "-", "-o", &dest, &url]).status().map(|s| s.success()).unwrap_or(false);
     if !ok { eprintln!("ferric-serve: download failed ({url})"); std::process::exit(1); }
     dest
+}
+
+/// `owner/repo[:file.gguf]` as (repo, file). `None` for anything else: a path to a file that is not there names
+/// folders of this machine, and is not to be looked up on another.
+fn hub_ref(spec: &str) -> Option<(&str, Option<&str>)> {
+    let (repo, file) = spec.split_once(':').map_or((spec, None), |(r, f)| (r, Some(f)));
+    let (owner, name) = repo.split_once('/')?;
+    let word = |w: &str| w.starts_with(|c: char| c.is_ascii_alphanumeric()) && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    (word(owner) && word(name) && !name.ends_with(".gguf")).then_some((repo, file))
 }
 
 /// Query the HF model API for a repo's file list and pick a GGUF (prefer Q4_K_M, else the first).
@@ -2723,6 +2731,15 @@ mod tests {
     /// output, which is exactly the failure class that survives "curl it and look".
     /// `encoding_format: "base64"` is what the official OpenAI Python client asks for by default; a
     /// wrong encoder returns vectors that decode to different floats with no error.
+    #[test]
+    fn only_an_owner_and_a_repo_are_looked_up_online() {
+        assert_eq!(hub_ref("unsloth/Qwen3-0.6B-GGUF"), Some(("unsloth/Qwen3-0.6B-GGUF", None)));
+        assert_eq!(hub_ref("a/b.c:sub/x-Q4_K_M.gguf"), Some(("a/b.c", Some("sub/x-Q4_K_M.gguf"))));
+        for path in ["/Users/me/models/x.gguf", "/Users/x.gguf", "/x", "models/x.gguf", "./x/y", "../x", "~/x", "a/b/c", "x.gguf", "a/", "C:/x/y.gguf", "a b/c"] {
+            assert_eq!(hub_ref(path), None, "{path}");
+        }
+    }
+
     #[test]
     fn prompt_lookup_drafts_what_followed_the_longest_recent_match() {
         use super::lookup_draft;
