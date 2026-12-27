@@ -38,6 +38,7 @@ pub fn linear_factored_act(x: &Tensor, u: &Tensor, v: &Tensor, act: u32) -> Tens
 /// Causal multi-head attention with grouped-query attention, composed from general ops (+ fused
 /// softmax). q is [T, n_heads·dh]; k/v are [T, n_kv_heads·dh]. Returns [T, n_heads·dh].
 pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize, softcap: f32) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, 0, softcap) { return y; }
     let t = q.shape[0];
     let d = q.shape[1];
     let dh = d / n_heads;
@@ -120,6 +121,7 @@ fn softcapped(scores: Tensor, cap: f32) -> Tensor { if cap > 0.0 { scores.softca
 /// `window == 0` is full causal. Masking older keys in the full cache is identical to a rolling window
 /// cache (they contribute 0), so this is exact — just not memory-optimized.
 pub fn causal_attention_win(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize, window: usize, softcap: f32) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, window, softcap) { return y; }
     let t = q.shape[0];
     // The cache may hold MORE rows than this query block: chunked prefill feeds `t` new rows against
     // a cache already `s` long. This used to reshape k/v to [t, ..] unconditionally, which panics on
@@ -146,6 +148,7 @@ pub fn causal_attention_win(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, 
 /// Sliding-window single-query decode: the new query (at position S−1) attends to the last `window`
 /// cached keys only. `window == 0` or `window >= S` → no masking (identical to `decode_attention`).
 pub fn decode_attention_win(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize, window: usize, softcap: f32) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, window, softcap) { return y; }
     let s = k.shape[0];
     if window == 0 || window >= s { return decode_attention(q, k, v, n_heads, n_kv_heads, softcap); }
     let d = q.shape[1];
@@ -263,6 +266,7 @@ pub fn swa_schedule(n_layer: usize, pattern: Option<usize>, dense_first: bool) -
 /// q is [1, n_heads·dh]; k/v are the cache [S, n_kv_heads·dh]. No mask (cache precedes the query).
 /// Composed from general ops — the KV-cache decode path, no bespoke kernel.
 pub fn decode_attention(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize, softcap: f32) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, 0, softcap) { return y; }
     let dh = q.shape[1] / n_heads;
     // Fused single-pass kernel collapses the ~12-dispatch composed path into one
     // workgroup-per-head kernel; keys stream in chunks with online softmax, so any cache length works.
@@ -369,6 +373,7 @@ pub fn chunked_attention(
     n_kv_heads: usize,
     softcap: f32,
 ) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, 0, softcap) { return y; }
     let (tq, d) = (q.shape[0], q.shape[1]);
     let tkv = k.shape[0];
     assert!(tkv >= tq, "chunked_attention: {tq} queries against a shorter {tkv}-key history");
@@ -603,6 +608,7 @@ pub fn gdn_post(o: &Tensor, proj: &Tensor, norm: &Tensor, z_off: usize, eps: f32
 /// `s ≥ t` keys/values whose last `t` rows are the queries' own positions. Query `i` attends keys
 /// `j ≤ s−t+i`. Identical math to `causal_attention` when `s == t`.
 pub fn causal_attention_kv(q: &Tensor, k: &Tensor, v: &Tensor, n_heads: usize, n_kv_heads: usize, softcap: f32) -> Tensor {
+    if let Some(y) = q.attention(k, v, n_heads, n_kv_heads, 0, softcap) { return y; }
     let t = q.shape[0];
     let d = q.shape[1];
     let s = k.shape[0];

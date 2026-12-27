@@ -37,8 +37,7 @@ impl M {
             (M::Dense(m), C::Dense(c)) => m.forward_cached_last_host(ids, c),
             (M::Hybrid(m), C::Hybrid(c)) => {
                 let nv = m.cfg.n_vocab;
-                let full = m.forward_cached(ids, c, m.cfg.n_layer);
-                pollster::block_on(full.reshape(&[ids.len(), nv]).narrow(0, ids.len() - 1, 1).contiguous().to_vec())
+                pollster::block_on(m.forward_cached_last(ids, c, m.cfg.n_layer).to_vec())
             }
             _ => unreachable!(),
         }

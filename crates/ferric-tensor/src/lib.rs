@@ -34,6 +34,7 @@ pub mod survey; // what a loader will hold, found by running it on nothing
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time
+mod attn; // causal attention in one kernel for every head width, off Metal
 pub mod nn; // transformer blocks expressed on the general runtime
 pub mod optim; // optimizers (Adam)
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
@@ -917,6 +918,7 @@ impl Tensor {
     /// as long as the same prompt prefilled whole. `off = 0` is the full-prefill kernel instruction for
     /// instruction (plus one add), so full prefill is unchanged bit for bit.
     pub fn flash_attention_prefill_at(&self, k: &Tensor, v: &Tensor, nh: usize, nkv: usize, dh: usize, off: usize) -> Tensor {
+        if let Some(y) = self.attention(k, v, nh, nkv, 0, 0.0) { return y; }
         let (q, k, v) = (self.contiguous(), k.contiguous(), v.contiguous());
         let t = q.shape[0];
         assert!(dh <= 128 && t <= 65535, "flash prefill: head_dim ≤ 128, T ≤ 65535");
@@ -939,6 +941,7 @@ impl Tensor {
     /// model has attention in every layer. Any cache length S (keys stream in 2048-key chunks with
     /// online softmax — O(dh) state, no S cap). Returns [1, nh·dh].
     pub fn fused_decode_attention(&self, k: &Tensor, v: &Tensor, nh: usize, nkv: usize, dh: usize) -> Tensor {
+        if let Some(y) = self.attention(k, v, nh, nkv, 0, 0.0) { return y; }
         let (q, k, v) = (self.contiguous(), k.contiguous(), v.contiguous());
         let s = k.numel() / (nkv * dh);
         assert!(dh <= 128, "fused_decode_attention: head_dim ≤ 128");
@@ -2442,7 +2445,6 @@ pub(crate) fn flush_batch(ctx: &Context) {
 }
 
 /// Submit what an open [`batch`] holds so far and leave it open.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn submit_open(ctx: &Context) {
     let Some(segs) = BATCH.with(|b| b.borrow_mut().as_mut().map(std::mem::take)) else { return };
     BATCH_MS.set(0.0);
@@ -2474,6 +2476,7 @@ fn submit_segments(ctx: &Context, segs: Vec<Seg>) {
 
 pub fn batch<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
     if submit_separately() { return f(); }
+    if PASS.get().is_some() { return batch_of_pass(ctx, f); }
     // Re-entrant safe: an inner batch() just joins the outer one.
     let outermost = BATCH.with(|b| {
         if b.borrow().is_some() { false } else {
@@ -2499,6 +2502,44 @@ pub fn batch_through<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
     r
 }
 thread_local! { static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Metal, whose kernels and submissions were chosen by measurement there, and the browser, which shares them: what was
+/// done for other devices since is not for these.
+pub fn as_measured_on_metal(ctx: &Context) -> bool { matches!(ctx.backend, wgpu::Backend::Metal | wgpu::Backend::BrowserWebGpu) }
+
+/// **A whole forward pass in a few submissions**, whatever its layers do: inside `f` a [`batch`] ends without being
+/// submitted, and what has gathered goes out after the first of them, then after two more, four more, and so on up to 32. So the
+/// device starts at once and stays ahead of the host. A submission costs the host about a millisecond where a model is large
+/// (a Radeon 8060S with a 27B: 66 of the 160 ms a token took); the budget that keeps submissions short stands as it is.
+///
+/// Off Metal only, where a pass was one submission a layer and stays so, and not under a memory bound ([`bound::set`]), which
+/// has its own say in what goes out when. For a model that keeps its weights, and whose passes write no buffer from the
+/// host that work already recorded reads.
+pub fn pass<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    if bound::on() { return f(); }
+    if as_measured_on_metal(ctx) || submit_separately() || BATCH.with(|b| b.borrow().is_some()) { return f(); }
+    PASS.set(Some((0, 1)));
+    let before = REOPEN.replace(true);
+    let r = f();
+    REOPEN.set(before);
+    PASS.set(None);
+    flush_batch(ctx);
+    r
+}
+thread_local! {
+    /// Inside [`pass`]: batches ended since the last submission, and how many bring on the next one.
+    static PASS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+fn batch_of_pass<R>(ctx: &Arc<Context>, f: impl FnOnce() -> R) -> R {
+    // Nothing is open at the start of the pass, nor after something in it ended the batch to hand work out itself.
+    BATCH.with(|b| { b.borrow_mut().get_or_insert_with(|| { BATCH_MS.set(0.0); Vec::new() }); });
+    let r = f();
+    if let Some((ended, next)) = PASS.get() {
+        if ended + 1 < next { PASS.set(Some((ended + 1, next))); } else { submit_open(ctx); PASS.set(Some((0, (2 * next).min(32)))); }
+    }
+    r
+}
 
 async fn readback(ctx: &Context, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
     // A read must see all prior compute, so flush any open batch first — otherwise the copy below
@@ -5369,6 +5410,7 @@ mod piece_tests {
         let (q, kv) = (Tensor::from_vec(&ctx, &noise(33 * 4 * 16), &[33, 64]), Tensor::from_vec(&ctx, &noise(33 * 2 * 16), &[33, 32]));
         let (gq, gk, gv, gb) = (Tensor::from_vec(&ctx, &noise(5 * 2 * 8), &[5, 2, 8]), Tensor::from_vec(&ctx, &noise(5 * 2 * 8), &[5, 2, 8]),
                                 Tensor::from_vec(&ctx, &noise(5 * 2 * 80), &[5, 2, 80]), Tensor::from_vec(&ctx, &noise(5 * 4), &[5, 4]));
+        let x40 = Tensor::from_vec(&ctx, &noise(40 * 256), &[40, 256]);
         type Op<'a> = Box<dyn Fn() -> Tensor + 'a>;
         let mut ops: Vec<(String, u64, Op)> = Vec::new();
         for (ty, m) in &mats {
@@ -5395,7 +5437,18 @@ mod piece_tests {
             set_submission_budget_ms(None);
             (v, n)
         };
-        for (name, macs, f) in &ops {
+        // The kernels each format has to itself, then the one that takes them all where there is one (it is cut between rows only).
+        let shared: Vec<(String, u64, Op)> = if !dtype::q4x::shards(&ctx) { Vec::new() } else {
+            let of = |t: usize| if t > 9 { x40.clone() } else { x9.narrow(0, 0, t).contiguous() };
+            let mut v: Vec<(String, u64, Op)> = mats.iter().filter(|(ty, _)| [8, 12, 13, 14, 30, 42].contains(ty)).flat_map(|(ty, m)| [2usize, 9, 40].map(|t| {
+                let x = of(t);
+                (format!("any: type {ty} [{}x256], {t} rows", m.rows()), (t * 256 * m.rows()) as u64, Box::new(move || x.matmul_q(m)) as Op)
+            })).collect();
+            v.push(("any: attention".into(), 2 * 4 * 16 * 33 * 17, Box::new(|| q.flash_attention_prefill(&kv, &kv, 4, 2, 16))));
+            v
+        };
+        for (own, (name, macs, f)) in ops.iter().map(|o| (true, o)).chain(shared.iter().map(|o| (false, o))) {
+            dtype::q4x::each_its_own(own);
             for batched in [false, true] {
                 let (whole, n0) = run(f, 0.0, batched);
                 assert!(whole.iter().any(|x| f32::from_bits(*x) != 0.0), "{name}: all zeros");
@@ -5405,6 +5458,7 @@ mod piece_tests {
                 assert!(parts == whole, "{name}{}: in pieces, {} of {} values differ", if batched { " (batched)" } else { "" }, parts.iter().zip(&whole).filter(|(a, b)| a != b).count(), whole.len());
             }
         }
-        eprintln!("{} kernels and shapes, the same bits in pieces", ops.len());
+        dtype::q4x::each_its_own(false);
+        eprintln!("{} kernels and shapes, the same bits in pieces", ops.len() + shared.len());
     }
 }

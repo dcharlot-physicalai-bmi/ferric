@@ -1982,7 +1982,6 @@ impl Qwen3 {
     /// only how the work is scheduled. That is asserted in `examples/batched_decode.rs`, because a batched
     /// path that crossed sequences would still emit fluent text.
     pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
-        use ferric_tensor::batch;
         // ⚠ REFUSE rather than silently diverge. `attn_batch` ropes via `rope_at`, which applies
         // per-row positions but has NO scaled and NO interleaved variant — so on a model with
         // `rope_freqs` (every Llama-3.1+) or NORM pairing, the batched path drops the frequency
@@ -2001,6 +2000,10 @@ impl Qwen3 {
                 self.longrope.is_some());
         assert_eq!(tokens.len(), caches.len(), "one token per sequence");
         assert!(!tokens.is_empty(), "forward_batch needs at least one sequence");
+        self.pass(|| self.batch_pass(tokens, caches))
+    }
+    fn batch_pass(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
+        use ferric_tensor::batch;
         let mut x = self.embed(tokens);
         // Each row's adapters come from ITS cache — the per-request selection. Resolved once here,
         // before the layers borrow the caches mutably.
@@ -2023,6 +2026,9 @@ impl Qwen3 {
             None => crate::stream::LayerRef::Borrowed(&self.layers[il]),
         }
     }
+
+    /// A forward pass in a few submissions ([`ferric_tensor::pass`]), unless its layers are let go as it proceeds.
+    fn pass<R>(&self, f: impl FnOnce() -> R) -> R { if self.stream.is_some() { f() } else { ferric_tensor::pass(&self.ctx, f) } }
 
     /// Begin a forward pass that can be advanced one layer at a time.
     pub fn step_begin(&self, tokens: &[u32], cache: &Cache) -> Step {
@@ -2225,10 +2231,12 @@ impl Qwen3 {
             let rows = x.narrow(0, all.len() - tokens.len(), tokens.len()).contiguous();
             return batch(&self.ctx, || self.head(&rows));
         }
-        let x = self.run_layers(tokens, cache);
-        let out = batch(&self.ctx, || self.head(&x));
-        prof(&self.ctx, "lm_head");
-        out
+        self.pass(|| {
+            let x = self.run_layers(tokens, cache);
+            let out = batch(&self.ctx, || self.head(&x));
+            prof(&self.ctx, "lm_head");
+            out
+        })
     }
 
     /// [`Qwen3::forward_cached`] with the LM head applied to the LAST row only — what generation needs.
@@ -2243,11 +2251,13 @@ impl Qwen3 {
         let tokens = match self.longrope_refill(tokens, cache) { Some(all) => { refill = all; &refill[..] } None => tokens };
         #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
         if let Some(lg) = self.native_prefill(tokens, cache, false) { return Tensor::from_vec(&self.ctx, &lg, &[1, self.cfg.n_vocab]); }
-        let x = self.run_layers(tokens, cache);
-        let last = x.narrow(0, tokens.len() - 1, 1).contiguous();
-        let out = batch(&self.ctx, || self.head(&last));
-        prof(&self.ctx, "lm_head");
-        out
+        self.pass(|| {
+            let x = self.run_layers(tokens, cache);
+            let last = x.narrow(0, tokens.len() - 1, 1).contiguous();
+            let out = batch(&self.ctx, || self.head(&last));
+            prof(&self.ctx, "lm_head");
+            out
+        })
     }
 
     /// **[`Qwen3::forward_cached`] with the logits delivered to the HOST** — `[tokens.len(), n_vocab]`,

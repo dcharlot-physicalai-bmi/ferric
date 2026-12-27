@@ -353,11 +353,18 @@ pub enum Form { Few, Many }
 
 /// Lanes that share one thread's work when there are many rows: a run each ([`many`]), or one for a row too short to share.
 fn many_lanes(c: Cut, share: bool) -> usize { if share && c.lanes > 8 { c.runs } else { 1 } }
-/// How a weight row of `units` runs of 32 is summed: `lanes` shares of consecutive units, each summed first to last; the
+/// How a weight row of `units` runs of 32 is summed: `lanes` shares of units ([`Cut::unit`]), each summed first to last; the
 /// shares of each of `runs` runs added in order; the runs added in order. Fixed by the matrix's shape, never by the row
 /// count, so few rows (a share a lane) and many rows (one thread for all of it) give the same bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cut { pub lanes: usize, pub runs: usize }
+impl Cut {
+    /// WGSL for unit `i` of the `k` in share `l`: consecutive ones, or in long shares every `lanes`-th, so that the lanes of
+    /// a workgroup read one stretch of the row together and go through it once. With 17 units a share (5,120 x 17,408, Q2_0)
+    /// lanes that keep apart took a Radeon 8060S 2.7 times as long over one row and 5.6 times over eight; with up to 5
+    /// it made no difference.
+    fn unit(self, k: usize, l: &str, i: &str) -> String { if k < 8 { format!("{l} * {k}u + {i}") } else { format!("{l} + {i} * {}u", self.lanes) } }
+}
 /// How the form for many rows is laid out: outputs a thread computes, and whether the lanes of a workgroup share a weight
 /// row ([`many`]). Changes no bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,7 +452,7 @@ fn few(head: &str, f: &Few) -> String {
     let (k, per) = (f.nu / lanes, lanes / runs);
     let v = ["x", "y", "z", "w"];
     let run = format!("{}\n{}{}", loads("x", "xu"), f.decode, (0..c).map(|j| add_products(&format!("a.{}", v[j]), "x", &format!("w{j}"))).collect::<String>());
-    let walk = if k == 1 { format!("{{ let u = lane; let xu = xb + u * 8u; {run} }}") } else { format!("for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = lane * {k}u + i; let xu = xb + u * 8u; {run} }}") };
+    let walk = if k == 1 { format!("{{ let u = lane; let xu = xb + u * 8u; {run} }}") } else { format!("for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = {}; let xu = xb + u * 8u; {run} }}", f.cut.unit(k, "lane", "i")) };
     format!("{head}var<workgroup> red: array<vec4<f32>, 64>;\n@compute @workgroup_size(64)\n\
         fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
         let t = lid.x; let lane = t % {lanes}u; let g = wg.x * {}u + t / {lanes}u; {} let live = g < {}u && {};\n\
@@ -480,7 +487,7 @@ fn many(head: &str, m: &Many) -> String {
     let fold = |to: &str, from: &str| each(&|i, j| format!("{to}{i}_{j} = {to}{i}_{j} + {from}{i}_{j}; "));
     // shares of one unit need no sum of their own, and runs of one share none either
     let (one, inner) = if k == 1 { (format!("{{ let u = l;\n{run} }}\n"), "a") } else {
-        (format!("{} for (var u = l * {k}u; u < l * {k}u + {k}u; u = u + 1u) {{\n{run}}}\n{}\n", zero("a"), fold("r", "a")), "r") };
+        (format!("{} for (var i = 0u; i < {k}u; i = i + 1u) {{ let u = {};\n{run}}}\n{}\n", zero("a"), m.cut.unit(k, "l", "i"), fold("r", "a")), "r") };
     let walk = |q: &str| format!("for (var l = {q} * {per}u; l < {q} * {per}u + {per}u; l = l + 1u) {{\n{one}}}\n");
     let head = format!("{head}{}@compute @workgroup_size(64)\nfn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n",
                        if share > 1 { format!("var<workgroup> red: array<array<f32, {}>, 64>;\n", 8 * c) } else { String::new() });
@@ -560,15 +567,15 @@ thread_local! {
     static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Compiled multiplies of whole matrices, and the workgroups along their outputs, by device and shape.
     static SHARDS: std::cell::RefCell<std::collections::HashMap<(usize, Fmt, usize, usize, usize), (std::sync::Arc<Kernel>, usize)>> = Default::default();
-    /// Multiply-adds a millisecond by device, format and form: see [`rate`].
-    static RATES: std::cell::RefCell<std::collections::HashMap<(usize, Fmt, usize), f64>> = Default::default();
+    /// Multiply-adds a millisecond by device, kernel and form: see [`rate`].
+    static RATES: std::cell::RefCell<std::collections::HashMap<(usize, &'static str, usize), f64>> = Default::default();
 }
 /// Give this thread the kernels every format had to itself before ([`shard`]), or take them away: for comparing the two.
 pub fn each_its_own(on: bool) { OLD.set(on); }
 
 /// Whether `ctx`'s weights are multiplied by [`shard`]. Vulkan only: Metal's kernels and their choice were measured there and
 /// stay. `FERRIC_MATMUL=each` keeps the kernels every format has to itself, and so does asking for one of those by name.
-pub(super) fn shards(ctx: &Context) -> bool {
+pub(crate) fn shards(ctx: &Context) -> bool {
     if ctx.backend != wgpu::Backend::Vulkan || OLD.get() { return false; }
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*ASKED.get_or_init(|| std::env::var("FERRIC_MATMUL").is_ok_and(|v| v == "each")
@@ -607,7 +614,7 @@ pub(super) fn shard(x: &crate::Tensor, s: &QShard) -> Option<crate::Tensor> {
     };
     let Some(budget) = crate::submission_budget_ms(ctx) else { go(0, t); return Some(crate::Tensor::from_parts(ctx, out, shape)) };
     let (row, step) = ((w.rows * w.cols) as f64, if f == 0 { 1 } else { 8 });
-    let rate = rate(ctx, (device, w.fmt, f), row, step.min(t), budget, &go);
+    let rate = rate(ctx, (device, w.fmt.label(), f), row, step.min(t), budget, &go);
     let n = ((budget * rate / row) as usize / step * step).max(step);
     for a in (0..t).step_by(n) {
         let n = n.min(t - a);
@@ -621,7 +628,7 @@ pub(super) fn shard(x: &crate::Tensor, s: &QShard) -> Option<crate::Tensor> {
 /// **half of what it was seen to do**, the first time it had `least` rows worth timing. A table would have to name the
 /// slowest device there is, and did: a prompt of 504 rows went out in 16,000 submissions, for which a Radeon 8060S took
 /// 14 seconds more than for the work in them. Changes no result, since where a multiply is cut changes none.
-fn rate(ctx: &Context, key: (usize, Fmt, usize), row: f64, least: usize, budget: f64, go: &dyn Fn(usize, usize)) -> f64 {
+fn rate(ctx: &Context, key: (usize, &'static str, usize), row: f64, least: usize, budget: f64, go: &dyn Fn(usize, usize)) -> f64 {
     /// What to expect of a kernel nobody timed: the K formats' rate in `estimated_ms`.
     const SLOW: f64 = 8e6;
     if let Some(r) = RATES.with(|r| r.borrow().get(&key).copied()) { return r; }
@@ -688,7 +695,7 @@ const FEW: Layout = Layout { each: 4, share: false };
 const FLOAT_ROWS: usize = 2048;
 
 /// exp and the sigmoid to about one unit in the last place, whatever the device's own are (see `ink2`).
-const ACCURATE: &str = r#"
+pub(crate) const ACCURATE: &str = r#"
 fn xexp(x: f32) -> f32 {
     let v = clamp(x, -87.0, 88.0);
     let k = round(v * 1.4426950408889634);
