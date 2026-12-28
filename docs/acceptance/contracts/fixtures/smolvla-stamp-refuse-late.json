@@ -1,0 +1,11 @@
+{
+  "kind": "protocol_test",
+  "not_model_evidence": true,
+  "case": "Late",
+  "expected_error": "Late",
+  "note": "Binding refusal 12. t0 is earlier than the previous accepted t0.",
+  "previous_t0_num_ns": 100000000,
+  "previous_t0_den": 3,
+  "t0_num_ns": 0,
+  "t0_den": 1
+}
