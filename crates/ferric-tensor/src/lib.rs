@@ -33,6 +33,24 @@ pub mod filew; // file-backed weights: the model file's pages are the device buf
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mlxq; // matrices as MLX writes them to safetensors (8-bit affine, BF16), read from the file's own bytes
 pub mod survey; // what a loader will hold, found by running it on nothing
+
+/// Run `build` under error scopes that catch both Validation and Internal failures.
+///
+/// Metal reports a failed `newComputePipelineState` as `PipelineError::Linkage`, and wgpu maps
+/// Linkage to `CreateComputePipelineError::Internal`. A Validation-only scope misses that error,
+/// and wgpu's default uncaptured handler panics. Tensor-unit probes must decline the route instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn catch_pipeline_errors<T>(dev: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
+    let internal = dev.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+    let built = build();
+    let validation_err = pollster::block_on(validation.pop());
+    let internal_err = pollster::block_on(internal.pop());
+    match validation_err.or(internal_err) {
+        Some(e) => Err(e),
+        None => Ok(built),
+    }
+}
 pub mod fuse; // kernel fusion via runtime WGSL codegen (the optimizing-compiler seed)
 pub mod fwht; // blockwise Walsh–Hadamard transform (PrismML Bonsai 2 rotated-basis activations)
 pub mod kvquant; // block-quantized KV cache: q8_0/q4_0/q4_1 blocks that grow one row at a time

@@ -592,11 +592,25 @@ const SAMPLE: u32 = 16;
 /// After one was missing, this many are asked about whatever they answer: a few tokens' worth.
 const ALERT: u32 = 4096;
 struct Asking { left: std::sync::atomic::AtomicU32, n: std::sync::atomic::AtomicU32 }
+/// Subtract one from `left` when it is still positive. Returns whether a count was taken.
+fn decrement_if_positive(left: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut n = left.load(Relaxed);
+    while n > 0 {
+        match left.compare_exchange_weak(n, n - 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => n = actual,
+        }
+    }
+    false
+}
 impl Asking {
     fn worth_it(&self, first_use: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        first_use || self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
-            || self.n.fetch_add(1, Relaxed).is_multiple_of(SAMPLE)
+        // `AtomicU32::try_update` is the same decrement, and is stable on the workspace toolchain.
+        // Kani 0.67 ships rustc 1.93, which still gates `try_update` behind `atomic_try_update`, so
+        // `cargo kani -p ferric-llama` failed to compile this crate before any harness ran.
+        first_use || decrement_if_positive(&self.left) || self.n.fetch_add(1, Relaxed).is_multiple_of(SAMPLE)
     }
 }
 

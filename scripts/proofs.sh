@@ -27,15 +27,27 @@ fail=0
 for c in ferric-gguf ferric-llama; do
     if ! grep -rq "kani::proof" "crates/$c/src" 2>/dev/null; then continue; fi
     echo "=== $c ==="
-    out=$(timeout "$LIMIT" cargo kani -p "$c" "${FLAGS[@]}" 2>&1); rc=$?
-    echo "$out" | grep -E "Checking harness|VERIFICATION|Complete -"
+    # `set -e` treats a failing command substitution as fatal, so a timeout or a compile
+    # error would exit here and never print the captured output. Keep the status and decide below.
+    # Capture to a file: CBMC's solver log is large, and a bash variable copy of it is slow enough
+    # to push a healthy run into the timeout.
+    rc=0
+    log=$(mktemp)
+    timeout "$LIMIT" cargo kani -p "$c" "${FLAGS[@]}" >"$log" 2>&1 || rc=$?
     # The verdict is read off the summary line, NOT off cargo-kani's exit code and NOT off whether
     # grep found anything. The first version of this gate piped through grep, which matched the
     # summary line whether it said "0 failures" or "2 failures", so a run with failing harnesses
     # exited 0 and CI would have gone green -- with a comment beside it claiming the opposite.
-    if [ $rc -eq 124 ]; then echo "TIMED OUT after ${LIMIT}s: $c"; fail=1
-    elif ! echo "$out" | grep -qE "^Complete - [0-9]+ successfully verified harnesses, 0 failures,"; then
+    if [ $rc -eq 124 ]; then
+        cat "$log"
+        echo "TIMED OUT after ${LIMIT}s: $c"; fail=1
+    elif ! grep -qE "^Complete - [0-9]+ successfully verified harnesses, 0 failures," "$log"; then
+        # Compile errors never print a harness line, so the filtered view hid the real failure.
+        cat "$log"
         echo "PROOF FAILURE in $c"; fail=1
+    else
+        grep -E "Checking harness|VERIFICATION|Complete -" "$log"
     fi
+    rm -f "$log"
 done
 exit $fail

@@ -10,6 +10,69 @@
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Lavapipe on Mesa 26.2 (Ubuntu 26.04, the software-GPU CI runner) SIGSEGVs in the Vulkan
+/// loader when two threads use devices at once: `vkGetDeviceProcAddr` during `vkCreateDevice`,
+/// and `vkSetDebugUtilsObjectNameEXT` while another thread compiles a pipeline. A server opens
+/// one device and keeps it; the unit tests open one per test, several at a time. One live
+/// `Context` a process keeps those tests running together and changes no kernel.
+///
+/// The lock is reentrant for the thread that holds it, so that thread can still enumerate
+/// adapters or open a second context. Depth and owner live in atomics, not thread-locals, so a
+/// `Context` moved to another thread still unlocks when the last guard drops.
+struct DeviceLifetimeGuard;
+impl Drop for DeviceLifetimeGuard {
+    fn drop(&mut self) {
+        if DEVICE_LIFETIME_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            DEVICE_LIFETIME_OWNER.store(0, std::sync::atomic::Ordering::Release);
+            DEVICE_LIFETIME_HELD.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+static DEVICE_LIFETIME_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEVICE_LIFETIME_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEVICE_LIFETIME_DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static DEVICE_LIFETIME_NEXT_THREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+thread_local! {
+    static DEVICE_LIFETIME_THREAD: u64 =
+        DEVICE_LIFETIME_NEXT_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+fn device_lifetime_thread() -> u64 {
+    DEVICE_LIFETIME_THREAD.with(|id| *id)
+}
+fn lock_device_lifetime() -> DeviceLifetimeGuard {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let me = device_lifetime_thread();
+    loop {
+        if DEVICE_LIFETIME_HELD.load(Acquire) && DEVICE_LIFETIME_OWNER.load(Acquire) == me {
+            let depth = DEVICE_LIFETIME_DEPTH.load(Relaxed);
+            if depth > 0
+                && DEVICE_LIFETIME_DEPTH
+                    .compare_exchange(depth, depth + 1, Acquire, Relaxed)
+                    .is_ok()
+            {
+                if DEVICE_LIFETIME_OWNER.load(Acquire) == me {
+                    return DeviceLifetimeGuard;
+                }
+                // The last guard dropped on another thread between the owner check and the bump.
+                if DEVICE_LIFETIME_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    DEVICE_LIFETIME_OWNER.store(0, Release);
+                    DEVICE_LIFETIME_HELD.store(false, Release);
+                }
+            }
+            continue;
+        }
+        if DEVICE_LIFETIME_HELD
+            .compare_exchange_weak(false, true, Acquire, Relaxed)
+            .is_ok()
+        {
+            DEVICE_LIFETIME_OWNER.store(me, Release);
+            DEVICE_LIFETIME_DEPTH.store(1, Release);
+            return DeviceLifetimeGuard;
+        }
+        std::thread::yield_now();
+    }
+}
+
 mod kernels;
 pub use kernels::cpu; // CPU references for validation
 pub use kernels::{layernorm_tree_cpu, rmsnorm_sg_cpu, rmsnorm_tree_cpu, softmax_tree_cpu};
@@ -51,6 +114,8 @@ pub struct Context {
     /// (`ferric_tensor::native_qgemm`) reach the M5 matrix hardware without a second command queue
     /// or a host round trip per GEMM. Metal-only on purpose: nothing else ships MSL.
     pub native_msl: bool,
+    /// Held for the life of this context: see [`lock_device_lifetime`].
+    _lifetime: DeviceLifetimeGuard,
 }
 
 /// An f32 tensor living in GPU memory. Ops chain Tensor→Tensor with no host readback until `to_vec`,
@@ -118,6 +183,7 @@ impl Context {
 impl Context {
     /// Acquire the best available compute device on this fabric (native GPU or browser WebGPU).
     pub async fn new() -> Result<Self> {
+        let lifetime = lock_device_lifetime();
         let instance = wgpu::Instance::default();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -191,13 +257,15 @@ impl Context {
         let ts_on = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let period = queue.get_timestamp_period();
         Ok(Self { device, queue, backend: info.backend, adapter_name: info.name, subgroups, max_binding,
-                  timestamps: ts_on, timestamp_period: period, coop_matrix, shader_f16, native_msl })
+                  timestamps: ts_on, timestamp_period: period, coop_matrix, shader_f16, native_msl,
+                  _lifetime: lifetime })
     }
 
     /// Enumerate EVERY compute adapter present (all GPUs across all backends + software/CPU adapters),
     /// so the scheduler can use all of them, not just one. Returns (name, backend, device_type).
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn enumerate() -> Vec<(String, wgpu::Backend, wgpu::DeviceType)> {
+        let _lifetime = lock_device_lifetime();
         let instance = wgpu::Instance::default();
         instance.enumerate_adapters(wgpu::Backends::all()).await.iter()
             .map(|a| { let i = a.get_info(); (i.name, i.backend, i.device_type) })
@@ -208,6 +276,7 @@ impl Context {
     /// the machine can be its own device in the fabric.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn for_adapter(idx: usize) -> Result<Self> {
+        let lifetime = lock_device_lifetime();
         let instance = wgpu::Instance::default();
         let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
         let adapter = adapters.into_iter().nth(idx).ok_or_else(|| format!("no adapter at index {idx}"))?;
@@ -225,7 +294,8 @@ impl Context {
             .await
             .map_err(|e| format!("no compute device: {e:?}"))?;
         Ok(Self { device, queue, backend: info.backend, adapter_name: info.name, subgroups, max_binding,
-                  timestamps: false, timestamp_period: 1.0, coop_matrix: false, shader_f16: false, native_msl: false })
+                  timestamps: false, timestamp_period: 1.0, coop_matrix: false, shader_f16: false, native_msl: false,
+                  _lifetime: lifetime })
     }
 
     pub(crate) fn storage(&self, label: &str, data: &[f32]) -> wgpu::Buffer {

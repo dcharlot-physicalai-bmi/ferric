@@ -298,32 +298,42 @@ mod metal {
         if !ctx.native_msl { return None; }
         let dev = &ctx.device;
         // A system without tensor operations must decline, not end the process.
-        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = unsafe {
-            dev.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                label: Some("mlxq"),
-                entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: name.into(), workgroup_size: (THREADS, 1, 1) }]),
-                msl: Some(Cow::Borrowed(if name.starts_with("thin") { THIN } else { SRC })),
-                ..Default::default()
-            })
-        };
-        // Every binding but the last two is read; then the output, then the sizes.
-        let n = if name == "mm_strided" { 4 } else { 8 };
-        let entries: Vec<_> = (0..n).map(|i| wgpu::BindGroupLayoutEntry {
-            binding: i, visibility: wgpu::ShaderStages::COMPUTE, count: None,
-            ty: wgpu::BindingType::Buffer {
-                ty: if i == n - 1 { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: i != n - 2 } },
-                has_dynamic_offset: false, min_binding_size: None },
-        }).collect();
-        let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mlxq"), entries: &entries });
-        let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("mlxq"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name), layout: Some(&layout), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            eprintln!("ferric: the tensor-unit kernels did not build here ({e}); using the portable ones");
-            return None;
+        //
+        // Metal reports `newComputePipelineState` failure as `PipelineError::Linkage`, which wgpu
+        // surfaces as an Internal error. A Validation-only scope does not catch that, so the
+        // default uncaptured handler panics. GitHub's macos-latest runner is a paravirtual GPU
+        // whose Metal compiler rejects the cooperative-tensor `matmul2d` body with
+        // `unsupported deferred-static-alloca-size`; physical Apple GPUs compile the same shader.
+        let built = crate::catch_pipeline_errors(dev, || {
+            let module = unsafe {
+                dev.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some("mlxq"),
+                    entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: name.into(), workgroup_size: (THREADS, 1, 1) }]),
+                    msl: Some(Cow::Borrowed(if name.starts_with("thin") { THIN } else { SRC })),
+                    ..Default::default()
+                })
+            };
+            // Every binding but the last two is read; then the output, then the sizes.
+            let n = if name == "mm_strided" { 4 } else { 8 };
+            let entries: Vec<_> = (0..n).map(|i| wgpu::BindGroupLayoutEntry {
+                binding: i, visibility: wgpu::ShaderStages::COMPUTE, count: None,
+                ty: wgpu::BindingType::Buffer {
+                    ty: if i == n - 1 { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: i != n - 2 } },
+                    has_dynamic_offset: false, min_binding_size: None },
+            }).collect();
+            let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mlxq"), entries: &entries });
+            let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("mlxq"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+            let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name), layout: Some(&layout), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
+            (pipe, bgl)
+        });
+        match built {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!("ferric: the tensor-unit kernels did not build here ({e}); using the portable ones");
+                None
+            }
         }
-        Some((pipe, bgl))
     }
 
     /// `y[h, m, n] = factor * sum_k a[h, m, k] * w[h, n, k]`; strides are `(row, k, head)` of `a`, `(n, k, head)` of `w`
