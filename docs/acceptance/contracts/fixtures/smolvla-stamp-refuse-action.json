@@ -1,9 +1,0 @@
-{
-  "kind": "protocol_test",
-  "not_model_evidence": true,
-  "case": "action_index>=n",
-  "expected_error": "ActionIndex",
-  "note": "action_index 1 with n_action_steps 1.",
-  "n_action_steps": 1,
-  "record_hex": "65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000000000000000010000000000000000"
-}

@@ -3,7 +3,8 @@
   "not_model_evidence": true,
   "case": "NoBinding",
   "expected_error": "NoBinding",
-  "note": "A substep before any accepted chunk. The home source is retired for this profile.",
   "accepted_bindings": [],
-  "plant_substep": 0
+  "plant_substep": 0,
+  "stamp_line_emitted": false,
+  "note": "A step before the first accepted chunk emits no stamp line."
 }
