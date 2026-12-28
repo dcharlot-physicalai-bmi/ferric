@@ -231,47 +231,43 @@ Within one episode, a later `chunk_index` must have a strictly larger `k`. That 
 
 ## StepReceipt binding stamp (ferromorphic-chunk-binding 1)
 
-This section is the stamp encoding. The canonical form is text. Ferric does not emit the stamp and does not run these checks.
+Text is the sole canonical form. The stamp lines are `ferromorphic-step 3` lines: LF-terminated ASCII, one per substep. `ferromorphic-step 2` is never extended in place. Ferromotion's `StepReceipt` pins the lowercase 64-hex SHA-256 of the exact canonical stamp lines.
 
-The stamp lines are part of `ferromorphic-step 3`. Each substep gets one line. The line is ASCII, terminated by LF. Fields are separated by single spaces. The line grammar is:
+Fields per substep, in order after the existing step fields:
 
-```
-stamp <binding_sha256> <chunk_index> <action_index> <substep_index> <hold>
-```
+- `binding_sha256`: lowercase 64-hex SHA-256 of the exact canonical `ferromorphic-chunk-binding 1` text.
+- `chunk_index`: `u64`, equal to that binding's `chunk_index`.
+- `action_index`: `u32` in `0..n_action_steps` (exclusive).
+- `substep_index`: `u32` in `0..S` (exclusive), where `S = period/dt` is an exact integer (`S = 20` under SO-100: period `100000000/3` ns, dt `5000000/3` ns).
+- `hold`: one of `none`, `exhausted`, `late`, or `stale`.
 
-The leading keyword is `stamp`. That matches bmi-2's text style: `ferromorphic-step 2` writes space-separated lines such as `spike 4 0`, and `ferromorphic-chunk-binding 1` writes a header plus `key value` lines, each terminated by LF. Those formats are in ferromorphic `docs/contracts/ferromotion-clock.md` at commit `3213150fd863f67d7027d1e3bebc8ea052886a75`.
+Hold and staleness rules use plant-time exact integer rationals on the envelope grid. There are no wall-clock thresholds. `k` is bounded to `u64`, with `Overflow` checked in `u128` before narrowing.
 
-`binding_sha256` is 64 lowercase hex characters. It is the sha256 of the canonical ChunkBinding-1 text. `chunk_index` is a `u64` decimal with no leading zeros, and `0` is allowed. `action_index` is a `u32` decimal in `0..n_action_steps`, exclusive of `n_action_steps`. `substep_index` is a `u32` decimal in `0..S`, exclusive of `S`. `S = period/dt` is 20 for SO-100. `action_index >= n_action_steps` is refused. `substep_index >= S` is refused. `hold` is one of `none`, `exhausted`, `late`, or `stale`. Any other spelling is refused. A leading zero, an uppercase hex digit, a missing field, or a missing LF is refused.
+An accepted binding covers `[t0, t0 + n_action_steps * period)`. Substep `s` at plant time `t` uses `action_index = floor((t - t0) / period)` of the newest accepted binding covering `t`.
 
-`S = period/dt` as a reduced rational, and that rational must be an integer. For the SO-100 profile, `S = 20`.
+`Late`: the binding's `t0` is strictly less than the `t0` of the last accepted binding in this episode (binding-1 refusal 12; equal `t0` is `RepeatedT0`, refusal 11). Lateness is ordering against the previous accepted binding, not against plant time.
 
-Ferromotion's StepReceipt pins sha256 over the exact concatenated stamp lines.
+`Stale`: `t0 + n_action_steps * period <= plant time at acceptance`, as an exact rational comparison.
 
-`hold` is defined from receiver state. Late and Stale are binding refusals, and a refused binding is never applied.
+`Late` is checked before `Stale`. Both `Late` and `Stale` are binding refusals and are never applied. Refused chunks go to the refusal log and never appear as a new binding in a stamp.
+
+A binding with `t0 < plant time < t0 + n_action_steps * period` that is neither `Late` nor `Stale` is accepted and starts at `action_index = floor((plant time - t0) / period)`. Skipped indices are never commanded.
+
+Receiver-state `hold` values:
 
 - `none`: an accepted binding covers this substep.
-- `late` or `stale`: no accepted binding covers this substep, and the most recent binding presented since the last accepted one was refused Late or Stale.
+- `late` or `stale`: no accepted binding covers this substep, and the most recent binding presented since the last accepted one was refused `Late` or `Stale`, respectively.
 - `exhausted`: no accepted binding covers this substep, and there was no such refusal.
 
-Late: the binding's t0 is strictly less than the t0 of the last accepted binding in this episode (`EpisodeError::Late` at ferromorphic `src/sim.rs:1573`; equal t0 is `RepeatedT0` at `src/sim.rs:1575`, refusal checked at `src/sim.rs:2262-2266`). Lateness is ordering against the previous accepted binding, not against plant time. Stale: t0 + n*period <= plant time at acceptance, as an exact rational comparison. A binding with t0 < plant time < t0 + n*period that is neither Late nor Stale is accepted and starts at action_index floor((plant time - t0)/period). Skipped indices are never commanded. Late is checked before Stale.
+Zero-order hold: a held substep (`exhausted`, `late`, or `stale`) commands the last applied position target with no extrapolation, repeats the last applied `binding_sha256`, `chunk_index`, and `action_index`, and `substep_index` keeps counting.
 
-A held substep repeats the last applied `binding_sha256`, `chunk_index`, and `action_index`. It is a zero-order hold with no extrapolation. `substep_index` keeps counting and stays in `0..S`: after `S - 1` the next held substep is 0.
+A step before the first accepted chunk in an episode is refused (`NoBinding`) and is not stamped (`home` is retired).
 
-A step before the first accepted chunk is refused with NoBinding. No stamp line is emitted for it. A hold never crosses `episode_nonce`. `chunk_index` and `k` are `u64`.
+A hold never crosses `episode_nonce`.
 
-The golden is `docs/acceptance/contracts/fixtures/smolvla-stamp-lines-v1.json`. The plant-time script applies chunk index 0 for substeps 0 through 19, chunk index 1 for substeps 20 through 39, and exhausted holds for substeps 40 through 59. There are 60 lines and 5050 bytes. The sha256 of the concatenated lines is `2dc24eab11be60e5b4395b82b897d4001a1ca14240aec124ae2cef1ef4a37d21`. Chunk 0 `binding_sha256` is `65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c14`. Chunk 1 `binding_sha256` is `bc3111ceff02e1c1af1a9522223ff8384740c3744d3b9305b7f623212306a376`. The envelope sha256 is `4463c0471d8d4bb0451d3170e9a9dcd337662679225639345427f450b380b6ba`. `crates/ferric-accept/tests/smolvla_stamp.rs` regenerates these lines from the text rules.
+The verifier refuses a stamp when `binding_sha256` matches no accepted binding; when `chunk_index` mismatches or `action_index >= n_action_steps`; when `substep_index >= S`; when `(chunk_index, action_index, substep_index)` is non-monotonic across `hold = none` steps; when `hold != none` and `binding_sha256`, `chunk_index`, or `action_index` differs from the last accepted values; when a hold is on the first step of an episode or across `episode_nonce`; when a field is missing; when `hold` is an unknown value; and when hex is uppercase.
 
-The vectors, each with the sha256 of the fixture file:
-
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-nobinding.json` → `7162cd63eb55f7dbd5c3835523fa77b9e1aa754b8747fa8ec9aacacd1bf99909`, error `NoBinding`
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-late.json` → `12323a7879b32472e67020a8c6c5f637a1d75a32daa10464347f45af489f9d0d`, error `Late`
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-repeated-t0.json` → `b23df0666c8b2951adeb92995cc7de1dc7f5fc7c2f1b1d718e4bb3d21adf15ef`, error `RepeatedT0`
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-stale.json` → `a142a94533c155aeb8bfa77eaacb5a1184dc4da6019b5ff692f552f099ef0a8a`, error `Stale` at exact equality
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-late-before-stale.json` → `b32abb45e49841b88c398a0e46e509759970a4e3fce583820200a37fd1c07476`, error `Late` when Stale also holds
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-partial.json` → `a7435346498aa32433e878d50e18dcaedb5a6f60cc7a7a19b3d6f6bd70847fd1`, partly elapsed, start action_index 1
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-exhausted.json` → `dcb38e685df20ac0781b5e8efcfa4ab0117c6257dc5e9751ad00570cd55511e2`, hold `exhausted`
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-nonce.json` → `164c7a9b56b09c128ef67a3e4f1a3427db39f5c4a0a742d0f2b55d8248e1a5e2`, error `NoBinding`
-- `docs/acceptance/contracts/fixtures/smolvla-stamp-vector-range.json` → `09cbc700818b1215c9de12c1ca935e89340e7e6660096dee867eff10bb4233a3`, errors `ActionIndex` and `SubstepIndex`
+Ferric does not emit this stamp or run these checks. Goldens come from ferromorphic.
 
 ## ferromorphic-episode 2
 
