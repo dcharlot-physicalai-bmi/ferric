@@ -487,10 +487,17 @@ fn main() {
         // of unlocking rather than copying a pre-df0235e value forward: the fabric published its own
         // number and we recorded what it said.
         ("Apple Paravirtual device", 0xcba077dcf508c026),  // GitHub macOS runner, run 35003836157
-        // Prefix, deliberately: the runner reports "llvmpipe (LLVM 20.1.2, 256 bits)" and the LLVM
+        // Prefix, deliberately: the runner reports "llvmpipe (LLVM 22.1.2, 256 bits)" and the LLVM
         // version moves with the image. A lock that breaks on an unrelated image bump teaches people
         // to ignore it — which is exactly what six days of red CI did to this one.
-        ("llvmpipe",                 0x78084577bcacd8c5),  // GitHub ubuntu runner, run 35003836157
+        //
+        // Re-locked 2026-12-28 from CI run 52289120613 and two local Mesa 26.2.4 / LLVM 22.1.2
+        // runs. The previous value 0x78084577bcacd8c5 was recorded on run 35003836157, when the
+        // runner reported LLVM 20.1.2. `8e575c00` and `a8ba149` produce this same new hash, and
+        // every portable check above still holds (decode vs prefill, sparse mask, streaming
+        // identity, greedy tokens [35, 2, 0, 34]). The bits moved with the software rasterizer,
+        // not with a kernel change.
+        ("llvmpipe",                 0xb0d1b16c34086789),  // GitHub ubuntu runner, run 52289120613
     ];
     let adapter = &ctx.adapter_name;
     match GOLDEN.iter().find(|(a, _)| adapter.starts_with(a)) {
