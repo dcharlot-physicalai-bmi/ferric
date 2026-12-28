@@ -304,6 +304,12 @@ pub enum MoeExperts {
     /// fit: the kernel derives its row base as `e * 2*eff` from whatever id `selw` carries, so a
     /// C-expert slab with ids remapped to `[0, C)` runs the SAME kernel unchanged.
     Streamed(StreamedExperts),
+    /// **Every expert a span of the model file** ([`file_experts`]), for the formats that otherwise
+    /// take a slab: nothing is packed, and only the experts a token uses are touched. The choice has
+    /// to come back to the host before they can be bound, so this costs one readback per block that
+    /// the slab does not; the numbers are the slab's, bit for bit.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(Vec<Expert>),
     /// One QMatrix pair per expert — the general fallback for other quant combinations.
     /// ⚠️ Routes on the CPU via a mid-forward readback: correct but slow, and the readback lands
     /// inside the caller's `batch()` — avoid for anything on the hot path.
@@ -320,6 +326,9 @@ impl MoeExperts {
             MoeExperts::Slab { gate_up, down } => gate_up.nbytes() + down.nbytes(),
             MoeExperts::Slab8 { gate_up, down } => gate_up.nbytes() + down.nbytes(),
             MoeExperts::Streamed(st) => return st.slab_bytes(),
+            // Not held by this process at all; what is adopted right now is `filew::held`.
+            #[cfg(not(target_arch = "wasm32"))]
+            MoeExperts::File(_) => 0,
             MoeExperts::PerExpert(es) => es.iter().map(|e| e.gate_up.nbytes() + e.down.nbytes()).sum(),
         }) as u64
     }
@@ -537,7 +546,7 @@ pub struct Qwen35 {
     ctx: Arc<Context>,
     /// Token embeddings stay packed in *host* RAM: only the prompt's rows are ever needed, so
     /// dequantizing those few rows on the CPU beats parking 338 MB on the GPU for a gather.
-    tok_embd: Vec<u8>,
+    tok_embd: crate::toktable::TokTable,
     emb_type: u32,       // ggml type id of token_embd (for per-row dequant — any quant, not just Q2_0)
     emb_row_bytes: usize, // packed bytes per embedding row
     pub layers: Vec<Layer>,
@@ -581,6 +590,152 @@ pub(crate) fn f32t(ctx: &Arc<Context>, g: &impl GgufSource, name: &str, shape: &
     Ok(Tensor::from_vec(ctx, &g.dequant(name)?, shape))
 }
 
+/// **File-backed weights**: weights are spans of the mapped model file, not copies of it
+/// (`ferric_tensor::filew`). Set by [`set_file_weights`] or by `FERRIC_FILE_WEIGHTS`:
+/// `1`/`on` everywhere, `auto` only where the fabric adopts the file's pages in place (today:
+/// Metal), anything else or unset: off. On a fabric that cannot adopt, `on` still works and takes
+/// one copy; `auto` leaves such a fabric on the packed path, which is faster there.
+///
+/// `experts` leaves only a mixture's routed experts in the file and copies or packs everything else as if the
+/// mode were off. It is for a fabric that cannot adopt: a weight every token uses is better packed there, and an
+/// expert can still be copied when it is picked ([`experts_in_file`]).
+pub fn file_weights() -> bool { file_mode() == 2 }
+/// Whether a mixture's routed experts stay in the file: with everything else, or by themselves.
+pub fn experts_in_file() -> bool { file_mode() >= 2 }
+/// Whether it is the experts alone that are to stay there.
+pub(crate) fn only_experts_in_file() -> bool { file_mode() == 3 }
+/// 1: off, 2: on, 3: experts only.
+fn file_mode() -> u8 {
+    if let Some(m) = LOADING.get() { return m; }
+    let m = FILE_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if m != 0 { return m; }
+    let m = mode_of(&std::env::var("FERRIC_FILE_WEIGHTS").unwrap_or_default());
+    FILE_MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+    m
+}
+fn mode_of(mode: &str) -> u8 {
+    match mode { "auto" if cfg!(target_os = "macos") => 2, "auto" | "" | "0" | "off" => 1, "experts" => 3, _ => 2 }
+}
+static FILE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! { static LOADING: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) }; }
+/// Run a loader with this mode whatever the process's is: for a family that decides by itself where its weights lie.
+/// `None` leaves the mode as it is.
+pub(crate) fn loading_as<R>(mode: Option<&str>, load: impl FnOnce() -> R) -> R {
+    struct Back(Option<u8>);
+    impl Drop for Back { fn drop(&mut self) { LOADING.set(self.0); } }
+    let _back = Back(LOADING.get());
+    if let Some(m) = mode { LOADING.set(Some(mode_of(m))); }
+    load()
+}
+
+/// Turn file-backed weights on or off for models loaded from now on (see [`file_weights`]).
+/// `"auto"` means on only where pages are adopted in place, `"experts"` a mixture's experts alone.
+pub fn set_file_weights(mode: &str) { FILE_MODE.store(mode_of(mode), std::sync::atomic::Ordering::Relaxed); }
+
+/// Whether this fabric reads the pages of this source's file where they lie. Elsewhere a weight that stays in the file is
+/// copied when it is used.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reads_in_place(ctx: &Arc<Context>, g: &impl GgufSource) -> bool {
+    g.tensor_file_range("token_embd.weight").and_then(|(p, _, _)| file_map(p)).is_some_and(|m| ferric_tensor::filew::adopts(ctx, &m))
+}
+
+/// Whether `name` can be served from the file itself: the mode is on, the source knows where the
+/// tensor lies on disk, and its format has a file-backed kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_backed(g: &impl GgufSource, name: &str) -> bool {
+    file_weights()
+        && g.tensor(name).is_some_and(|t| t.dims.len() == 2 && ferric_tensor::filew::QFile::supports(t.ggml_type))
+        && g.tensor_file_range(name).is_some()
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn file_backed(_g: &impl GgufSource, _name: &str) -> bool { false }
+
+/// One mapping per file for the life of the process: every weight of a model shares it.
+#[cfg(not(target_arch = "wasm32"))]
+static FILE_MAPS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<ferric_tensor::filew::FileMap>)>> = std::sync::Mutex::new(Vec::new());
+
+/// `(bytes in memory right now, bytes mapped)` over every model file serving weights. Reporting only.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_weights_resident() -> (usize, usize) {
+    let maps = FILE_MAPS.lock().unwrap();
+    maps.iter().fold((0, 0), |(r, t), (_, m)| (r + m.resident(0, m.len()), t + m.len()))
+}
+
+/// Ask the system to push every file-backed weight out of memory. They stay usable: the next
+/// multiply reads what it touches back from the drive. Returns whether every request was taken.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_weights_page_out() -> bool {
+    let maps = FILE_MAPS.lock().unwrap();
+    maps.iter().all(|(_, m)| m.page_out(0, m.len()))
+}
+
+/// The tensor as a span of its file, or `None` to take the copying path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Option<ferric_tensor::QMatrix> {
+    use ferric_tensor::filew::QFile;
+    if !file_backed(g, name) { return None; }
+    let t = g.tensor(name)?;
+    let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
+    let (path, off, _) = g.tensor_file_range(name)?;
+    QFile::new(ctx, &file_map(path)?, off, ty, rows, cols).map(ferric_tensor::QMatrix::from_file)
+}
+
+/// The mapping of one model file, shared by every weight read from it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_map(path: std::path::PathBuf) -> Option<Arc<ferric_tensor::filew::FileMap>> {
+    let mut maps = FILE_MAPS.lock().ok()?;
+    if let Some((_, m)) = maps.iter().find(|(p, _)| *p == path) { return Some(m.clone()); }
+    let m = ferric_tensor::filew::FileMap::open(&path).ok()?;
+    maps.push((path, m.clone()));
+    Some(m)
+}
+
+/// Two weights that read the same input, as one: their rows stacked. From the file when both can be
+/// (nothing is fused: the multiply reads two spans), otherwise [`qm_cat`].
+pub(crate) fn qm_pair(ctx: &Arc<Context>, g: &impl GgufSource, a: &str, b: &str) -> Result<ferric_tensor::QMatrix, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let same = g.tensor(a).zip(g.tensor(b)).is_some_and(|(x, y)| x.ggml_type == y.ggml_type && x.dims[0] == y.dims[0]);
+        if same && file_backed(g, a) && file_backed(g, b) {
+            let span = |n: &str| -> Option<ferric_tensor::filew::QFile> {
+                let t = g.tensor(n)?;
+                let (path, off, _) = g.tensor_file_range(n)?;
+                ferric_tensor::filew::QFile::new(ctx, &file_map(path)?, off, t.ggml_type, t.dims[1] as usize, t.dims[0] as usize)
+            };
+            if let Some(m) = span(a).zip(span(b)).and_then(|(x, y)| ferric_tensor::QMatrix::from_file_parts(vec![x, y])) { return Ok(m); }
+        }
+    }
+    qm_cat(ctx, g, &[a, b])
+}
+
+/// **A mixture's routed experts as spans of the model file**, one [`Expert`] each, or `None` to take
+/// the packed path. `[eff, d]` gate and up rows and `[d, eff]` down rows per expert.
+///
+/// An expert is the slowest dimension of its tensor, so its weights are one run of the file's bytes
+/// and get their own span: adopting a span holds its pages, and a span over the whole tensor would
+/// hold all `ne` experts for the few a token uses. Gate and up lie in two tensors and stay there; the
+/// multiply reads both spans.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_experts(ctx: &Arc<Context>, g: &impl GgufSource, il: usize, ne: usize, eff: usize, d: usize) -> Option<Vec<Expert>> {
+    use ferric_tensor::filew::QFile;
+    if !experts_in_file() { return None; }
+    let part = |name: &str, rows: usize, cols: usize| -> Option<Vec<QFile>> {
+        let name = format!("blk.{il}.{name}.weight");
+        let t = g.tensor(&name)?;
+        if t.dims != [cols as u64, rows as u64, ne as u64] || !QFile::supports(t.ggml_type) { return None; }
+        let (path, off, len) = g.tensor_file_range(&name)?;
+        let per = ferric_gguf::type_size(t.ggml_type, rows * cols).ok()? as u64;
+        // The kernels index a span from a word boundary.
+        if len != per * ne as u64 || !per.is_multiple_of(4) { return None; }
+        let map = file_map(path)?;
+        (0..ne as u64).map(|e| QFile::new(ctx, &map, off + e * per, t.ggml_type, rows, cols).map(QFile::chosen)).collect()
+    };
+    let (gate, up, down) = (part("ffn_gate_exps", eff, d)?, part("ffn_up_exps", eff, d)?, part("ffn_down_exps", d, eff)?);
+    gate.into_iter().zip(up).zip(down).map(|((g, u), dn)| Some(Expert {
+        gate_up: QMatrix::from_file_parts(vec![g, u])?, down: QMatrix::from_file(dn),
+    })).collect()
+}
+
 /// Load a weight in **whatever packed format** the GGUF stored it (Q2_0/Q4_0/Q4_K/Q8_0) as a QMatrix.
 pub(crate) fn qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Result<ferric_tensor::QMatrix, String> {
     let t = g.tensor(name).ok_or_else(|| format!("no tensor '{name}'"))?;
@@ -588,6 +743,8 @@ pub(crate) fn qm(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Result<
     // PTQ1_0 and mainline group-64 Q2_0 ride the group-128 Q2_0 kernels through a LOSSLESS transcode
     // (`ferric_gguf::prism::as_q2_0_g128`) — never the f32 fallback below, which for a 27B model is
     // ~108 GB. Decode is bit-identical to the file's own format; the device footprint is Q2_0's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(m) = file_qm(ctx, g, name) { return Ok(m); }
     if let Some(b) = ferric_gguf::prism::as_q2_0_g128(ty, &g.raw(name)?, cols)? {
         return ferric_tensor::QMatrix::from_bytes(ctx, &b, 42, rows, cols);
     }
@@ -765,9 +922,17 @@ fn load_ffn(ctx: &Arc<Context>, g: &impl GgufSource, il: usize, cfg: &Cfg, rot: 
     // Fast path: pack ALL experts into one slab per projection for the batched selected-expert
     // kernels. gate|up interleaved per expert (matching swiglu_id's `base + o` / `base + eff + o`
     // addressing); the down tensor is already expert-major on disk — its raw bytes ARE the slab.
-    let experts = match streamed {
-      Some(st) => MoeExperts::Streamed(st),
-      None => {
+    #[cfg(not(target_arch = "wasm32"))]
+    let filed = if streamed.is_none() { file_experts(ctx, g, il, ne, eff, d) } else { None };
+    #[cfg(target_arch = "wasm32")]
+    let filed: Option<Vec<Expert>> = None;
+    let experts = match (streamed, filed) {
+      (Some(st), _) => MoeExperts::Streamed(st),
+      // The formats a slab would carry run as the slab does; the others as the per-expert path does.
+      #[cfg(not(target_arch = "wasm32"))]
+      (None, Some(es)) if (gt == 12 && (dt == 14 || dt == 12)) || (gt == 8 && dt == 8) => MoeExperts::File(es),
+      (None, Some(es)) => MoeExperts::PerExpert(es),
+      (None, None) => {
         // Eager reads live HERE and nowhere earlier: `raw()` on an expert tensor materialises every
         // expert, which is the bulk of the checkpoint.
         let g_full = g.raw(&b("ffn_gate_exps.weight"))?;
@@ -907,6 +1072,18 @@ pub mod route_trace {
 }
 
 impl Qwen35 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let kv = c.n_head_kv * c.head_dim * 2 * n;
+        let layers: usize = self.layers.iter().map(|l| match &l.mixer {
+            Mixer::Gdn(w) => c.n_v_heads * c.head_v_dim() * c.head_k_dim + (c.conv_kernel - 1) * w.qkv_out,
+            Mixer::Attn(_) | Mixer::Lag(_) => kv,
+        }).sum();
+        ((layers + if self.mtp.is_some() { kv } else { 0 }) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Qwen35, String> {
         let mut cfg = Cfg::from_gguf(g)?;
         // Debug aid: FERRIC_MAX_LAYERS=N truncates the model (e.g. to isolate GPU-resource-limit issues).
@@ -935,7 +1112,8 @@ impl Qwen35 {
             layers.push(Self::load_layer(ctx, g, il, &cfg, conv_dim, rref)?);
             // MoE layers allocate ~500 buffers (~300 MB) each; flush per layer so pending buffer
             // initializations commit — past ~10 GB un-flushed, Metal silently zeroes later buffers.
-            if cfg.is_moe() { ctx.flush(); }
+            // A dense model needs it too: until then every upload copy stays in memory beside its weight.
+            ctx.flush();
         }
 
         // The MTP ("nextn") draft block: a standard attn+FFN layer stored after the main layers, plus
@@ -961,7 +1139,7 @@ impl Qwen35 {
         let head = if g.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
         let emb = g.tensor("token_embd.weight").ok_or("no token_embd")?;
         let emb_type = emb.ggml_type;
-        let tok_embd = g.raw("token_embd.weight")?;
+        let tok_embd = crate::toktable::TokTable::load(g, "token_embd.weight")?;
         let emb_row_bytes = tok_embd.len() / cfg.n_vocab;
         let lm_head = rq(ctx, g, rref, head, None)?;
         // The fork's graph check, at load: every folded weight went through a transform-applying site.
@@ -1331,6 +1509,15 @@ impl Qwen35 {
     /// re-running the whole prefix, because both the attention K/V and the gated-delta-net
     /// recurrence resume exactly where they left off.
     pub fn forward_cached(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        ferric_tensor::pass(&self.ctx, || self.forward_cached_in_pass(tokens, cache, n))
+    }
+    /// Logits `[1, n_vocab]` of the last of `tokens`, the only row a generation step reads. On Metal every row goes through the
+    /// head as it always did there: how many rows a multiply has chooses its kernel, and so its last bits.
+    pub fn forward_cached_last(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        if tokens.len() > 1 && !ferric_tensor::as_measured_on_metal(&self.ctx) { return self.forward_spec_k(tokens, cache, n, 1).0; }
+        self.forward_cached(tokens, cache, n).narrow(0, tokens.len() - 1, 1).contiguous()
+    }
+    fn forward_cached_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
         // Batch each layer's ~10 dispatches into one submission — cutting ~640 submits/token to
         // ~70 and removing most of the per-op encoder+submit overhead (measured ~38 ms/token).
         // Batching is *per layer*, not whole-forward: one command buffer must retain every bind
@@ -1383,6 +1570,8 @@ impl Qwen35 {
             }
         }
         cache.pos += tokens.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(tokens.len());
         let out = batch(&self.ctx, || self.lm_head.mm(&x.rmsnorm(&self.out_norm, self.cfg.eps)));
         prof(&self.ctx, "lm_head");
         if std::env::var("FERRIC_LAYER_SUMS").is_ok() {
@@ -1396,6 +1585,9 @@ impl Qwen35 {
     /// The pre-lm-head hidden state `x` [T, n_embd] (before the final norm) — for head-stage debugging
     /// and, later, embedding-style pooling. Same layer loop as `forward_cached`, no head.
     pub fn forward_hidden_cached(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
+        ferric_tensor::pass(&self.ctx, || self.forward_hidden_in_pass(tokens, cache, n))
+    }
+    fn forward_hidden_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize) -> Tensor {
         use ferric_tensor::batch;
         let mut x = self.embed(tokens);
         let pos = cache.pos;
@@ -1416,6 +1608,8 @@ impl Qwen35 {
             });
         }
         cache.pos += tokens.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(tokens.len());
         x
     }
 
@@ -1430,6 +1624,9 @@ impl Qwen35 {
     /// last k+1 rows (one truth-check per draft + the trailing continuation). Rows are the LAST `keep`,
     /// so row 0 of the returned logits is absolute position `T - min(T, keep)`.
     pub fn forward_spec_k(&self, tokens: &[u32], cache: &mut Cache, n: usize, keep: usize) -> (Tensor, Tensor) {
+        ferric_tensor::pass(&self.ctx, || self.forward_spec_k_in_pass(tokens, cache, n, keep))
+    }
+    fn forward_spec_k_in_pass(&self, tokens: &[u32], cache: &mut Cache, n: usize, keep: usize) -> (Tensor, Tensor) {
         use ferric_tensor::{batch, prof};
         let mut x = self.embed(tokens);
         prof(&self.ctx, "embed");
@@ -1466,6 +1663,8 @@ impl Qwen35 {
             }
         }
         cache.pos += tokens.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        ferric_tensor::filew::tick(tokens.len());
         // Head only the LAST `keep` rows — all a speculative loop ever reads (per-draft truth-checks +
         // the trailing continuation at verify, the last row at prefill). Heading a whole long prompt
         // would build a [T, n_vocab] logits tensor (1.3 GB at T≈1300) for rows nobody looks at.
@@ -1847,14 +2046,18 @@ impl Qwen35 {
         assert!(self.batching_supported(), "forward_batch is not solo-equivalent on this model");
         assert_eq!(tokens.len(), caches.len(), "one token per sequence");
         assert!(!tokens.is_empty(), "forward_batch needs at least one sequence");
-        let mut x = self.embed(tokens);
-        for (il, l) in self.layers.iter().enumerate() {
-            x = self.apply_layer_batch(&x, l, caches, il);
-        }
-        // AFTER the layers: `attn_batch`/`lag_attn_batch` read `c.pos` as this token's own absolute
-        // position. Bumping first would rope every row one step into the future.
-        for c in caches.iter_mut() { c.pos += 1; }
-        batch(&self.ctx, || self.lm_head.mm(&x.rmsnorm(&self.out_norm, self.cfg.eps)))
+        ferric_tensor::pass(&self.ctx, || {
+            let mut x = self.embed(tokens);
+            for (il, l) in self.layers.iter().enumerate() {
+                x = self.apply_layer_batch(&x, l, caches, il);
+            }
+            // AFTER the layers: `attn_batch`/`lag_attn_batch` read `c.pos` as this token's own absolute
+            // position. Bumping first would rope every row one step into the future.
+            for c in caches.iter_mut() { c.pos += 1; }
+            #[cfg(not(target_arch = "wasm32"))]
+            ferric_tensor::filew::tick(tokens.len());
+            batch(&self.ctx, || self.lm_head.mm(&x.rmsnorm(&self.out_norm, self.cfg.eps)))
+        })
     }
 }
 
@@ -1938,9 +2141,26 @@ impl Expert {
     pub fn forward(&self, h: &Tensor, ff: usize) -> Tensor {
         h.matmul_q(&self.gate_up).swiglu(ff).matmul_q(&self.down)
     }
+    /// The spans of the model file this expert is read from (none when it is packed).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_spans(&self) -> impl Iterator<Item = &ferric_tensor::filew::QFile> {
+        self.gate_up.file_spans().chain(self.down.file_spans())
+    }
 }
 
 impl MoeFfn {
+    /// The routed sum plus the always-on shared expert, where the family has one, scaled by its
+    /// sigmoid gate where it has that. All rows at once.
+    fn with_shared(&self, h: &Tensor, routed: Tensor, dims: MoeDims) -> Tensor {
+        let (t, d) = (h.shape[0], dims.d);
+        let Some(shared) = &self.shared else { return routed };
+        let sh = shared.forward(h, dims.shared_ff);
+        routed.add(&match &self.sh_gate {
+            Some(sg) => sh.mul(&h.matmul_bt(&sg.reshape(&[1, d])).sigmoid().broadcast_to(&[t, d])), // [T,1]→[T,d]
+            None => sh,
+        })
+    }
+
     /// **The MoE forward, independent of any one runtime.**
     ///
     /// This was a method on `Qwen35` reading three widths off its `Cfg`, so every other family
@@ -2032,6 +2252,35 @@ impl MoeFfn {
             };
             return routed.add(&sh);
         }
+        // Experts in the model file: the router and its top-k are the slab path's own kernels, read
+        // back; each chosen expert runs once over the rows that chose it, summing in the slab
+        // kernels' order; then one weighted sum in theirs.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let MoeExperts::File(experts) = &m.experts {
+            let k = m.n_used;
+            let selw = h.matmul_bt(&m.router).moe_topk(m.gpu_bias.as_ref(), k, m.sigmoid, m.scale);
+            if route_trace::enabled() { route_trace::record(selw.clone()); }
+            let sel = pollster::block_on(selw.to_vec());
+            let mut rows_of: Vec<Vec<u32>> = vec![Vec::new(); experts.len()];
+            for ti in 0..t { for s in 0..k { rows_of[sel[ti * 2 * k + k + s] as usize].push((ti * k + s) as u32); } }
+            let used = || experts.iter().zip(&rows_of).filter(|(_, r)| !r.is_empty());
+            ferric_tensor::filew::bring_in(used().flat_map(|(e, _)| e.file_spans()));
+            // The readback closed whatever batch was open, so the rest of the block opens its own.
+            return ferric_tensor::batch(ctx, || {
+                let (mut parts, mut at, mut n) = (Vec::new(), vec![0u32; t * k], 0u32);
+                for (e, slots) in used() {
+                    let x = if slots.len() == t { h.clone() } else { h.gather_rows(&slots.iter().map(|s| s / k as u32).collect::<Vec<u32>>()) };
+                    parts.push(x.matmul_q_file_in_order(&e.gate_up).expect("in the file").swiglu(dims.expert_ff)
+                                .matmul_q_file_in_order(&e.down).expect("in the file"));
+                    for &s in slots { at[s as usize] = n; n += 1; }
+                }
+                // Concatenate pairwise: folding left would copy the growing result once per expert.
+                while parts.len() > 1 {
+                    parts = parts.chunks(2).map(|p| if p.len() == 2 { p[0].cat(&p[1], 0) } else { p[0].clone() }).collect();
+                }
+                m.with_shared(h, parts[0].moe_wsum(&selw, &at, k), dims)
+            });
+        }
         if !matches!(&m.experts, MoeExperts::PerExpert(_) | MoeExperts::Streamed(_)) {
             let k = m.n_used;
             // h·routerᵀ directly (no transpose materialized — a permute+contiguous here measured a
@@ -2048,18 +2297,9 @@ impl MoeFfn {
                     let mid = h.matmul_q8_0_swiglu_id(gate_up, &selw, k, dims.expert_ff);
                     mid.matmul_q8_0_id_wsum(down, &selw, d)
                 }
-                MoeExperts::PerExpert(_) | MoeExperts::Streamed(_) => unreachable!("handled above"),
+                _ => unreachable!("handled above"),
             };
-            let Some(shared) = &m.shared else { return routed };
-            let sh = shared.forward(h, dims.shared_ff);
-            let sh = match &m.sh_gate {
-                Some(sg) => {
-                    let gate = h.matmul_bt(&sg.reshape(&[1, d])).sigmoid().broadcast_to(&[t, d]); // [T,1]→[T,d]
-                    sh.mul(&gate)
-                }
-                None => sh,
-            };
-            return routed.add(&sh);
+            return m.with_shared(h, routed, dims);
         }
         // ⚠ The per-expert path is NOT traced. Recording only the slab path would make the trace
         // look complete while silently omitting every layer stored per-expert — coverage that
@@ -2071,8 +2311,6 @@ impl MoeFfn {
         for ti in 0..t {
             let h_t = h.narrow(0, ti, 1).contiguous(); // [1, d]
             let routed = match &m.experts {
-                MoeExperts::Slab { .. } | MoeExperts::Slab8 { .. } | MoeExperts::Streamed(_) =>
-                    unreachable!("slab and streamed paths handled above"),
                 // General fallback (other quant combos): CPU routing via one small readback.
                 MoeExperts::PerExpert(experts) => {
                     let lg = pollster::block_on(m.router.matmul(&h_t.reshape(&[d, 1])).to_vec());
@@ -2102,6 +2340,7 @@ impl MoeFfn {
                     }
                     acc.expect("top-k is at least 1")
                 }
+                _ => unreachable!("slab, streamed and file paths handled above"),
             };
             // shared expert — sigmoid-gated for qwen35moe (GPU-side, no readback), plain for laguna,
             // absent entirely for qwen3moe.
@@ -2124,5 +2363,102 @@ impl MoeFfn {
         let mut o = it.next().expect("moe_ffn: empty input");
         for r in it { o = o.cat(&r, 0); }
         o
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod file_moe_tests {
+    use super::*;
+    use ferric_gguf::write::GgufWriter;
+
+    fn cfg(ne: usize, k: usize, eff: usize, d: usize) -> Cfg {
+        Cfg {
+            n_embd: d, n_layer: 1, n_head: 8, n_head_kv: 2, head_dim: 64, n_ff: 0, n_vocab: 16,
+            eps: 1e-6, rope_base: 1e7, n_rot: 64, full_attention_interval: 4,
+            conv_kernel: 4, n_k_heads: 16, n_v_heads: 16, head_k_dim: 64, d_inner: 16 * 64,
+            n_expert: ne, n_expert_used: k, expert_ff: eff, shared_ff: 0, arch: "qwen35moe".into(),
+            n_head_arr: vec![8; 1], sliding_window: 0, freq_base_swa: 0.0, n_rot_swa: 0,
+            yarn_factor: 0.0, yarn_orig: 0, yarn_beta_fast: 32.0, yarn_beta_slow: 1.0,
+            yarn_attn_factor: 1.0, gating_sigmoid: false, expert_scale: 1.0, n_dense_lead: 0, n_nextn: 0,
+        }
+    }
+
+    /// Weight blocks with arbitrary codes and sub-scales and small, finite block scales.
+    fn blocks(ty: u32, n_values: usize, rng: &mut u64) -> Vec<u8> {
+        let mut byte = || { *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17; (*rng >> 32) as u8 };
+        let mut v: Vec<u8> = (0..ferric_gguf::type_size(ty, n_values).unwrap()).map(|_| byte()).collect();
+        let (block, scales): (usize, &[usize]) = match ty { 8 => (34, &[0]), 12 => (144, &[0, 2]), 14 => (210, &[208]), _ => panic!("type {ty}") };
+        for b in v.chunks_exact_mut(block) { for &at in scales { let h = 0x1000u16 | (u16::from_le_bytes([b[at], b[at + 1]]) & 0x03ff); b[at..at + 2].copy_from_slice(&h.to_le_bytes()); } }
+        v
+    }
+
+    fn noise(n: usize, rng: &mut u64) -> Vec<f32> {
+        (0..n).map(|_| { *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17; ((*rng >> 40) as f32 / (1u64 << 23) as f32) - 1.0 }).collect()
+    }
+
+    /// The same layer both ways: a slab (today's packed path) and the file's own spans.
+    fn both(ctx: &Arc<Context>, (gt, dt): (u32, u32), c: &Cfg, dir: &std::path::Path) -> (MoeFfn, MoeFfn) {
+        let (ne, eff, d) = (c.n_expert, c.expert_ff, c.n_embd);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ ((gt as u64) << 8) ^ dt as u64;
+        let mut w = GgufWriter::new("qwen35moe");
+        w.tensor_f32("blk.0.ffn_gate_inp.weight", &[d as u64, ne as u64], &noise(d * ne, &mut rng));
+        for (n, ty, dims) in [("gate", gt, [d, eff, ne]), ("up", gt, [d, eff, ne]), ("down", dt, [eff, d, ne])] {
+            w.tensor(&format!("blk.0.ffn_{n}_exps.weight"), &dims.map(|x| x as u64), ty, blocks(ty, d * eff * ne, &mut rng));
+        }
+        let path = dir.join(format!("moe-{gt}-{dt}-{ne}.gguf"));
+        w.write_to(&path).expect("write the layer");
+        let g = ferric_gguf::GgufFile::open(path.to_str().unwrap()).expect("open it");
+        let load = |mode: &str| { set_file_weights(mode); match load_ffn(ctx, &g, 0, c, None).expect("load") { Ffn::Moe(m) => m, _ => panic!("not a mixture") } };
+        let (slab, filed) = (load("off"), load("on"));
+        set_file_weights("off");
+        assert!(matches!(slab.experts, MoeExperts::Slab { .. } | MoeExperts::Slab8 { .. }), "the packed side is not a slab");
+        assert!(matches!(&filed.experts, MoeExperts::File(v) if v.iter().all(|e| e.file_spans().count() == 3)), "the other side is not in the file");
+        (slab, filed)
+    }
+
+    /// A mixture read from the file gives the slab path's rows, bit for bit: same router, same
+    /// choice, same sums in the same order; for each pair of formats a slab carries, for one row and
+    /// for many, held freely and held to less than one row's experts.
+    ///
+    /// `FERRIC_MOE_TIME=1` also times one row through a layer of a real model's size.
+    #[test]
+    #[ignore = "opens the GPU: run it under the host's GPU lock"]
+    fn experts_in_the_file_give_the_slabs_bits() {
+        let ctx = Arc::new(pollster::block_on(Context::new()).expect("a GPU"));
+        let dir = std::env::temp_dir().join(format!("ferric-file-moe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = cfg(32, 4, 256, 512);
+        let dims = MoeDims { d: c.n_embd, expert_ff: c.expert_ff, shared_ff: 0 };
+        let mut rng = 77u64;
+        for ty in [(12, 14), (12, 12), (8, 8)] {
+            let (slab, filed) = both(&ctx, ty, &c, &dir);
+            for budget in [None, Some(1u64 << 20)] {
+                ferric_tensor::filew::set_budget(budget);
+                for t in [1usize, 7, 40] {
+                    let h = Tensor::from_vec(&ctx, &noise(t * c.n_embd, &mut rng), &[t, c.n_embd]);
+                    let a = pollster::block_on(slab.forward(&ctx, &h, dims).to_vec());
+                    let b = pollster::block_on(filed.forward(&ctx, &h, dims).to_vec());
+                    assert_eq!(a.len(), t * c.n_embd);
+                    assert!(a.iter().all(|x| x.is_finite()) && a.iter().any(|&x| x != 0.0), "{ty:?}: not a usable comparison");
+                    let differ = a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                    assert_eq!(differ, 0, "{ty:?}, {t} rows, bound {budget:?}: {differ} of {} outputs differ", a.len());
+                }
+            }
+        }
+        ferric_tensor::filew::set_budget(None);
+        if std::env::var_os("FERRIC_MOE_TIME").is_some() {
+            let c = cfg(128, 8, 512, 2048);
+            let dims = MoeDims { d: c.n_embd, expert_ff: c.expert_ff, shared_ff: 0 };
+            for ty in [(12, 14), (12, 12), (8, 8)] {
+                let (slab, filed) = both(&ctx, ty, &c, &dir);
+                let rows: Vec<Tensor> = (0..8).map(|_| Tensor::from_vec(&ctx, &noise(c.n_embd, &mut rng), &[1, c.n_embd])).collect();
+                let run = |m: &MoeFfn, i: usize| { let t = std::time::Instant::now(); pollster::block_on(m.forward(&ctx, &rows[i % 8], dims).to_vec()); t.elapsed().as_secs_f64() * 1e3 };
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for i in 0..120 { let (p, q) = (run(&slab, i), run(&filed, i)); if i >= 20 { a.push(p); b.push(q); } }
+                a.sort_by(f64::total_cmp); b.sort_by(f64::total_cmp);
+                println!("one row, 8 of 128 experts, types {ty:?}: slab {:.3} ms, from the file {:.3} ms (medians of 100, taken in turn)", a[50], b[50]);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

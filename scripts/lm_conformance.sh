@@ -22,7 +22,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 M="${1:-}"; FX="${2:-}"
 [ -f "$M" ] && [ -f "$FX" ] || { echo "usage: $0 <model.gguf> <fixture.json>"; exit 2; }
-BIN="$ROOT/target/release/examples/lm_logits"
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/lm_logits"
 [ -x "$BIN" ] || cargo build -q -p ferric-llama --release --example lm_logits || exit 2
 
 python3 - "$BIN" "$M" "$FX" <<'PY'

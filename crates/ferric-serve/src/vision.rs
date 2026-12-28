@@ -23,10 +23,26 @@
 //! cache above all — could answer one request about another request's picture. Image prompts are never
 //! seeded from, or offered to, the prefix cache, and never batched.
 //!
-//! Limits, refused by name: one image per request (the verified path; Qwen3-VL's deepstack features land
+//! **`--mmproj <file>`** (or `FERRIC_MMPROJ`) is the other way in, for two families whose text model is a
+//! GGUF and whose tower is a second GGUF, the projector; the projector's type says which family it is.
+//!
+//! **Qwen4** (`qwen4exp`). The projector is Qwen3-VL's tower without deepstack,
+//! so decoding, planning and patching are the same calls; `qwen4exp::Cache` keeps where the picture lies,
+//! so the decode steps after it are the text path's own (`vision_feed_qwen4`). What was compared with
+//! what is in the registry note for `qwen4exp` and `scripts/qwen4exp_mm_vs_reference.sh`.
+//!
+//! **Inkling 2** (`inkling2_loop`). A tower of its own (`inkling2_vision`); the template places one
+//! `<|unused_200054|>` per image, that token becomes the tower's rows, and positions are plain (one per
+//! row), so the decode steps after it are the text path's own (`vision_prefill_inkling`). Compared with
+//! llama.cpp, not the authors' code: the registry note for `inkling2_loop` and
+//! `scripts/inkling2_vision_vs_reference.sh`.
+//!
+//! Qwen4 and Inkling 2 take as many images as the context holds, wherever they stand in the conversation.
+//! Limits, refused by name: one image per request on a checkpoint directory (Qwen3-VL's deepstack features land
 //! at one image's rows), no video, no remote URLs (the server does not fetch: send a `data:` URL).
 use crate::{byte_decoder, genopts, images, ollama, template, Engine, Model, Shared};
 use ferric_llama::qwen3::{Cache, Qwen3};
+use ferric_llama::inkling2_vision;
 use ferric_llama::qwen3vl_image::{preprocess, PreprocCfg, KEYS_DEFAULT};
 use ferric_tensor::Tensor;
 use serde_json::{json, Value};
@@ -44,20 +60,119 @@ pub(crate) enum Tower {
 
 /// A vision tower and what feeding it needs.
 pub(crate) struct Vision {
-    tower: Tower,
-    pcfg: PreprocCfg,
+    kind: Kind,
+    /// The one token the chat template writes per image.
     img_tok: u32,
 }
 
-/// One request's image, decoded and planned: what the prefill splices in.
+enum Kind {
+    Qwen { tower: Box<Tower>, pcfg: PreprocCfg },
+    Inkling(Box<inkling2_vision::VisionTower>),
+}
+
+/// One request's images in the order of its prompt, decoded and planned: what the prefill splices in.
+pub(crate) type MmInput = Vec<Placed>;
+
 #[derive(Debug)]
-pub(crate) struct MmInput {
-    px: Vec<f32>,
-    gh: usize,
-    gw: usize,
-    /// Where its `<|image_pad|>` run starts in the prompt, and how long it is.
+pub(crate) struct Placed {
+    pic: Picture,
+    /// Where its run of image tokens starts in the prompt, and how long it is.
     start: usize,
     n: usize,
+}
+
+#[derive(Debug)]
+enum Picture {
+    /// Qwen's flattened patch rows and their grid.
+    Patches { px: Vec<f32>, gh: usize, gw: usize },
+    /// Inkling's prepared pixels.
+    Pixels(inkling2_vision::Pixels),
+}
+
+/// A prompt by which a conversation with pictures is known again. The ids at a picture's place are the same for every
+/// picture of its size, so they are changed for ones made from what it shows, which no token has.
+pub(crate) fn known_by(ids: &[u32], mm: &MmInput) -> Vec<u32> {
+    let mut ids = ids.to_vec();
+    for p in mm { mark(&mut ids[p.start..p.start + p.n], p.pic.seen()); }
+    ids
+}
+
+fn mark(place: &mut [u32], seen: u64) {
+    for (i, id) in place.iter_mut().enumerate() { *id = 1 << 31 | (seen >> (31 * (i % 2))) as u32; }
+}
+
+impl Picture {
+    /// A number for what it shows.
+    fn seen(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut h = DefaultHasher::new();
+        let mut take = |px: &[f32]| for v in px { h.write_u32(v.to_bits()); };
+        match self {
+            Picture::Patches { px, gh, gw } => { take(px); h.write_usize(*gh); h.write_usize(*gw); }
+            Picture::Pixels(p) => { take(&p.px); h.write_usize(p.h); h.write_usize(p.w); }
+        }
+        h.finish()
+    }
+}
+
+/// The projector types of `--mmproj`'s file that are read here.
+const QWEN4_PROJECTOR: &str = "qwen3vl_merger";
+const INKLING_PROJECTOR: &str = "inkling2v";
+const QWEN_IMAGE: &str = "<|image_pad|>";
+/// The image placeholder in Inkling 2's chat template.
+const INKLING_IMAGE: &str = "<|unused_200054|>";
+
+fn projector_type(g: &ferric_gguf::GgufFile) -> Option<&str> {
+    match g.metadata.get("clip.projector_type").or_else(|| g.metadata.get("clip.vision.projector_type")) {
+        Some(ferric_gguf::Meta::Str(t)) => Some(t),
+        _ => None,
+    }
+}
+
+/// `--mmproj <file>`: refuse at startup what cannot be served, rather than answer about no image later.
+pub(crate) fn check_mmproj(path: &str) -> Result<(), String> {
+    let g = ferric_gguf::GgufFile::open(path).map_err(|e| format!("--mmproj {path}: {e}"))?;
+    match projector_type(&g) {
+        Some(QWEN4_PROJECTOR | INKLING_PROJECTOR) => Ok(()),
+        Some(t) => Err(format!("--mmproj {path}: a projector of type {t:?}; {QWEN4_PROJECTOR:?} (Qwen4) and {INKLING_PROJECTOR:?} (Inkling 2) are read from a file")),
+        None => Err(format!("--mmproj {path}: not a vision projector (no clip.projector_type)")),
+    }
+}
+
+/// The projector `--mmproj` / `FERRIC_MMPROJ` names, for a text model it belongs to. `Ok(None)`: none is
+/// named, or this is another family (served without images). One made for another width is an error.
+pub(crate) fn projector(ctx: &Arc<ferric_core::Context>, model: &Model, vocab: &HashMap<String, u32>) -> Result<Option<Vision>, String> {
+    let Some(path) = std::env::var("FERRIC_MMPROJ").ok().filter(|p| !p.is_empty()) else { return Ok(None) };
+    let g = ferric_gguf::GgufFile::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let (kind, width, d, image) = match (model, projector_type(&g)) {
+        (Model::Qwen4(m), Some(QWEN4_PROJECTOR)) => {
+            let tower = ferric_llama::qwen3vl_vision::VisionTower::load_gguf(ctx, &g).map_err(|e| format!("{path}: {e}"))?;
+            if m.cfg.rope_sections.is_none() { return Err("this model file has no rope.dimension_sections, so an image has no positions in it".into()); }
+            let width = tower.cfg.out_hidden;
+            (Kind::Qwen { tower: Box::new(Tower::Qwen3(tower)), pcfg: PreprocCfg::from_gguf(&g.metadata)? }, width, m.cfg.d, QWEN_IMAGE)
+        }
+        (Model::Inkling2(m, _), Some(INKLING_PROJECTOR)) => {
+            let tower = inkling2_vision::VisionTower::load(ctx, &path)?;
+            let width = tower.cfg.proj_dim;
+            (Kind::Inkling(Box::new(tower)), width, m.cfg.d, INKLING_IMAGE)
+        }
+        _ => {
+            if !ferric_tensor::survey::on() { eprintln!("ferric-serve: the projector {path} is not this model's; it is served without images"); }
+            return Ok(None);
+        }
+    };
+    if width != d { return Err(format!("{path}: made for a text model of width {width}, this one is {d}")); }
+    let img_tok = *vocab.get(image).ok_or_else(|| format!("the vocabulary has no {image} to stand for an image"))?;
+    Ok(Some(Vision { kind, img_tok }))
+}
+
+/// The words of a model's vocabulary that stand for an image, which is all [`projector`] looks up in it.
+pub(crate) fn image_words(g: &ferric_gguf::GgufFile) -> HashMap<String, u32> {
+    let Some(ferric_gguf::Meta::Arr(a)) = g.metadata.get("tokenizer.ggml.tokens") else { return HashMap::new() };
+    a.iter().enumerate().filter_map(|(i, m)| match m {
+        ferric_gguf::Meta::Str(s) if s == QWEN_IMAGE || s == INKLING_IMAGE => Some((s.clone(), i as u32)),
+        _ => None,
+    }).collect()
 }
 
 /// Base64, standard or URL-safe alphabet, whitespace and padding ignored.
@@ -136,8 +251,34 @@ fn split_images(messages: &[Value]) -> Result<(Vec<Value>, Vec<Vec<u8>>), String
     Ok((out, imgs))
 }
 
+impl Vision {
+    /// An image as its tower takes it, and how many tokens it will fill.
+    fn plan(&self, img: &ferric_tensor::image::Rgb8) -> Result<(Picture, usize), String> {
+        Ok(match &self.kind {
+            Kind::Qwen { pcfg, .. } => {
+                let (px, plan) = preprocess(img, pcfg, KEYS_DEFAULT)?;
+                (Picture::Patches { px, gh: plan.grid_h, gw: plan.grid_w }, plan.tokens(pcfg.merge))
+            }
+            Kind::Inkling(t) => { let p = inkling2_vision::preprocess(img, &t.cfg)?; let n = p.tokens(&t.cfg); (Picture::Pixels(p), n) }
+        })
+    }
+}
+
+/// The prompt with its `k`th image token drawn out to `runs[k]` of them, and where each run starts.
+fn with_runs(ids: &[u32], img_tok: u32, runs: &[usize]) -> (Vec<u32>, Vec<usize>) {
+    let mut out = Vec::with_capacity(ids.len() + runs.iter().sum::<usize>());
+    let mut starts = Vec::with_capacity(runs.len());
+    for &id in ids {
+        if id == img_tok && let Some(&n) = runs.get(starts.len()) {
+            starts.push(out.len());
+            out.extend(std::iter::repeat_n(img_tok, n));
+        } else { out.push(id); }
+    }
+    (out, starts)
+}
+
 impl Engine {
-    /// A chat prompt on a vision model: the template renders one `<|image_pad|>` per image, and that one
+    /// A chat prompt on a vision model: the template renders one `<|image_pad|>` per image, and each such
     /// token becomes the run of `n` the tower's output fills. `Ok(None)` = the conversation has no image
     /// (then it takes the text path unchanged).
     pub(crate) fn vision_prompt(&self, messages: &[Value], tools: Option<&[Value]>, kwargs: &serde_json::Map<String, Value>)
@@ -146,49 +287,88 @@ impl Engine {
         let (msgs, imgs) = split_images(messages)?;
         if imgs.is_empty() { return Ok(None); }
         let Some(v) = &self.vision else {
+            if matches!(self.model, Model::Qwen4(_) | Model::Inkling2(..)) {
+                return Err(format!("{} reads images only with its projector file: start the server with --mmproj <mmproj-*.gguf>", self.name));
+            }
             return Err(format!("{} does not read images; serve a vision model ({}) from its checkpoint directory",
                                self.name, VL_TYPES.join(", ")));
         };
-        if imgs.len() > 1 {
-            return Err(format!("{} images in this conversation: one image per request is served (the verified path)", imgs.len()));
+        if imgs.len() > 1 && matches!(self.model, Model::Dense(_)) {
+            return Err(format!("{} images in this conversation: {} is served with one (the verified path)", imgs.len(), self.name));
         }
         let t = self.chat_template.as_ref().ok_or("this checkpoint has no chat template to place the image")?;
         let msgs: Vec<Value> = msgs.iter().map(crate::prepare_for_template).collect();
         let ids = self.encode_special(&t.render(&msgs, tools, true, kwargs)?);
-        let at: Vec<usize> = ids.iter().enumerate().filter(|(_, x)| **x == v.img_tok).map(|(i, _)| i).collect();
-        if at.len() != 1 {
-            return Err(format!("the chat template placed {} image tokens for 1 image", at.len()));
+        let asked = ids.iter().filter(|x| **x == v.img_tok).count();
+        if asked != imgs.len() { return Err(format!("the chat template placed {asked} image tokens for {} images", imgs.len())); }
+        let mut placed = Vec::with_capacity(imgs.len());
+        for (i, b) in imgs.iter().enumerate() {
+            let one = images::decode(b).and_then(|img| v.plan(&img));
+            placed.push(one.map_err(|e| if imgs.len() > 1 { format!("image {} of {}: {e}", i + 1, imgs.len()) } else { e })?);
         }
-        let img = images::decode(&imgs[0])?;
-        let (px, plan) = preprocess(&img, &v.pcfg, KEYS_DEFAULT)?;
-        let n = plan.tokens(v.pcfg.merge);
-        let mut out = Vec::with_capacity(ids.len() + n);
-        out.extend_from_slice(&ids[..at[0]]);
-        out.extend(std::iter::repeat_n(v.img_tok, n));
-        out.extend_from_slice(&ids[at[0] + 1..]);
-        Ok(Some((out, Arc::new(MmInput { px, gh: plan.grid_h, gw: plan.grid_w, start: at[0], n }))))
+        let (out, starts) = with_runs(&ids, v.img_tok, &placed.iter().map(|p| p.1).collect::<Vec<_>>());
+        Ok(Some((out, Arc::new(placed.into_iter().zip(starts).map(|((pic, n), start)| Placed { pic, start, n }).collect()))))
     }
 
     /// The prefill of an image prompt: the tower, the splice, the authors' mRoPE positions. Returns the
     /// last row's logits and `delta`, the offset every later position carries.
     pub(crate) fn vision_prefill(&self, ids: &[u32], mm: &MmInput, cache: &mut Cache) -> Result<(Vec<f32>, i64), String> {
-        let (Some(v), Model::Dense(m)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
-        let row_w = 3 * v.pcfg.temporal_patch * v.pcfg.patch * v.pcfg.patch;
-        let pxt = Tensor::from_vec(&self.ctx, &mm.px, &[mm.gh * mm.gw, row_w]);
-        let (rows, deep) = match &v.tower {
-            Tower::Qwen25(t) => (t.encode_patches(&pxt, mm.gh, mm.gw, &mut Vec::new())?, Vec::new()),
-            Tower::Qwen3(t) => { let (p, d, _) = t.encode_patches(&pxt, mm.gh, mm.gw)?; (p, d) }
+        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, img_tok }), Model::Dense(m), [Placed { pic: Picture::Patches { px, gh, gw }, start, n }]) =
+            (&self.vision, &self.model, &mm[..]) else { return Err("not a vision model with one image".into()) };
+        let (gh, gw) = (*gh, *gw);
+        let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
+        let pxt = Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]);
+        let (rows, deep) = match &**tower {
+            Tower::Qwen25(t) => (t.encode_patches(&pxt, gh, gw, &mut Vec::new())?, Vec::new()),
+            Tower::Qwen3(t) => { let (p, d, _) = t.encode_patches(&pxt, gh, gw)?; (p, d) }
         };
-        if rows.shape[0] != mm.n { return Err(format!("the tower gave {} rows for {} image tokens", rows.shape[0], mm.n)); }
-        let types: Vec<u8> = ids.iter().map(|&x| (x == v.img_tok) as u8).collect();
-        let ri = ferric_llama::qwen3vl_rope::rope_index(&types, &[(1, mm.gh, mm.gw)], v.pcfg.merge)?;
+        if rows.shape[0] != *n { return Err(format!("the tower gave {} rows for {n} image tokens", rows.shape[0])); }
+        let types: Vec<u8> = ids.iter().map(|&x| (x == *img_tok) as u8).collect();
+        let ri = ferric_llama::qwen3vl_rope::rope_index(&types, &[(1, gh, gw)], pcfg.merge)?;
         let mut mrope: Vec<u32> = Vec::with_capacity(4 * ids.len());
         for c in [&ri.t, &ri.h, &ri.w] { mrope.extend(c.iter().map(|&x| x as u32)); }
         mrope.extend(std::iter::repeat_n(0u32, ids.len()));
-        let x = m.splice_image_embeds(&m.embed_tokens(ids), mm.start, &rows);
-        let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, mm.start, &mut Vec::new());
+        let x = m.splice_image_embeds(&m.embed_tokens(ids), *start, &rows);
+        let h = m.forward_embeds_mm(&x, cache, &mrope, &deep, *start, &mut Vec::new());
         let last = h.narrow(0, ids.len() - 1, 1).contiguous();
         Ok((pollster::block_on(m.logits_from_normed(&last).to_vec()), ri.delta))
+    }
+
+    /// Feeds the part of a Qwen4 prompt that follows what `cache` holds, up to `end`: text as text, and the tower's rows
+    /// in place of the tokens of each picture that begins in it. Returns the last row's logits; decoding goes on as
+    /// after text. A picture that was fed before is not looked at again.
+    pub(crate) fn vision_feed_qwen4(&self, ids: &[u32], mm: &MmInput, end: usize, cache: &mut ferric_llama::qwen4exp::Cache) -> Result<Vec<f32>, String> {
+        let (Some(Vision { kind: Kind::Qwen { tower, pcfg }, .. }), Model::Qwen4(m)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
+        let Tower::Qwen3(t) = &**tower else { return Err("not a Qwen4 projector".into()) };
+        let row_w = 3 * pcfg.temporal_patch * pcfg.patch * pcfg.patch;
+        // Every token fed is one cell, a picture's too.
+        let from = cache.pos;
+        let mut seen = Vec::new();
+        for p in mm.iter().filter(|p| (from..end).contains(&p.start)) {
+            let Picture::Patches { px, gh, gw } = &p.pic else { return Err("not an image for this tower".into()) };
+            let (rows, _, _) = t.encode_patches(&Tensor::from_vec(&self.ctx, px, &[gh * gw, row_w]), *gh, *gw)?;
+            seen.push((p.start - from, rows, gh / pcfg.merge, gw / pcfg.merge));
+        }
+        let ids = &ids[from..end];
+        if seen.is_empty() { return Ok(pollster::block_on(m.forward_last(ids, cache).to_vec())); }
+        let pics: Vec<_> = seen.iter().map(|(start, rows, lines, cols)| ferric_llama::qwen4exp::Picture { start: *start, rows, lines: *lines, cols: *cols }).collect();
+        let h = m.forward_pictures(ids, &pics, cache)?;
+        Ok(pollster::block_on(m.logits(&h.narrow(0, ids.len() - 1, 1).contiguous()).to_vec()))
+    }
+
+    /// The prefill of an image prompt on Inkling 2: the tower's rows in place of the image tokens, every
+    /// position its index. Returns the last row's logits; decoding goes on as after text.
+    pub(crate) fn vision_prefill_inkling(&self, ids: &[u32], mm: &MmInput, cache: &mut ferric_llama::inkling2::Cache) -> Result<Vec<f32>, String> {
+        let (Some(Vision { kind: Kind::Inkling(t), .. }), Model::Inkling2(m, _)) = (&self.vision, &self.model) else { return Err("not a vision model".into()) };
+        let mut seen = Vec::with_capacity(mm.len());
+        for p in mm {
+            let Picture::Pixels(px) = &p.pic else { return Err("not an image for this tower".into()) };
+            let rows = t.encode_host(px)?;
+            if rows.len() != p.n * m.cfg.d { return Err(format!("the tower gave {} values for {} image tokens", rows.len(), p.n)); }
+            seen.push((p.start, rows));
+        }
+        let h = m.forward_hidden_spliced(ids, &seen.iter().map(|(at, rows)| (*at, &rows[..])).collect::<Vec<_>>(), cache)?;
+        Ok(m.head(&h[h.len() - m.cfg.d..]))
     }
 
     /// One decode step after an image. ⛔ The position is `index + delta`, NOT the cache index: an image
@@ -315,20 +495,20 @@ impl Engine {
             "qwen2_5_vl" => Tower::Qwen25(ferric_llama::qwen25vl_vision::VisionTower::load(&ctx, dir)?),
             _ => Tower::Qwen3(ferric_llama::qwen3vl_vision::VisionTower::load(&ctx, dir)?),
         };
-        let vision = Some(Vision { tower, pcfg: PreprocCfg::load(dir)?, img_tok });
+        let vision = Some(Vision { kind: Kind::Qwen { tower: Box::new(tower), pcfg: PreprocCfg::load(dir)? }, img_tok });
         let card = card(&name, d).ok_or("config.json unreadable")?;
         let reasoning_markers = template.contains("<think>").then(|| ("<think>".to_string(), "</think>".to_string()));
         let spec_gate = std::sync::Mutex::new(crate::specgate::SpecGate::new(model.cfg.n_layer));
-        let n_ctx = crate::ctx_cap(card.context);
+        let n_ctx = crate::fit::context_beside(crate::ctx_cap(card.context), |n| model.state_bytes(n));
         let (im_start, im_end) = (id_of("<|im_start|>"), id_of("<|im_end|>"));
         Ok(Engine {
             ctx, model: Model::Dense(model), aux: shared.aux.clone(), card, chat_template, reasoning_markers,
             energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
             // Image prompts never use it (see the module docs); a text turn on this model may.
-            prefix_cache: None, spec_gate, bpe, spm: None, add_space_prefix: false, tokens, u2b, im_start, im_end,
+            kept: None, prefix_cache: None, spec_gate, bpe, spm: None, add_space_prefix: false, tokens, u2b, im_start, im_end,
             bos_id: None, add_bos: false, eos_id: eos.first().copied(), add_eos: false, pooling: None, eos, name,
             token_bytes, specials, rstrip_after: Default::default(), template, prefix: std::cell::RefCell::new(None),
-            n_ctx, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults: Default::default(),
+            n_ctx, sequences: if crate::fit::on() { 1 } else { usize::MAX }, vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults: Default::default(),
         })
     }
 }
@@ -336,6 +516,50 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids of a picture's place are the same whatever it shows; those a conversation is known again by are not.
+    #[test]
+    fn another_picture_of_the_same_size_is_another_conversation() {
+        let shows = |v: f32| vec![Placed { pic: Picture::Patches { px: vec![v; 16], gh: 4, gw: 4 }, start: 2, n: 4 }];
+        let ids = [5, 6, 9, 9, 9, 9, 7];
+        let red = known_by(&ids, &shows(1.0));
+        assert_eq!(red, known_by(&ids, &shows(1.0)));
+        assert_eq!((&red[..2], red[6]), (&ids[..2], 7));
+        assert!(red[2..6].iter().all(|id| *id >= 1 << 31), "no token has such an id");
+        let blue = known_by(&ids, &shows(2.0));
+        assert_ne!((red[2], red[3]), (blue[2], blue[3]));
+    }
+
+    /// `--mmproj` is checked before anything is loaded: a file of another kind stops the server at once.
+    #[test]
+    fn a_projector_of_another_kind_is_refused_by_name() {
+        let file = |name: &str, kv: &[(&str, &str)]| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend((kv.len() as u64).to_le_bytes());
+            for (k, v) in kv {
+                b.extend((k.len() as u64).to_le_bytes()); b.extend(k.as_bytes()); b.extend(8u32.to_le_bytes());
+                b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes());
+            }
+            b.resize(b.len().next_multiple_of(32), 0);
+            let p = std::env::temp_dir().join(format!("ferric-mmproj-{}-{name}.gguf", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let ok = file("ok", &[("general.architecture", "clip"), ("clip.projector_type", "qwen3vl_merger")]);
+        let other = file("other", &[("general.architecture", "clip"), ("clip.projector_type", "pixtral")]);
+        let text = file("text", &[("general.architecture", "qwen3")]);
+        assert_eq!(check_mmproj(&ok), Ok(()));
+        assert!(check_mmproj(&other).unwrap_err().contains("pixtral"));
+        assert!(check_mmproj(&text).unwrap_err().contains("not a vision projector"));
+        assert!(check_mmproj("/nonexistent/x.gguf").is_err());
+        for p in [ok, other, text] { std::fs::remove_file(p).ok(); }
+    }
+
+    #[test]
+    fn each_image_token_becomes_its_own_run() {
+        assert_eq!(with_runs(&[1, 9, 2, 9, 9, 3], 9, &[2, 1, 3]), (vec![1, 9, 9, 2, 9, 9, 9, 9, 3], vec![1, 4, 5]));
+        assert_eq!(with_runs(&[9], 9, &[1]), (vec![9], vec![0]));
+    }
 
     #[test]
     fn images_are_found_in_every_dialects_spelling_and_urls_are_refused() {

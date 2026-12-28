@@ -543,6 +543,14 @@ pub fn build_block(
 }
 
 impl Hyv4 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let index = c.idx_is_full.iter().filter(|f| **f).count() * c.idx_head_dim;
+        ((c.n_layer * (c.kv_lora_rank + c.qk_rope) + index) * n * 4) as u64
+    }
+
     /// Every tensor this loader will ask for, with the dims it expects, in **GGUF `ne` order**
     /// (`ne0` fastest — a `[out, in]` matrix appears as `[in, out]`).
     ///

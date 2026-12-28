@@ -511,6 +511,11 @@ impl Proj {
     pub(crate) fn load(ctx: &Arc<Context>, g: &impl GgufSource, names: &[&str]) -> Result<Proj, String> {
         let types: Vec<u32> = names.iter().map(|n| g.tensor(n).map(|t| t.ggml_type).unwrap_or(0)).collect();
         if names.len() == 1 { return Ok(Proj::Fused(qm(ctx, g, names[0])?)); }
+        // File-backed weights stay where the file put them, so separate tensors cannot be stacked
+        // into one matrix: one multiply per tensor, joined. Same values as the fused form.
+        if names.iter().all(|n| crate::qwen35::file_backed(g, n)) {
+            return Ok(Proj::Split(names.iter().map(|n| qm(ctx, g, n)).collect::<Result<_, _>>()?));
+        }
         if types.windows(2).all(|w| w[0] == w[1]) { return Ok(Proj::Fused(qm_cat(ctx, g, names)?)); }
         // FERRIC_NO_PROJ_GROUP forces one matmul per tensor — for a controlled A/B of the grouping in
         // the SAME binary, the way FERRIC_NOFUSE does for the SwiGLU fusion below.
@@ -965,7 +970,7 @@ pub fn kvq_from_env() -> Option<KvqFmt> {
 /// vocabulary the table is pure resident weight for no benefit. On Qwen2.5-0.5B `token_embd` is 144.6 MB
 /// against 380 MB of layers, and a prompt touches a few kilobytes of it.
 enum EmbdTable {
-    Resident(Vec<u8>),
+    Resident(crate::toktable::TokTable),
     /// Rows fetched per lookup. The caller must have them available — in a browser that means staged, and
     /// the tokens are known before the forward, so it is exact rather than speculative.
     Streamed { backing: Arc<dyn ferric_tier::Backing + Send + Sync>, base: u64 },
@@ -1128,6 +1133,13 @@ impl Step {
 }
 
 impl Qwen3 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        (c.n_layer * c.n_head_kv * c.head_dim * 2 * KvBuf::rows_for(n) * 4) as u64
+    }
+
     /// **Upload a LoRA adapter for UNMERGED application** — the adapter stays separate from the base
     /// weights (which may be quantized), and any number of adapters can be resident at once. Select it
     /// per sequence with [`Cache::set_adapters`]; a batched decode honours each row's selection.
@@ -1265,7 +1277,7 @@ impl Qwen3 {
             native: std::cell::RefCell::new(NativeSlot::Untried),
             tok_embd: match &embd {
                 Some((b, base)) => EmbdTable::Streamed { backing: Arc::clone(b), base: *base },
-                None => EmbdTable::Resident(g.raw("token_embd.weight")?),
+                None => EmbdTable::Resident(crate::toktable::TokTable::load(g, "token_embd.weight")?),
             },
             out_norm: nrm("output_norm.weight", cfg.n_embd)?,
             lm_head: qm(ctx, g, head)?,
@@ -1970,7 +1982,6 @@ impl Qwen3 {
     /// only how the work is scheduled. That is asserted in `examples/batched_decode.rs`, because a batched
     /// path that crossed sequences would still emit fluent text.
     pub fn forward_batch(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
-        use ferric_tensor::batch;
         // ⚠ REFUSE rather than silently diverge. `attn_batch` ropes via `rope_at`, which applies
         // per-row positions but has NO scaled and NO interleaved variant — so on a model with
         // `rope_freqs` (every Llama-3.1+) or NORM pairing, the batched path drops the frequency
@@ -1989,6 +2000,10 @@ impl Qwen3 {
                 self.longrope.is_some());
         assert_eq!(tokens.len(), caches.len(), "one token per sequence");
         assert!(!tokens.is_empty(), "forward_batch needs at least one sequence");
+        self.pass(|| self.batch_pass(tokens, caches))
+    }
+    fn batch_pass(&self, tokens: &[u32], caches: &mut [&mut Cache]) -> Tensor {
+        use ferric_tensor::batch;
         let mut x = self.embed(tokens);
         // Each row's adapters come from ITS cache — the per-request selection. Resolved once here,
         // before the layers borrow the caches mutably.
@@ -2011,6 +2026,9 @@ impl Qwen3 {
             None => crate::stream::LayerRef::Borrowed(&self.layers[il]),
         }
     }
+
+    /// A forward pass in a few submissions ([`ferric_tensor::pass`]), unless its layers are let go as it proceeds.
+    fn pass<R>(&self, f: impl FnOnce() -> R) -> R { if self.stream.is_some() { f() } else { ferric_tensor::pass(&self.ctx, f) } }
 
     /// Begin a forward pass that can be advanced one layer at a time.
     pub fn step_begin(&self, tokens: &[u32], cache: &Cache) -> Step {
@@ -2213,10 +2231,12 @@ impl Qwen3 {
             let rows = x.narrow(0, all.len() - tokens.len(), tokens.len()).contiguous();
             return batch(&self.ctx, || self.head(&rows));
         }
-        let x = self.run_layers(tokens, cache);
-        let out = batch(&self.ctx, || self.head(&x));
-        prof(&self.ctx, "lm_head");
-        out
+        self.pass(|| {
+            let x = self.run_layers(tokens, cache);
+            let out = batch(&self.ctx, || self.head(&x));
+            prof(&self.ctx, "lm_head");
+            out
+        })
     }
 
     /// [`Qwen3::forward_cached`] with the LM head applied to the LAST row only — what generation needs.
@@ -2231,11 +2251,13 @@ impl Qwen3 {
         let tokens = match self.longrope_refill(tokens, cache) { Some(all) => { refill = all; &refill[..] } None => tokens };
         #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
         if let Some(lg) = self.native_prefill(tokens, cache, false) { return Tensor::from_vec(&self.ctx, &lg, &[1, self.cfg.n_vocab]); }
-        let x = self.run_layers(tokens, cache);
-        let last = x.narrow(0, tokens.len() - 1, 1).contiguous();
-        let out = batch(&self.ctx, || self.head(&last));
-        prof(&self.ctx, "lm_head");
-        out
+        self.pass(|| {
+            let x = self.run_layers(tokens, cache);
+            let last = x.narrow(0, tokens.len() - 1, 1).contiguous();
+            let out = batch(&self.ctx, || self.head(&last));
+            prof(&self.ctx, "lm_head");
+            out
+        })
     }
 
     /// **[`Qwen3::forward_cached`] with the logits delivered to the HOST** — `[tokens.len(), n_vocab]`,

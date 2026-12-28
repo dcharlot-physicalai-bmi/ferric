@@ -274,10 +274,10 @@ pub struct Gemma4 {
     out_norm: Tensor,
     head: QMatrix,
     embd_ty: u32,
-    embd_raw: Vec<u8>,
+    embd_raw: crate::toktable::TokTable,
     /// Per-layer embedding table, `[n_vocab, ple * n_layer]`.
     ple_embd_ty: u32,
-    ple_embd_raw: Vec<u8>,
+    ple_embd_raw: crate::toktable::TokTable,
     ple_model_proj: QMatrix,
     ple_proj_norm: Tensor,
     /// Proportional-RoPE factors for the GLOBAL blocks, stored as the multiplier Ferric's kernel
@@ -286,6 +286,14 @@ pub struct Gemma4 {
 }
 
 impl Gemma4 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let heads: usize = (0..c.kv_from_start).map(|il| if c.swa[il] { c.head_dim_swa } else { c.head_dim }).sum();
+        (heads * c.n_kv * 2 * KvBuf::rows_for(n) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<Gemma4, String> {
         let cfg = Cfg::from_gguf(g)?;
 
@@ -298,6 +306,8 @@ impl Gemma4 {
         let qm = |name: &str| -> Result<QMatrix, String> {
             let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
             let (ty, rows, cols) = (t.ggml_type, t.dims[1] as usize, t.dims[0] as usize);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(m) = crate::qwen35::file_qm(ctx, g, name) { return Ok(m); }
             if QMatrix::block_bytes(ty).is_some() {
                 QMatrix::from_bytes(ctx, &g.raw(name)?, ty, rows, cols)
             } else {
@@ -345,9 +355,9 @@ impl Gemma4 {
             // Gemma ties the head to the embedding table unless an explicit `output.weight` exists.
             head: if g.tensor("output.weight").is_some() { qm("output.weight")? } else { qm("token_embd.weight")? },
             embd_ty: g.tensor("token_embd.weight").ok_or("no token_embd")?.ggml_type,
-            embd_raw: g.raw("token_embd.weight")?,
+            embd_raw: crate::toktable::TokTable::load(g, "token_embd.weight")?,
             ple_embd_ty: ple_tok.ggml_type,
-            ple_embd_raw: g.raw("per_layer_token_embd.weight")?,
+            ple_embd_raw: crate::toktable::TokTable::load(g, "per_layer_token_embd.weight")?,
             ple_model_proj: qm("per_layer_model_proj.weight")?,
             ple_proj_norm: ft("per_layer_proj_norm.weight", &[cfg.ple])?,
             // See qwen3.rs: ggml applies these as `theta / ff`, Ferric's kernel multiplies the inverse

@@ -88,10 +88,15 @@ pub mod prefix;
 pub mod stream;
 pub mod cosmos;
 pub mod qwen35;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fit; // what a loader will hold, found by running it on nothing
+mod toktable; // the token embedding's rows, in memory or in the file
 pub mod prism_rot; // PrismML Bonsai 2: Hadamard-folded weights that carry their activation transform
 pub mod qwen3;
 pub mod lora; // unmerged LoRA for the Dense runtime: per-sequence adapter selection
 pub mod lfm2; // Liquid LFM2/LFM2.5 with real KV + conv state
+pub mod inkling2; // Inkling 2 (inkling2_loop): looped MoE, relative-position attention; the forward pass on the device (inkling2_dev.rs) or on the host
+pub mod inkling2_vision; // Inkling 2's projector file (inkling2v): a picture in, rows for the text model out
 pub mod dsa;
 #[cfg(test)]
 mod exact;
@@ -100,6 +105,7 @@ pub mod hyv4;
 pub mod glimmer_vision; // Muse Glimmer ViT: mmproj in, image tokens out
 /// Qwen3-VL vision tower — patch embed, 24 blocks, 2x2 merge, merger + 3 deepstack mergers.
 pub mod qwen3vl_vision;
+pub mod depthpro2; // Apple Depth Pro 2: a picture in, how far away every pixel is out
 /// Qwen3-VL image preprocessing — smart_resize, patch rows. Resampler NOT included.
 pub mod qwen3vl_image;
 /// Qwen3-VL mRoPE position index for mixed text+image sequences.
@@ -108,6 +114,11 @@ pub mod qwen3vl_rope;
 pub mod qwen25vl_vision;
 pub mod parakeet;       // NVIDIA Parakeet / Nemotron-ASR: Conformer encoder + RNN-T decoder
 pub mod mimo_asr;       // Xiaomi MiMo-V2.5-ASR: audio tokenizer (RVQ) + patch encoder + Qwen2 LM
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cohere_asr;     // Cohere Transcribe 2.0 from its MLX safetensors folder: Conformer encoder + cached decoder
+#[cfg(not(target_arch = "wasm32"))]
+pub mod caramel2;       // Caramel 2 by Cloudy: English text to speech, a flow a patch behind two cached transformers, and a vocoder
+pub mod mlx_random;     // MLX's random numbers, for models published to run there
 pub mod unipc;
 
 pub mod arch;
@@ -120,5 +131,7 @@ pub mod nemotron_h; // general.architecture registry: what runs, and the refusal
 pub mod gemma4; // Google Gemma 4 (E2B/E4B): per-layer embeddings, shared KV, two head widths
 
 pub mod deepseek2; // DeepSeek-V2/V3/Coder-V2: MLA + DeepSeekMoE
+
+pub mod qwen4exp; // Qwen4: hyper-connected GDN/attention hybrid, MoE, n-gram per-layer embeddings
 
 pub mod sched; // continuous batching: admission, retirement, slot reuse

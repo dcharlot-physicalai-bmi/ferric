@@ -18,6 +18,12 @@
 //! resident. ⚠ Loading runs on the engine thread: other models' generations pause for it (0.3–0.7 s for
 //! 0.5–1B models measured). Encoders (`--embed`, `--rerank`, `--asr`) are loaded from flags, not on demand.
 //!
+//! **A model larger than memory** (`fit`, docs/FILE-WEIGHTS.md). `--fit-gb N` (or `auto`; FERRIC_FIT_GB) keeps what
+//! this process is charged for and the weights it holds within N GB: the rest of the weights are read from the
+//! model file as they are needed, and the context and the number of requests at once are limited to what fits.
+//! A model that cannot be held that way ends the server with status 3 ([`fit::EXIT`]) before anything is
+//! loaded, with one sentence saying why and how much it would take.
+//!
 //! **Structured output** (`/v1/chat/completions` only). `response_format` constrains generation
 //! *in-runtime* by masking the sampler to the bytes that keep the output a valid JSON prefix — so the
 //! model can only emit conformant JSON, deterministically across fabrics (see `ferric_agent::guide`):
@@ -55,6 +61,7 @@ mod genopts;
 mod energy;
 mod dialects;
 mod audio;
+mod depth;
 mod ollama;
 mod models;
 mod images;
@@ -62,11 +69,17 @@ mod vision;
 mod constrain;
 mod trace;
 mod batchapi;
+pub mod fit;
 mod local;
+mod folder;
+mod kept;
+mod say;
+mod sound;
+mod speech;
 pub use local::LocalModel;
 pub mod template;
 mod specgate;
-use genopts::{GenOpts, Emitter};
+use genopts::{GenOpts, Emitter, ToolHold};
 use ferric_core::Context;
 use ferric_gguf::{GgufFile, Meta};
 use ferric_llama::{qwen3, qwen35};
@@ -77,12 +90,14 @@ use ferric_tensor::Tensor;
 /// The loaded model — a dense Qwen3/Llama/Gemma/Phi, or the Qwen3.5/3.6 **GDN-hybrid** (gated delta net
 /// + periodic full attention). Both expose a `forward_cached` returning logits, so the generate loop and
 /// guided decoding are architecture-agnostic; only the KV/recurrent cache type differs.
-pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4) }
-pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache) }
+pub(crate) enum Model { Dense(Qwen3), Hybrid(Qwen35), Lfm2(ferric_llama::lfm2::Lfm2), Gemma4(ferric_llama::gemma4::Gemma4), DeepSeek2(ferric_llama::deepseek2::DeepSeek2), NemotronH(ferric_llama::nemotron_h::NemotronH), Hyv4(ferric_llama::hyv4::Hyv4), Qwen4(ferric_llama::qwen4exp::Qwen4Exp),
+    /// Its logits come back as host rows; the context hands them on as a `Tensor` where a caller wants one.
+    Inkling2(ferric_llama::inkling2::Inkling2, Arc<Context>) }
+pub(crate) enum ModelCache { Dense(qwen3::Cache), Hybrid(qwen35::Cache), Lfm2(ferric_llama::lfm2::Cache), Gemma4(ferric_llama::gemma4::Cache), DeepSeek2(ferric_llama::deepseek2::Cache), NemotronH(ferric_llama::nemotron_h::Cache), Hyv4(ferric_llama::hyv4::Hyv4Cache), Inkling2(ferric_llama::inkling2::Cache), Qwen4(ferric_llama::qwen4exp::Cache) }
 impl Model {
-    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab } }
-    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer } }
-    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d } }
+    fn n_vocab(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_vocab, Model::Hybrid(m) => m.cfg.n_vocab, Model::Lfm2(m) => m.cfg.n_vocab, Model::Gemma4(m) => m.cfg.n_vocab, Model::DeepSeek2(m) => m.cfg.n_vocab, Model::NemotronH(m) => m.cfg.n_vocab, Model::Hyv4(m) => m.cfg.n_vocab, Model::Inkling2(m, _) => m.cfg.n_vocab, Model::Qwen4(m) => m.cfg.n_vocab } }
+    fn n_layer(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_layer, Model::Hybrid(m) => m.cfg.n_layer, Model::Lfm2(m) => m.cfg.n_layer, Model::Gemma4(m) => m.cfg.n_layer, Model::DeepSeek2(m) => m.cfg.n_layer, Model::NemotronH(m) => m.cfg.n_layer, Model::Hyv4(m) => m.cfg.n_layer, Model::Inkling2(m, _) => m.cfg.n_layer, Model::Qwen4(m) => m.cfg.n_layer } }
+    fn n_embd(&self) -> usize { match self { Model::Dense(m) => m.cfg.n_embd, Model::Hybrid(m) => m.cfg.n_embd, Model::Lfm2(m) => m.cfg.d, Model::Gemma4(m) => m.cfg.d, Model::DeepSeek2(m) => m.cfg.d, Model::NemotronH(m) => m.cfg.d, Model::Hyv4(m) => m.cfg.d, Model::Inkling2(m, _) => m.cfg.d, Model::Qwen4(m) => m.cfg.d } }
     /// **Which runtimes `Engine::load` can build a generative `Model` from.**
     ///
     /// The dispatch consults this before matching, so "the registry says supported" and "the server
@@ -97,7 +112,7 @@ impl Model {
     pub(crate) fn dispatchable(r: ferric_llama::arch::Runtime) -> Result<(), &'static str> {
         use ferric_llama::arch::Runtime as R;
         match r {
-            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 => Ok(()),
+            R::Dense | R::Hybrid | R::Lfm2 | R::Gemma4 | R::DeepSeek2 | R::NemotronH | R::Hyv4 | R::Inkling2 | R::Qwen4 => Ok(()),
             R::Bert => Err("a BERT encoder: no KV cache and no LM head, so it cannot serve chat or \
                             completions. Point FERRIC_RERANK_MODEL at it instead"),
             R::ModernBert => Err("a ModernBERT encoder: RoPE, symmetric-band local attention and \
@@ -107,7 +122,75 @@ impl Model {
             R::Parakeet => Err("a speech recogniser: it takes a WAVEFORM and returns text, and has \
                                 no KV cache, no LM head and no token input. Use the parakeet \
                                 examples; it cannot serve chat or completions"),
+            R::CohereAsr => Err("a speech recogniser: it takes a waveform and returns text. Start the \
+                                 server on its folder; it answers /v1/audio/transcriptions, not chat"),
+            R::Caramel2 => Err("a voice: it takes text and returns speech. Start the server on its \
+                                folder; it answers /v1/audio/speech, not chat"),
         }
+    }
+
+    /// **The loader of each runtime**, on any source of a GGUF: the model file, or the one that only knows
+    /// its names and shapes (`ferric_llama::fit`), which is how `--fit-gb` learns what a family keeps in
+    /// memory before anything is loaded. A family added here is asked that question from its first day.
+    pub(crate) fn build(r: ferric_llama::arch::Runtime, ctx: &Arc<Context>, g: &impl ferric_gguf::GgufSource) -> Result<Model, String> {
+        use ferric_llama::arch::Runtime as R;
+        Ok(match r {
+            R::Hybrid => Model::Hybrid(Qwen35::load(ctx, g)?),
+            R::Dense => Model::Dense(Qwen3::load(ctx, g)?),
+            R::Lfm2 => Model::Lfm2(ferric_llama::lfm2::Lfm2::load(ctx, g)?),
+            R::Gemma4 => Model::Gemma4(ferric_llama::gemma4::Gemma4::load(ctx, g)?),
+            R::DeepSeek2 => Model::DeepSeek2(ferric_llama::deepseek2::DeepSeek2::load(ctx, g)?),
+            // ⚠ This arm PANICKED with "its forward pass is not written yet" long after the forward
+            // pass landed and the registry promoted the row to Status::Verified. The registry and the
+            // dispatch are two lists that must agree and nothing made them; the note at arch.rs
+            // claimed it generates " Paris." while this line refused to load it at all.
+            R::NemotronH => Model::NemotronH(ferric_llama::nemotron_h::NemotronH::load(ctx, g)?),
+            // Every block in memory. The server streams it instead (`Engine::load_in`) unless `--fit-gb` says it fits.
+            R::Hyv4 => Model::Hyv4(ferric_llama::hyv4::Hyv4::load(ctx, g)?),
+            // The forward pass on the device; FERRIC_INKLING2_HOST=1 keeps it on the host.
+            R::Inkling2 => Model::Inkling2(ferric_llama::inkling2::Inkling2::load_on(ctx, g)?, ctx.clone()),
+            // FERRIC_Q4_DRAFT=<K> also loads the next-N draft block (see `generate_q4_draft`).
+            R::Qwen4 => Model::Qwen4(ferric_llama::qwen4exp::Qwen4Exp::load_with(ctx, g, q4_draft_k().is_some())?),
+            R::Cosmos | R::Parakeet | R::CohereAsr | R::Caramel2 | R::Bert | R::ModernBert => return Err(Model::dispatchable(r).expect_err("not a chat model").to_string()),
+        })
+    }
+
+    /// Bytes one sequence's state may take once it has been fed `n` tokens (each family's `state_bytes`).
+    pub(crate) fn state_bytes(&self, n: usize) -> u64 {
+        match self { Model::Dense(m) => m.state_bytes(n), Model::Hybrid(m) => m.state_bytes(n), Model::Lfm2(m) => m.state_bytes(n), Model::Gemma4(m) => m.state_bytes(n), Model::DeepSeek2(m) => m.state_bytes(n), Model::NemotronH(m) => m.state_bytes(n), Model::Hyv4(m) => m.state_bytes(n), Model::Inkling2(m, _) => m.state_bytes(n), Model::Qwen4(m) => m.state_bytes(n) }
+    }
+
+    /// Under `--fit-gb` (and for a prompt too long for one pass), feed all of `tokens` but the last pass's worth, so that no pass is longer than the
+    /// working memory it was given; returns what is left to feed. The same tokens through the same cached
+    /// forward as a prompt fed in chunks while others decode. Only the last pass's logits are ever read, so
+    /// where a family's forward computes every row's that pass is a short one and the others stop before the head.
+    fn feed_ahead<'t>(&self, tokens: &'t [u32], cache: &mut ModelCache) -> &'t [u32] {
+        let (rows, logit_rows) = match self {
+            _ if fit::on() => (fit::rows(), fit::logit_rows()),
+            // The short convolution's dispatch has a workgroup for 64 values: past 2,044 rows of LFM3 it asked for
+            // more than a device takes, and the request got no answer.
+            Model::Lfm2(m) if tokens.len() + m.cfg.conv_l > 65_535 * 64 / m.cfg.d => (1024, 256),
+            _ => return tokens,
+        };
+        let every_row = !matches!(self, Model::Dense(_) | Model::Inkling2(..) | Model::Qwen4(_));
+        let last = if every_row { logit_rows.min(rows) } else { rows };
+        if tokens.len() <= last { return tokens; }
+        let (ahead, rest) = tokens.split_at(tokens.len() - last);
+        for now in ahead.chunks(rows) {
+            match (self, &mut *cache) {
+                (Model::Dense(m), ModelCache::Dense(c)) => { m.forward_cached_last(now, c); }
+                (Model::Hybrid(m), ModelCache::Hybrid(c)) => { m.forward_hidden_cached(now, c, m.cfg.n_layer); }
+                (Model::Lfm2(m), ModelCache::Lfm2(c)) => { m.forward_hidden_cached(now, c); }
+                (Model::Gemma4(m), ModelCache::Gemma4(c)) => { m.forward_hidden_cached(now, c); }
+                (Model::DeepSeek2(m), ModelCache::DeepSeek2(c)) => { m.forward_hidden_cached(now, c); }
+                (Model::Qwen4(m), ModelCache::Qwen4(c)) => { m.forward_hidden_cached(now, c); }
+                (Model::Inkling2(m, _), ModelCache::Inkling2(c)) => { m.forward_last(now, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}")); }
+                // These two have no forward that stops before the head.
+                (m, c) => for now in now.chunks(last) { m.forward_cached(now, c); },
+            }
+            fit::between_passes();
+        }
+        rest
     }
 
     fn new_cache(&self) -> ModelCache {
@@ -124,13 +207,23 @@ impl Model {
             // is what `Hyv4Cache::new` asks for, so this cannot fail in practice and says so if it does.
             Model::Hyv4(m) => ModelCache::Hyv4(ferric_llama::hyv4::Hyv4Cache::new(m)
                 .unwrap_or_else(|e| panic!("hyv4 cache: {e}"))),
+            Model::Inkling2(m, _) => ModelCache::Inkling2(ferric_llama::inkling2::Cache::new(&m.cfg)),
+            Model::Qwen4(m) => ModelCache::Qwen4(ferric_llama::qwen4exp::Cache::new(&m.cfg)),
         }
     }
     /// Logits for the LAST position only — all a generation step needs. The dense runtime heads just that
     /// row (a 1780-token prefill no longer projects 1780 rows through the vocabulary and reads back 1 GB);
     /// other runtimes compute the full rows and keep the last, as before.
     fn forward_cached_last(&self, tokens: &[u32], cache: &mut ModelCache) -> Tensor {
+        let tokens = self.feed_ahead(tokens, cache);
         if let (Model::Dense(m), ModelCache::Dense(c)) = (self, &mut *cache) { return m.forward_cached_last(tokens, c); }
+        if let (Model::Hybrid(m), ModelCache::Hybrid(c)) = (self, &mut *cache) { return m.forward_cached_last(tokens, c, m.cfg.n_layer); }
+        if let (Model::Inkling2(m, ctx), ModelCache::Inkling2(c)) = (self, &mut *cache) {
+            // Heads only the last row, like the dense runtime: the head is a 200k-row matmul per row.
+            let row = m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+            return Tensor::from_vec(ctx, &row, &[1, m.cfg.n_vocab]);
+        }
+        if let (Model::Qwen4(m), ModelCache::Qwen4(c)) = (self, &mut *cache) { return m.forward_last(tokens, c); }
         let n = self.n_vocab();
         let full = self.forward_cached(tokens, cache);
         let rows = full.numel() / n;
@@ -141,7 +234,12 @@ impl Model {
     /// hands it over directly (on the NVIDIA tier that skips a wgpu upload + readback of the row per token,
     /// `Qwen3::forward_cached_last_host`); the others read their tensor back as before.
     fn forward_cached_last_host(&self, tokens: &[u32], cache: &mut ModelCache) -> Vec<f32> {
+        let tokens = self.feed_ahead(tokens, cache);
         if let (Model::Dense(m), ModelCache::Dense(c)) = (self, &mut *cache) { return m.forward_cached_last_host(tokens, c); }
+        // Already on the host: no upload and readback of the row.
+        if let (Model::Inkling2(m, _), ModelCache::Inkling2(c)) = (self, &mut *cache) {
+            return m.forward_last(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+        }
         let v = pollster::block_on(self.forward_cached_last(tokens, cache).to_vec());
         v[v.len() - self.n_vocab()..].to_vec()
     }
@@ -158,6 +256,11 @@ impl Model {
             (Model::NemotronH(m), ModelCache::NemotronH(c)) =>
                 m.forward_cached(tokens, c).unwrap_or_else(|e| panic!("nemotron_h forward: {e}")),
             (Model::Hyv4(m), ModelCache::Hyv4(c)) => m.decode(tokens, c),
+            (Model::Inkling2(m, ctx), ModelCache::Inkling2(c)) => {
+                let lg = m.forward(tokens, c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &lg, &[tokens.len(), m.cfg.n_vocab])
+            }
+            (Model::Qwen4(m), ModelCache::Qwen4(c)) => m.forward(tokens, c),
             _ => unreachable!("model/cache kind mismatch"),
         }
     }
@@ -205,6 +308,16 @@ impl Model {
             // adapters; three mutations (rope from sequence 0, top-k offset from sequence 0, n_past
             // never advancing) are all caught by it.
             Model::Hyv4(_) => true,
+            // Each sequence carries 48 slots of KV rows and conv histories and its own positions.
+            // `Inkling2::forward_batch` keeps them apart, and `examples/inkling2_batched_decode.rs`
+            // checks it: token ids identical to each sequence decoded alone at n = 2/3/4/8, on
+            // prompts of different lengths and on two of the same length with different text.
+            Model::Inkling2(..) => true,
+            // Ported, and every sequence of a batch checked against the same sequence decoded alone
+            // (`examples/batched_decode_qwen4exp.rs`, token ids identical): the delta-net state,
+            // the attention cells with their selector block keys, and the per-layer embedding's
+            // token history each stay with their own sequence. No checkpoint-dependent branch.
+            Model::Qwen4(_) => true,
         }
     }
 
@@ -235,6 +348,14 @@ impl Model {
                     .collect();
                 m.decode_batch(tokens, &mut cs)
             }
+            Model::Inkling2(m, ctx) => {
+                let mut cs: Vec<_> = caches.iter_mut()
+                    .map(|c| match &mut **c { ModelCache::Inkling2(x) => x, _ => unreachable!("model/cache kind mismatch") })
+                    .collect();
+                let lg = m.forward_batch(tokens, &mut cs).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &lg, &[tokens.len(), m.cfg.n_vocab])
+            }
+            Model::Qwen4(m) => b!(m, ModelCache::Qwen4),
         }
     }
 
@@ -272,6 +393,18 @@ impl Model {
             Model::Hyv4(_) => panic!(
                 "hyv4 cannot produce embeddings: no pre-head hidden-state path is exposed. It \
                  serves chat and completions; point the embedding endpoint at another model"),
+            // All blocks, the output mix, then the final norm: the same meaning as the dense path.
+            Model::Inkling2(m, ctx) => {
+                let mut c = ferric_llama::inkling2::Cache::new(&m.cfg);
+                let h = m.forward_hidden(ids, &mut c).unwrap_or_else(|e| panic!("inkling2 forward: {e}"));
+                Tensor::from_vec(ctx, &h, &[ids.len(), m.cfg.d])
+            }
+            // What the output head reads: the last hyper-connection mixer stands in for the
+            // output norm, so this is "all blocks, then the final norm" as on the other arms.
+            Model::Qwen4(m) => {
+                let mut c = ferric_llama::qwen4exp::Cache::new(&m.cfg);
+                m.forward_hidden_cached(ids, &mut c)
+            }
         }
     }
 }
@@ -281,6 +414,31 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+
+/// `developer` is OpenAI's newer name for the system role; most chat templates know only `system`.
+fn developer_is_system(messages: &mut [Value]) {
+    for m in messages { if m["role"] == "developer" { m["role"] = json!("system"); } }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn developer_becomes_system_and_nothing_else_changes() {
+        let mut m = vec![json!({"role": "developer", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                         json!({"role": "system", "content": "b"}), json!({"content": "no role"})];
+        developer_is_system(&mut m);
+        assert_eq!(m, vec![json!({"role": "system", "content": "a"}), json!({"role": "user", "content": "developer"}),
+                           json!({"role": "system", "content": "b"}), json!({"content": "no role"})]);
+    }
+}
+
+/// `FERRIC_Q4_DRAFT=<K>`: Qwen4 loads its next-N draft block and drafts K tokens per trunk pass
+/// (K from 1 to 8; unset, empty or 0 is off).
+fn q4_draft_k() -> Option<usize> {
+    std::env::var("FERRIC_Q4_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&k| k > 0).map(|k| k.min(8))
+}
 
 /// GPT-2 byte↔printable-unicode map inverted — turn vocab entries back into raw bytes.
 fn byte_decoder() -> HashMap<char, u8> {
@@ -292,6 +450,26 @@ fn byte_decoder() -> HashMap<char, u8> {
         m.insert(char::from_u32(c).unwrap(), b as u8);
     }
     m
+}
+
+/// A GGUF's architecture and the runtime that loads it, refused by name when none does.
+///
+/// Dispatch goes through the architecture REGISTRY, which refuses anything this runtime has not been
+/// taught. The previous form was `if starts_with("qwen35") … else { Dense }`, and that `else`
+/// was a catch-all: a gemma4 / deepseek2 / glm4 / minimax / hunyuan checkpoint loaded as a dense
+/// Qwen3, took whichever metadata keys happened to share names, defaulted the rest, and emitted
+/// fluent, confident, WRONG text with no error anywhere. Refusing is the feature.
+pub(crate) fn runtime_of(g: &GgufFile, path: &str) -> Result<(String, ferric_llama::arch::Runtime), String> {
+    let arch = match g.metadata.get("general.architecture") { Some(Meta::Str(s)) => s.clone(), _ => String::new() };
+    let entry = ferric_llama::arch::resolve(&arch).map_err(|e| e.to_string())?;
+    if let Err(why) = Model::dispatchable(entry.runtime) { return Err(format!("{path} ({arch}) is {why}")); }
+    Ok((arch, entry.runtime))
+}
+
+/// The context a model was trained for. Absent is not "unlimited": 4096 is a conservative bound for a file
+/// that does not say, and the error it produces names the number so a caller can see why.
+pub(crate) fn trained_context(g: &GgufFile, arch: &str) -> usize {
+    match g.metadata.get(&format!("{arch}.context_length")) { Some(Meta::U(v)) => *v as usize, _ => 4096 }
 }
 
 /// The encoder-side models, loaded once from flags and shared by every chat model the server loads.
@@ -388,6 +566,8 @@ pub(crate) struct Engine {
     /// now the longest cached whole-chunk prefix is copied and only the rest is computed. `FERRIC_PREFIX_CACHE`
     /// = sequences kept (default 8; 0 = off).
     prefix_cache: Option<std::cell::RefCell<ferric_llama::prefix::PrefixCache>>,
+    /// The same for Qwen4, whose state only goes forward: where its conversations stood. As many, by the same setting.
+    kept: Option<std::cell::RefCell<kept::Kept<ferric_llama::qwen4exp::Cache>>>,
     /// Whether speculative decoding pays for itself on this request, learned from observed draft
     /// acceptance. Behind a mutex because the serving path shares one `Engine` across connections and
     /// this is the only mutable state on it — a `Mutex` rather than an atomic because the estimator is
@@ -442,7 +622,10 @@ pub(crate) struct Engine {
     /// `<arch>.context_length`: the prompt plus everything generated must fit. A request with no
     /// `max_tokens` generates until a stop token or this limit, as OpenAI, llama-server and Ollama do.
     n_ctx: usize,
-    /// The image path, for a vision model served from its authors' checkpoint directory (`vision`).
+    /// How many requests may run at once (`--fit-gb`); `usize::MAX`: no limit of this model's own.
+    sequences: usize,
+    /// The image path (`vision`): a model served from its authors' checkpoint directory, or Qwen4 or
+    /// Inkling 2 with its projector file (`--mmproj`).
     vision: Option<vision::Vision>,
     /// LoRA adapters named on the command line (`--lora name=path`), uploaded once: (name, adapter, card).
     adapters: Vec<(String, Arc<ferric_llama::lora::DeviceLora>, ollama::Card)>,
@@ -503,10 +686,11 @@ struct PrefixSlot { fed: Vec<u32>, cache: qwen35::Cache, mc: qwen35::MtpCache }
 
 impl Engine {
     /// Load one model with a fresh context and whatever encoder-side models the environment names.
-    fn load(path: &str, name: String) -> Engine { Engine::load_in(&Shared::new(), path, name) }
+    fn load(path: &str, name: String) -> Engine { Engine::load_in(&Shared::new(), path, name, None) }
 
-    /// Load one chat model into the server's shared context, meter and encoder-side models.
-    pub(crate) fn load_in(shared: &Shared, path: &str, name: String) -> Engine {
+    /// Load one chat model into the server's shared context, meter and encoder-side models. `plan`: how it
+    /// is to be run within `--fit-gb`.
+    pub(crate) fn load_in(shared: &Shared, path: &str, name: String, plan: Option<fit::Plan>) -> Engine {
         let ctx = shared.ctx.clone();
         let g = GgufFile::open(path).unwrap_or_else(|e| panic!("open {path}: {e:?}"));
         let tokens: Vec<String> = match g.metadata.get("tokenizer.ggml.tokens") {
@@ -582,58 +766,27 @@ impl Engine {
         // Llama 3.1+ ends a tool-call message with <|eom_id|> ("end of message", more to come from the tool),
         // which llama.cpp also treats as end-of-generation; without it a tool call ran to max_tokens.
         for t in ["<end_of_turn>", "<|end|>", "<|eom_id|>"] { if let Some(&e) = vocab.get(t) { if !eos.contains(&e) { eos.push(e); } } }
-        // Dispatch through the architecture REGISTRY, which refuses anything this runtime has not been
-        // taught. The previous form was `if starts_with("qwen35") … else { Dense }`, and that `else`
-        // was a catch-all: a gemma4 / deepseek2 / glm4 / minimax / hunyuan checkpoint loaded as a dense
-        // Qwen3, took whichever metadata keys happened to share names, defaulted the rest, and emitted
-        // fluent, confident, WRONG text with no error anywhere. Refusing is the feature.
-        let arch = match g.metadata.get("general.architecture") { Some(Meta::Str(s)) => s.clone(), _ => String::new() };
-        let entry = ferric_llama::arch::resolve(&arch).unwrap_or_else(|e| panic!("{e}"));
-        if let Err(why) = Model::dispatchable(entry.runtime) { panic!("{path} ({arch}) is {why}"); }
-        let model = match entry.runtime {
-            ferric_llama::arch::Runtime::Hybrid =>
-                Model::Hybrid(Qwen35::load(&ctx, &g).unwrap_or_else(|e| panic!("load hybrid model: {e}"))),
-            ferric_llama::arch::Runtime::Dense =>
-                Model::Dense(Qwen3::load(&ctx, &g).unwrap_or_else(|e| panic!("load model: {e}"))),
-            ferric_llama::arch::Runtime::Lfm2 =>
-                Model::Lfm2(ferric_llama::lfm2::Lfm2::load(&ctx, &g).unwrap_or_else(|e| panic!("load lfm2: {e}"))),
-            ferric_llama::arch::Runtime::Gemma4 =>
-                Model::Gemma4(ferric_llama::gemma4::Gemma4::load(&ctx, &g).unwrap_or_else(|e| panic!("load gemma4: {e}"))),
-            ferric_llama::arch::Runtime::DeepSeek2 =>
-                Model::DeepSeek2(ferric_llama::deepseek2::DeepSeek2::load(&ctx, &g).unwrap_or_else(|e| panic!("load deepseek2: {e}"))),
-            ferric_llama::arch::Runtime::Cosmos =>
-                unreachable!("Cosmos is refused by Model::dispatchable before this match"),
-            ferric_llama::arch::Runtime::Parakeet =>
-                unreachable!("Parakeet is refused by Model::dispatchable before this match"),
-            // ⚠ This arm PANICKED with "its forward pass is not written yet" long after the forward
-            // pass landed and the registry promoted the row to Status::Verified. The registry and the
-            // dispatch are two lists that must agree and nothing made them; the note at arch.rs
-            // claimed it generates " Paris." while this line refused to load it at all.
-            ferric_llama::arch::Runtime::NemotronH =>
-                Model::NemotronH(ferric_llama::nemotron_h::NemotronH::load(&ctx, &g)
-                    .unwrap_or_else(|e| panic!("load nemotron_h: {e}"))),
-            // Both refusals are already delivered by the `dispatchable` check above, so these arms
-            // cannot be reached. They stay because the exhaustive match is what turns "someone added
-            // a Runtime" into a compile error rather than a fallthrough.
+        let (arch, runtime) = runtime_of(&g, path).unwrap_or_else(|e| panic!("{e}"));
+        let model = match runtime {
             // ⛔ STREAMED, NOT RESIDENT. hyv4's published checkpoint is 213.66 GiB; a resident load
             // of that is killed by the OS with no panic, no error and no exit code — the process
             // simply stops. `Hyv4::load` would do exactly that here. `load_streaming` keeps only a
             // budget of block weights live and rebuilds the rest per token, which is what makes the
-            // model runnable on a machine that cannot hold it.
-            ferric_llama::arch::Runtime::Hyv4 => {
+            // model runnable on a machine that cannot hold it. (Under `--fit-gb` the whole model was found
+            // to fit, or the server would not have come this far.)
+            ferric_llama::arch::Runtime::Hyv4 if !fit::on() => {
                 let gib: f64 = std::env::var("FERRIC_STREAM_GIB").ok()
                     .and_then(|s| s.parse().ok()).unwrap_or(12.0);
                 Model::Hyv4(ferric_llama::hyv4::Hyv4::load_streaming(
                         &ctx, path, (gib * 1073741824.0) as u64)
                     .unwrap_or_else(|e| panic!("load hyv4 (streaming, {gib:.1} GiB budget): {e}")))
             }
-            ferric_llama::arch::Runtime::Bert =>
-                unreachable!("Bert is refused by Model::dispatchable before this match"),
-            ferric_llama::arch::Runtime::ModernBert =>
-                unreachable!("ModernBert is refused by Model::dispatchable before this match"),
+            r => Model::build(r, &ctx, &g).unwrap_or_else(|e| panic!("load {}: {e}", r.label())),
         };
-        eprintln!("arch {arch:?} -> {} runtime ({}) — {}",
-                  entry.runtime.label(), entry.status.label(), entry.note);
+        let vision = vision::projector(&ctx, &model, &vocab).unwrap_or_else(|e| panic!("load the projector: {e}"));
+        if let Ok(entry) = ferric_llama::arch::resolve(&arch) {
+            eprintln!("arch {arch:?} -> {} runtime ({}) — {}", entry.runtime.label(), entry.status.label(), entry.note);
+        }
         let u2b = byte_decoder();
         // Precompute each token's raw bytes (chars → bytes via u2b). A token containing any char not in
         // the byte map is a special token (e.g. <|im_end|>) → None → disallowed under a constraint.
@@ -674,16 +827,15 @@ impl Engine {
         // The break-even is `E_draft / E_main`, estimated from shape: one MTP block against the main
         // model's `n_layer`. A structural estimate, not a measurement — see `specgate`.
         let spec_gate = std::sync::Mutex::new(specgate::SpecGate::new(model.n_layer()));
-        // Absent is not "unlimited": 4096 is a conservative bound for a file that does not say, and the
-        // error it produces names the number so a caller can see why.
-        let trained = match g.metadata.get(&format!("{arch}.context_length")) { Some(Meta::U(v)) => *v as usize, _ => 4096 };
-        let n_ctx = ctx_cap(trained);
+        let n_ctx = plan.map_or_else(|| ctx_cap(trained_context(&g, &arch)), |p| p.context);
         // Phi-3 / 3.5: microsoft/Phi-3.5-mini-instruct's tokenizer.json marks every `<|…|>` added token
         // rstrip=True except `<|endoftext|>`, so "<|user|>\nHi" tokenises as "<|user|>Hi". Without this a
         // two-turn prompt was 36 tokens where the authors' tokenizer gives 26 (checked against HF
         // apply_chat_template). llama.cpp restores the same flag by model name.
         let reasoning_markers = if template.contains("<think>") { Some(("<think>".to_string(), "</think>".to_string())) }
             else if template.contains("<|channel>thought") { Some(("<|channel>thought".to_string(), "<channel|>".to_string())) }
+            // Inkling: the reply is a list of blocks, each closed by <|end_message|> (see `reasoning_split`).
+            else if genopts::is_inkling_template(&template) { Some(("<|content_thinking|>".to_string(), "<|end_message|>".to_string())) }
             else { None };
         let rstrip_after: std::collections::HashSet<u32> = if arch == "phi3" {
             specials.iter().filter(|(t, _)| t.starts_with("<|") && t.ends_with("|>") && t != "<|endoftext|>").map(|(_, i)| *i).collect()
@@ -702,12 +854,12 @@ impl Engine {
                 Err(e) => { eprintln!("ferric-serve: ⚠ {e}; falling back to the vocabulary-family template"); None }
             }
         };
-        Engine { ctx, model, bpe, spm, add_space_prefix, tokens, u2b, im_start, im_end, bos_id, add_bos, eos_id, add_eos, pooling, eos, name, token_bytes, specials, template, prefix: std::cell::RefCell::new(None), spec_gate, aux: shared.aux.clone(), card, chat_template, reasoning_markers, energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
-                 prefix_cache: {
-                     let n: usize = std::env::var("FERRIC_PREFIX_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-                     (n > 0).then(|| std::cell::RefCell::new(ferric_llama::prefix::PrefixCache::new(n)))
-                 },
-                 rstrip_after, n_ctx, vision: None, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults }
+        let most: usize = std::env::var("FERRIC_PREFIX_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let most = most.min(plan.map_or(usize::MAX, |p| p.kept));
+        let kept = match (&model, im_start) { (Model::Qwen4(_), Some(turn)) if most > 0 => Some(std::cell::RefCell::new(kept::Kept::new(most, turn))), _ => None };
+        Engine { ctx, model, kept, bpe, spm, add_space_prefix, tokens, u2b, im_start, im_end, bos_id, add_bos, eos_id, add_eos, pooling, eos, name, token_bytes, specials, template, prefix: std::cell::RefCell::new(None), spec_gate, aux: shared.aux.clone(), card, chat_template, reasoning_markers, energy: shared.energy.clone(), responses: shared.responses.clone(), metrics: shared.metrics.clone(),
+                 prefix_cache: (most > 0).then(|| std::cell::RefCell::new(ferric_llama::prefix::PrefixCache::new(most))),
+                 rstrip_after, n_ctx, sequences: plan.map_or(usize::MAX, |p| p.sequences), vision, adapters: Vec::new(), trie: Default::default(), grammars: Default::default(), json_masks: Default::default(), sampling_defaults }
     }
 
     /// Tokenize a raw-text fragment through whichever tokenizer this model uses. `at_start` = this is
@@ -861,11 +1013,18 @@ impl Engine {
         if let Model::Hybrid(m) = &self.model {
             if m.mtp.is_some() && std::env::var("FERRIC_NOSPEC").is_err() { return false; }
         }
+        // The same condition for Qwen4 with its draft block loaded (`FERRIC_Q4_DRAFT`).
+        if matches!(&self.model, Model::Qwen4(m) if m.has_draft()) { return false; }
         true
     }
 
+    /// Validates a conversation before it is answered, so it must read roles as the answering paths do:
+    /// this once passed `developer` through, and the serial path refused a request the batched one
+    /// answered, on every model whose template does not know that role.
     fn chat_ids(&self, messages: &[Value]) -> Result<Vec<u32>, String> {
-        self.chat_ids_with(messages, None, &Default::default())
+        let mut messages = messages.to_vec();
+        developer_is_system(&mut messages);
+        self.chat_ids_with(&messages, None, &Default::default())
     }
 
     /// Whether `tools` go to the model's own template (it reads them) rather than into a Hermes system
@@ -920,7 +1079,7 @@ impl Engine {
     pub(crate) fn chat_request_ids(&self, req: &Value) -> Result<Vec<u32>, String> {
         let empty = vec![];
         let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
-        for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+        developer_is_system(&mut messages);
         self.chat_prompt(&messages, None, &template_kwargs(req)).map(|(p, _)| p)
     }
 
@@ -930,7 +1089,11 @@ impl Engine {
         self.reasoning_markers.as_ref().map(|(o, c)| {
             let tail = self.detok_all(&prompt[prompt.len().saturating_sub(24)..]);
             let started = tail.rfind(o.as_str()).is_some_and(|a| tail.rfind(c.as_str()).is_none_or(|b| a > b));
-            genopts::ReasoningSplit::new(o, c, started)
+            let sp = genopts::ReasoningSplit::new(o, c, started);
+            // Inkling frames every block of a reply with these; they are not part of the answer.
+            if genopts::is_inkling_template(&self.template) {
+                sp.with_framing(&["<|message_model|>", "<|content_text|>", "<|end_message|>"])
+            } else { sp }
         })
     }
 
@@ -1148,13 +1311,26 @@ impl Engine {
                 }
             }
         }
+        // Qwen4 with its next-N draft block loaded (opt-in, `FERRIC_Q4_DRAFT=<K>`).
+        if let Model::Qwen4(m) = &self.model && m.has_draft() && opts.image.is_none() {
+            return self.generate_q4_draft(m, prompt, max_tokens, opts, guide, on_delta);
+        }
         // Prompt-lookup speculation (opt-in): dense runtime, f32 cache, no constraint, no image.
         if let (Some(k), true, None, Model::Dense(_)) = (lookup_k(), guide.is_none(), opts.image.as_ref(), &self.model) {
             if crate::qwen3_cache_is_f32() { return self.generate_lookup(prompt, max_tokens, opts, k, on_delta); }
         }
-        // ⛔ An image prompt never touches the prefix cache: two images of one size are the SAME ids.
+        // ⛔ An image prompt never touches the prefix cache: two images of one size are the SAME ids. Where conversations
+        // stood is kept with pictures too, by ids that say what each one shows.
         let mm = opts.image.clone();
-        let (mut cache, skip) = if mm.is_some() { (self.model.new_cache(), 0) } else { self.seeded_cache(prompt, &opts.lora) };
+        let (mut cache, mut skip) = if mm.is_some() { (self.model.new_cache(), 0) } else { self.seeded_cache(prompt, &opts.lora) };
+        if let (Some(kept), Model::Qwen4(m), ModelCache::Qwen4(c)) = (&self.kept, &self.model, &mut cache) {
+            skip = match &mm {
+                None => kept.borrow_mut().read(prompt, c, |tokens, c| { m.forward_last(tokens, c); }),
+                Some(mm) => kept.borrow_mut().read(&vision::known_by(prompt, mm), c, |tokens, c| {
+                    self.vision_feed_qwen4(prompt, mm, c.pos + tokens.len(), c).unwrap_or_else(|e| panic!("vision prefill: {e}"));
+                }),
+            };
+        }
         let mut delta = 0i64;
         let n_vocab = self.model.n_vocab();
         let mut rng: u64 = opts.rng; // fixed default seed → reproducible sampling; `seed` overrides it
@@ -1170,6 +1346,10 @@ impl Engine {
                     delta = d;
                     row
                 }
+                (Some(mm), ModelCache::Qwen4(c)) if step == 0 =>
+                    self.vision_feed_qwen4(prompt, mm, prompt.len(), c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
+                (Some(mm), ModelCache::Inkling2(c)) if step == 0 =>
+                    self.vision_prefill_inkling(prompt, mm, c).unwrap_or_else(|e| panic!("vision prefill: {e}")),
                 // Generated token k-1 sits at position len + delta + (k-1) — see `vision_decode`.
                 (Some(_), ModelCache::Dense(c)) => self.vision_decode(input[0], prompt.len() as i64 + delta + step as i64 - 1, c),
                 _ => self.model.forward_cached_last_host(&input, &mut cache),
@@ -1188,6 +1368,110 @@ impl Engine {
         }
         let fed: Vec<u32> = prompt.iter().chain(r#gen.iter()).copied().collect();
         if mm.is_none() { self.remember(&fed, &mut cache); }
+        if let Some(d) = em.flush() { on_delta(&d, &lps[lp_sent..]); }
+        GenOut { text: em.text, prompt_tokens: prompt.len(), gen_tokens: r#gen.len(), finish, logprobs: lps, ids: r#gen, energy: Value::Null, stop_seq: em.hit_str.clone() }
+    }
+
+    /// Generation on Qwen4 with its own next-N draft block proposing `k_draft` tokens per trunk
+    /// pass (`FERRIC_Q4_DRAFT=<K>`, off by default). Every emitted token is chosen by
+    /// `select_token` from the trunk's logits at a position whose inputs were all confirmed, and
+    /// the RNG advances once per emitted token, as in the plain loop; a draft only decides how
+    /// many positions one trunk pass covers. A pass over several rows goes through the many-row
+    /// kernels where the plain loop's one-row pass does not, so the logits differ in their last
+    /// digits; what was measured about the ids is in the registry note for `qwen4exp` and in
+    /// `scripts/qwen4exp_draft_vs_reference.sh`.
+    ///
+    /// The draft block needs the trunk's residual of every prompt position, so this path
+    /// prefills the whole prompt each request: no prompt-prefix reuse, and no shared decode batch.
+    fn generate_q4_draft(&self, m: &ferric_llama::qwen4exp::Qwen4Exp, prompt: &[u32], max_tokens: usize, opts: &GenOpts, mut guide: Option<ferric_agent::guide::Guide>, mut on_delta: impl FnMut(&str, &[Value])) -> GenOut {
+        use ferric_llama::qwen4exp::{Cache, DraftCache};
+        let k_draft = q4_draft_k().unwrap_or(1);
+        let n_vocab = self.model.n_vocab();
+        let argmax = |r: &[f32]| (0..n_vocab).max_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap()).unwrap() as u32;
+        let rows = |t: &Tensor, at: usize, len: usize| t.narrow(0, at, len).contiguous();
+        let mut rng: u64 = opts.rng;
+        let mut r#gen: Vec<u32> = Vec::new();
+        let mut em = Emitter::new(&opts.stop);
+        let (mut lps, mut lp_sent): (Vec<Value>, usize) = (Vec::new(), 0);
+        let mut finish = "length";
+        let sm = &opts.sampling;
+        let (mut drafted, mut accepted, mut passes) = (0usize, 0usize, 0usize);
+        // Commit one token; true when generation must stop here (a stop string, or the peer left).
+        macro_rules! commit {
+            ($tok:expr_2021, $row:expr_2021) => {{
+                if let Some(g) = guide.as_mut() { g.commit($tok, self.token_bytes[$tok as usize].as_deref()); }
+                if opts.logprobs { lps.push(self.lp_entry($row, $tok, opts)); }
+                r#gen.push($tok);
+                let full = if opts.with_specials { self.detok_all(&r#gen) } else { self.detok(&r#gen) };
+                if let Some(d) = em.update(&full) { on_delta(&d, &lps[lp_sent..]); lp_sent = lps.len(); }
+                if em.hit_stop || peer_gone() { finish = "stop"; }
+                em.hit_stop || peer_gone()
+            }};
+        }
+        let n = prompt.len();
+        let mut cache = Cache::new(&m.cfg);
+        let wide = m.forward_wide(prompt, &mut cache);
+        let v = pollster::block_on(m.logits(&m.head(&rows(&wide, n - 1, 1))).to_vec());
+        let mut go = max_tokens > 0;
+        let mut unfed: Vec<u32> = Vec::new();   // chosen tokens the trunk has not been fed
+        let mut ptoks: Vec<u32> = Vec::new();   // confirmed pairs the draft block has not been fed
+        let mut phid = rows(&wide, n - 1, 1);
+        let mut dc = DraftCache::default();
+        if go {
+            match self.select_token(&v, &guide, sm, prompt, &r#gen, &mut rng).filter(|t| !self.eos.contains(t)) {
+                Some(t) => {
+                    go = !commit!(t, &v) && r#gen.len() < max_tokens;
+                    unfed.push(t);
+                    ptoks.push(t);
+                }
+                None => { finish = "stop"; go = false; }
+            }
+        }
+        if go { m.draft_start(prompt, &wide, &mut dc); }
+        while go {
+            // Draft: the confirmed pairs go into the block's cache, the guesses into a copy of it.
+            let wd = m.draft_wide(&ptoks, &phid, &mut dc);
+            let mut hcur = rows(&wd, ptoks.len() - 1, 1);
+            let mut probe = dc.clone();
+            let mut drafts: Vec<u32> = Vec::with_capacity(k_draft);
+            for j in 0..k_draft {
+                if j > 0 { hcur = m.draft_wide(&[drafts[j - 1]], &hcur, &mut probe); }
+                drafts.push(argmax(&pollster::block_on(m.draft_logits(&hcur).to_vec())));
+            }
+            // Verify: one trunk pass over the unfed tokens and the drafts; a copy first, to go back to.
+            let snap = cache.clone();
+            let k = unfed.len();
+            let toks: Vec<u32> = unfed.iter().copied().chain(drafts.iter().copied()).collect();
+            let w = m.forward_wide(&toks, &mut cache);
+            let lg = pollster::block_on(m.logits(&m.head(&rows(&w, k - 1, k_draft + 1))).to_vec());
+            passes += 1;
+            drafted += k_draft;
+            let (mut acc, mut last) = (0usize, 0u32);
+            for j in 0..=k_draft {
+                let row = &lg[j * n_vocab..(j + 1) * n_vocab];
+                let Some(t) = self.select_token(row, &guide, sm, prompt, &r#gen, &mut rng).filter(|t| !self.eos.contains(t)) else { finish = "stop"; go = false; break };
+                if commit!(t, row) || r#gen.len() >= max_tokens { go = false; break; }
+                last = t;
+                if j == k_draft || t != drafts[j] { break; }
+                acc += 1;
+            }
+            accepted += acc;
+            if !go { break; }
+            // Rows k-1 ..= k-1+acc saw only confirmed tokens: they pair with the accepted drafts and `last`.
+            ptoks = drafts[..acc].iter().copied().chain([last]).collect();
+            phid = rows(&w, k - 1, acc + 1);
+            if acc == k_draft {
+                unfed = vec![last];
+            } else {
+                // A wrong guess is in the cache: back to before this pass; the confirmed tokens are fed next time.
+                cache = snap;
+                unfed.extend(drafts[..acc].iter().copied());
+                unfed.push(last);
+            }
+        }
+        if std::env::var("FERRIC_SPEC_TRACE").is_ok() {
+            eprintln!("qwen4 draft: {} tokens in {passes} trunk passes; {accepted} of {drafted} drafts accepted", r#gen.len());
+        }
         if let Some(d) = em.flush() { on_delta(&d, &lps[lp_sent..]); }
         GenOut { text: em.text, prompt_tokens: prompt.len(), gen_tokens: r#gen.len(), finish, logprobs: lps, ids: r#gen, energy: Value::Null, stop_seq: em.hit_str.clone() }
     }
@@ -1510,9 +1794,8 @@ fn now_unix() -> u64 { 1_700_000_000 } // static stamp (no wall clock needed for
 /// (no reqwest/hf-hub to vendor); a pure-Rust HTTPS client is the follow-up when the vendor tree grows.
 fn resolve_model(spec: &str) -> String {
     if std::path::Path::new(spec).exists() { return spec.to_string(); }
-    let (repo, file) = match spec.split_once(':') { Some((r, f)) => (r.to_string(), Some(f.to_string())), None => (spec.to_string(), None) };
-    if !repo.contains('/') { eprintln!("ferric-serve: '{spec}' is neither a local file nor an HF repo (owner/repo)"); std::process::exit(1); }
-    let file = file.unwrap_or_else(|| pick_gguf(&repo));
+    let Some((repo, file)) = hub_ref(spec) else { eprintln!("ferric-serve: '{spec}' is neither a local file nor an HF repo (owner/repo)"); std::process::exit(1) };
+    let file = file.map_or_else(|| pick_gguf(repo), str::to_string);
     let dir = format!("{}/{}", models::hub_dir().display(), repo.replace('/', "_"));
     std::fs::create_dir_all(&dir).ok();
     let dest = format!("{dir}/{}", file.rsplit('/').next().unwrap_or(&file));
@@ -1522,6 +1805,15 @@ fn resolve_model(spec: &str) -> String {
     let ok = std::process::Command::new("curl").args(["-L", "-f", "--progress-bar", "-C", "-", "-o", &dest, &url]).status().map(|s| s.success()).unwrap_or(false);
     if !ok { eprintln!("ferric-serve: download failed ({url})"); std::process::exit(1); }
     dest
+}
+
+/// `owner/repo[:file.gguf]` as (repo, file). `None` for anything else: a path to a file that is not there names
+/// folders of this machine, and is not to be looked up on another.
+fn hub_ref(spec: &str) -> Option<(&str, Option<&str>)> {
+    let (repo, file) = spec.split_once(':').map_or((spec, None), |(r, f)| (r, Some(f)));
+    let (owner, name) = repo.split_once('/')?;
+    let word = |w: &str| w.starts_with(|c: char| c.is_ascii_alphanumeric()) && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    (word(owner) && word(name) && !name.ends_with(".gguf")).then_some((repo, file))
 }
 
 /// Query the HF model API for a repo's file list and pick a GGUF (prefer Q4_K_M, else the first).
@@ -1565,15 +1857,7 @@ fn walk_size(p: &std::path::Path) -> u64 {
 }
 
 /// Physical memory in bytes: `hw.memsize` on macOS, `MemTotal` on Linux. `None` elsewhere (no budget).
-fn physical_memory() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        let o = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        return String::from_utf8_lossy(&o.stdout).trim().parse().ok();
-    }
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
-}
+fn physical_memory() -> Option<u64> { ferric_tensor::bound::installed() }
 
 /// The context the server gives a model: its trained length, or less when `--ctx-size` / FERRIC_CTX_SIZE
 /// asks (llama.cpp's `-c`). Never more: past its trained length a model needs a rope scaling it was not
@@ -1595,7 +1879,9 @@ pub fn run() {
     let path: Option<String> = args.get(1).filter(|a| !a.starts_with("--")).cloned();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!("usage: ferric-serve [model.gguf | owner/repo[:file.gguf]] [--embed <encoder.gguf>] [--rerank <cross-encoder.gguf>] \
-                   [--asr <parakeet.gguf>] [--api-key K] [--host H] [--port N] [--name S] [--max-models N] [--keep-alive 5m]\n\
+                   [--asr <parakeet.gguf>] [--mmproj <projector.gguf>] [--api-key K] [--host H] [--port N] [--name S] [--max-models N] [--keep-alive 5m] [--fit-gb N|auto]\n\
+                   --fit-gb N: keep weights held, conversations and working memory together within N GB, reading the rest of the model from its file;\n\
+                   ends with status 3 before loading when that cannot be done.\n\
                    Any other GGUF in FERRIC_MODELS (default ~/.cache/ferric/hub) loads when a request names it.");
         std::process::exit(0);
     }
@@ -1610,9 +1896,10 @@ pub fn run() {
     let mut mcp_cmds: Vec<(String, String)> = Vec::new();
     // How many sequences may share one decode step. 8 is a starting point, not a measured optimum:
     // occupancy is what decides the payoff and only the deployment knows its arrival rate.
-    let mut max_batch = std::env::var("FERRIC_MAX_BATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(8usize);
+    let mut asked_batch: Option<usize> = std::env::var("FERRIC_MAX_BATCH").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0);
+    let mut fit_gb = std::env::var("FERRIC_FIT_GB").ok().filter(|v| !v.trim().is_empty());
     // Ollama's defaults: three models resident, each kept five minutes after its last request.
-    let mut max_models = std::env::var("FERRIC_MAX_LOADED_MODELS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(3usize);
+    let mut asked_models: Option<usize> = std::env::var("FERRIC_MAX_LOADED_MODELS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0);
     let mut keep_alive = std::env::var("FERRIC_KEEP_ALIVE").ok().unwrap_or_else(|| "5m".to_string());
     let mut loras: Vec<(String, String)> = Vec::new();
     let mut otlp: Option<String> = None;
@@ -1626,14 +1913,37 @@ pub fn run() {
             "--embed" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_EMBED_MODEL", p) }; } i += 2; }
             "--rerank" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_RERANK_MODEL", p) }; } i += 2; }
             "--asr" => { if let Some(p) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_ASR_MODEL", p) }; } i += 2; }
+            // The picture half of a model that keeps it in a second file (Qwen4, Inkling 2), as llama-server's flag.
+            "--mmproj" => {
+                if let Some(p) = args.get(i + 1) {
+                    if let Err(e) = vision::check_mmproj(p) { eprintln!("ferric-serve: {e}"); std::process::exit(2); }
+                    unsafe { std::env::set_var("FERRIC_MMPROJ", p) };
+                }
+                i += 2;
+            }
             "--name" => { name = args.get(i + 1).cloned().unwrap_or(name); i += 2; }
-            "--max-models" => { max_models = args.get(i + 1).and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(max_models); i += 2; }
+            "--max-models" => { asked_models = args.get(i + 1).and_then(|s| s.parse().ok()).filter(|&n| n > 0).or(asked_models); i += 2; }
             "--keep-alive" => { keep_alive = args.get(i + 1).cloned().unwrap_or(keep_alive); i += 2; }
             // `--reasoning-budget N` (-1 unlimited, 0 = end thinking at once) and the message forced before the
             // end marker when it runs out — llama-server's flags; a request's `thinking_budget_tokens` overrides.
             // FIXME: Audit that the environment access only happens in single-threaded code.
             // `--ctx-size N` (llama.cpp's -c): every model's context, at most its trained length.
             // FIXME: Audit that the environment access only happens in single-threaded code.
+            // Weights as spans of the model file instead of copies of it (ferric-tensor `filew`):
+            // `--file-weights` = auto (on where the file's pages are adopted in place), or
+            // `--file-weights on|off|auto`. `--file-budget-mb N` bounds what is held at once.
+            "--file-weights" => {
+                match args.get(i + 1).map(|s| s.as_str()) {
+                    Some(m @ ("on" | "off" | "auto")) => { ferric_llama::qwen35::set_file_weights(m); i += 2; }
+                    _ => { ferric_llama::qwen35::set_file_weights("auto"); i += 1; }
+                }
+            }
+            "--file-budget-mb" => {
+                if let Some(mb) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) { ferric_tensor::filew::set_budget(Some(mb << 20)); }
+                i += 2;
+            }
+            // `--fit-gb N|auto`: weights held, sequences and working memory together within N GB (`fit`).
+            "--fit-gb" => { fit_gb = Some(args.get(i + 1).cloned().unwrap_or_default()); i += 2; }
             "--ctx-size" | "-c" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_CTX_SIZE", v) }; } i += 2; }
             "--reasoning-budget" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_REASONING_BUDGET", v) }; } i += 2; }
             "--reasoning-budget-message" => { if let Some(v) = args.get(i + 1) { unsafe { std::env::set_var("FERRIC_REASONING_BUDGET_MESSAGE", v) }; } i += 2; }
@@ -1649,7 +1959,7 @@ pub fn run() {
                 }
                 i += 2;
             }
-            "--max-batch" => { max_batch = args.get(i + 1).and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(max_batch); i += 2; }
+            "--max-batch" => { asked_batch = args.get(i + 1).and_then(|s| s.parse().ok()).filter(|&n| n > 0).or(asked_batch); i += 2; }
             // FIXME: Audit that the environment access only happens in single-threaded code.
             "--no-batch" => { unsafe { std::env::set_var("FERRIC_NOBATCH", "1") }; i += 1; }
             "--mcp" => { if let Some(c) = args.get(i + 1) { mcp_cmds.push(("stdio".to_string(), c.clone())); } i += 2; }
@@ -1657,6 +1967,15 @@ pub fn run() {
             _ => i += 1,
         }
     }
+    let max_batch = asked_batch.unwrap_or(8);
+    if let Some(v) = &fit_gb {
+        if let Err(e) = fit::set(v) { eprintln!("ferric-serve: {e}"); std::process::exit(2); }
+        // Drafting carries a second state and feeds a prompt in one piece; within a bound the plain loop runs.
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("FERRIC_NOSPEC", "1") };
+    }
+    // The bound is on the process, and each model is planned for all of it: one at a time, unless asked.
+    let max_models = asked_models.unwrap_or(if fit::on() { 1 } else { 3 });
     // Connect any configured MCP servers (stdio subprocess or remote Streamable-HTTP) + discover tools.
     let mut mcps = mcp::McpSet::default();
     for (kind, c) in &mcp_cmds {
@@ -1682,22 +2001,37 @@ pub fn run() {
     };
     // Weights dominate what a model holds, so model files are budgeted against 75% of physical memory,
     // leaving the rest for KV caches and everything else on the machine. FERRIC_MAX_MEMORY (GiB) overrides.
-    let max_bytes = std::env::var("FERRIC_MAX_MEMORY").ok().and_then(|s| s.parse::<f64>().ok()).map(|g| (g * 1073741824.0) as u64)
+    // Under --fit-gb a model's file may be larger than memory, and what is held of it is bounded instead.
+    let max_bytes = if fit::on() { Some(u64::MAX) } else { None }.or_else(|| std::env::var("FERRIC_MAX_MEMORY").ok().and_then(|s| s.parse::<f64>().ok()).map(|g| (g * 1073741824.0) as u64))
         .or_else(|| physical_memory().map(|b| b / 4 * 3)).unwrap_or(u64::MAX);
+    // A folder that is not a chat model (speech to text, distances out of a picture) has a server of its own.
+    match path.as_deref().map(folder::open) {
+        Some(Ok(Some(m))) => return folder::serve(m, &host, port, name, api_key),
+        Some(Err(e)) => { eprintln!("ferric-serve: {e}"); std::process::exit(if fit::refused() { fit::EXIT } else { 1 }); }
+        Some(Ok(None)) | None => {}
+    }
     let shared = Shared::new();
+    // The host records a prompt far faster than the device runs it, and every buffer it names stays until then:
+    // 33 GB for 504 tokens of a 27B model, and a server that ended at 4,032 (M3 Ultra, 256 GB). With this much
+    // waiting to be freed at most, the same prompt goes through as fast.
+    ferric_tensor::bound::limit_work(&shared.ctx, (2 << 30).min(physical_memory().unwrap_or(u64::MAX) / 8));
     let _ = shared.metrics.started.set(std::time::Instant::now());
-    let mut hub = models::Hub::new(shared.clone());
+    let mut hub = models::Hub::new(shared.clone(), asked_batch, max_batch);
     let mut initial = Vec::new();
     if path.is_none() && !loras.is_empty() { eprintln!("ferric-serve: --lora adapts the model on the command line; name one"); std::process::exit(1); }
     if let Some(path) = &path {
         let resolved = resolve_model(path);
         eprintln!("ferric-serve: loading {resolved} …");
-        let key = std::fs::canonicalize(&resolved).map(|p| p.to_string_lossy().into_owned()).unwrap_or(resolved.clone());
+        let key = models::Hub::key_of(std::path::Path::new(&resolved));
         hub.name(&key, name.clone());
         let bytes = models::model_bytes(std::path::Path::new(&resolved));
         // A model named on the command line that will not load stops the server: a server that will not
         // boot is a bug report; one that boots without the model it was given answers for something else.
-        let mut eng = batch::Source::load(&mut hub, &key).unwrap_or_else(|e| { eprintln!("ferric-serve: {e}"); std::process::exit(1) });
+        // `--fit-gb` it cannot be held within: its own status, before anything is loaded.
+        let mut eng = batch::Source::load(&mut hub, &key).unwrap_or_else(|e| {
+            eprintln!("ferric-serve: {e}");
+            std::process::exit(if fit::refused() { fit::EXIT } else { 1 })
+        });
         if let Err(e) = eng.load_adapters(&loras) { eprintln!("ferric-serve: {e}"); std::process::exit(1); }
         if let Some(i) = args.iter().position(|a| a == "--tokenize") {
             // Debug: print the prompt token ids (BOS + first-fragment prefix), to diff against llama-tokenize.
@@ -1718,7 +2052,7 @@ pub fn run() {
         eprintln!("ferric-serve: {} ({} layers, vocab {}, context {}) on {:?}",
             name, eng.model.n_layer(), eng.model.n_vocab(), eng.n_ctx, eng.ctx.backend);
         eprintln!("ferric-serve: continuous batching {}",
-            if eng.batchable() { format!("ON, max_batch {max_batch}") } else { "OFF (serial) — this model has no solo-equivalent batched decode, or it was disabled".to_string() });
+            if eng.batchable() { format!("ON, max_batch {}", max_batch.min(eng.sequences)) } else { "OFF (serial) — this model has no solo-equivalent batched decode, or it was disabled".to_string() });
         initial.push(batch::Loaded { key, m: eng, bytes });
     }
     let mcps = std::cell::RefCell::new(mcps);
@@ -1945,6 +2279,7 @@ pub(crate) fn metrics_body(m: &Metrics, meter: bool, models: &[(String, String, 
         m.requests.load(Relaxed), m.prompt_tokens.load(Relaxed), m.gen_tokens.load(Relaxed), m.cancelled.load(Relaxed),
         j, jn, meter as u8, up, models.len());
     for (name, arch, _) in models { body.push_str(&format!("ferric_model_info{{model=\"{}\",arch=\"{}\"}} 1\n", esc(name), esc(arch))); }
+    body.push_str(&fit::metrics());
     body.push_str("# HELP ferric_context_length A loaded model's context.\n# TYPE ferric_context_length gauge\n");
     for (name, _, n) in models { body.push_str(&format!("ferric_context_length{{model=\"{}\"}} {n}\n", esc(name))); }
     body
@@ -2029,14 +2364,15 @@ pub(crate) fn template_kwargs(req: &Value) -> serde_json::Map<String, Value> {
 
 /// **The chat core both API dialects share** (OpenAI `/v1/chat/completions`, Ollama `/api/chat`), so they
 /// cannot disagree about what a conversation means. `req` is OpenAI-shaped. `on_delta` receives the
-/// streamed text and its logprob entries; it is not called on the tool path, whose answer is only known
-/// once the model has finished (a tool call is parsed from the whole output).
+/// text as it comes and its logprob entries. With tools offered, what may be the start of a call is held back
+/// until it is known not to be one ([`genopts::ToolHold`]); and when this server itself answers calls (MCP),
+/// the text goes out once the last round is done.
 pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req: &Value,
                        mut on_delta: impl FnMut(&str, &[Value], bool)) -> Result<ChatResult, String> {
     let empty = vec![];
     let mut messages: Vec<Value> = req["messages"].as_array().unwrap_or(&empty).clone();
     // `developer` is OpenAI's newer name for the system role (Cursor sends it).
-    for m in messages.iter_mut() { if m["role"] == "developer" { m["role"] = json!("system"); } }
+    developer_is_system(&mut messages);
     let mut opts = eng.gen_opts(req, true)?;
     opts.with_specials = eng.reasoning_markers.is_some();
     // A thinking model's reasoning is split from its answer; the block may already be open in the prompt.
@@ -2049,6 +2385,11 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
     let via_template = eng.template_handles_tools();
     let tools_arg = (via_template && !tools.is_empty()).then_some(tools.as_slice());
     if !tools.is_empty() {
+        // The answer goes out as it comes, up to where a call begins. Not while this server answers calls itself:
+        // then what comes is not the answer until no call is in it.
+        let live = mcps.borrow().openai_tools().is_empty();
+        opts.with_specials |= live;
+        let plain = |t: &str| if eng.reasoning_markers.is_some() { t.to_string() } else { eng.specials.iter().fold(t.to_string(), |t, (s, _)| if t.contains(s.as_str()) { t.replace(s.as_str(), "") } else { t }) };
         if !via_template { inject_tools(&mut messages, &tools); }
         // Server-side agent loop: generate → parse tool_calls → execute the MCP-owned ones and feed
         // results back → repeat. Non-MCP tool calls are returned to the client (standard OpenAI flow).
@@ -2058,7 +2399,13 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
             let (prompt, image) = eng.chat_prompt(&messages, tools_arg, &kwargs)?;
             opts.image = image;
             let max = eng.budget(prompt.len(), &opts)?;
-            let out = eng.generate(&prompt, max, &opts, None, |_, _| {});
+            let (mut sp, mut hold, mut shown) = (splitter(&prompt), ToolHold::new(&tools), String::new());
+            let out = eng.generate(&prompt, max, &opts, None, |d, _| if live {
+                let (r, c) = match sp.as_mut() { Some(sp) => sp.push(d), None => (String::new(), d.to_string()) };
+                if !r.is_empty() { on_delta(&r, &[], true); }
+                let c = plain(&hold.push(&c));
+                if !c.is_empty() { shown.push_str(&c); on_delta(&c, &[], false); }
+            });
             ptok += out.prompt_tokens; gtok += out.gen_tokens;
             energies.push(out.energy.clone());
             // Reasoning first (a thinking model reasons before it calls), then the answer part is parsed:
@@ -2074,12 +2421,22 @@ pub(crate) fn run_chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, req
             if mcp_calls.is_empty() {
                 let finish = if calls.is_empty() { out.finish } else { "tool_calls" };
                 // With a call, `content` is the visible text before it (often empty); without, the answer.
-                let text = if calls.is_empty() { if reasoning.is_empty() { out.text } else { answer.trim().to_string() } } else {
+                let text = if calls.is_empty() && live {
+                    let (r, c) = sp.as_mut().map(|sp| sp.finish()).unwrap_or_default();
+                    if !r.is_empty() { on_delta(&r, &[], true); }
+                    let c = plain(&(hold.push(&c) + &hold.rest()));
+                    if !c.is_empty() { on_delta(&c, &[], false); }
+                    (shown + &c).trim_end().to_string()
+                } else if calls.is_empty() { if reasoning.is_empty() { out.text } else { answer.trim().to_string() } } else {
                     let special: Vec<&str> = eng.specials.iter().map(|(t, _)| t.as_str()).collect();
                     let mut t = before_call;
                     for sp in special { t = t.replace(sp, ""); }
                     t.trim().to_string()
                 };
+                if !live {
+                    if !reasoning.is_empty() { on_delta(&reasoning, &[], true); }
+                    if !text.is_empty() { on_delta(&text, &[], false); }
+                }
                 return Ok(ChatResult { text, reasoning, tool_calls: calls, prompt_tokens: ptok, gen_tokens: gtok, finish, logprobs: Vec::new(), energy: sum_energy(&energies), stop_seq: out.stop_seq.clone() });
             }
             messages.push(json!({"role": "assistant", "content": out.text}));
@@ -2136,35 +2493,6 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, stream: &mut TcpSt
     let id = "chatcmpl-ferric";
     let streaming = req["stream"].as_bool().unwrap_or(false);
     let usage = |r: &ChatResult| json!({"prompt_tokens": r.prompt_tokens, "completion_tokens": r.gen_tokens, "total_tokens": r.prompt_tokens + r.gen_tokens});
-    if streaming && has_tools {
-        // A tool call is parsed from the whole output, so the answer exists only at the end — but a client
-        // that asked for a stream must still get SSE (a JSON body breaks it). The tool calls go out as one
-        // delta, with the index/id/type/function shape streaming clients accumulate.
-        let r = run_chat(eng, mcps, &req, |_, _, _| {});
-        write_sse_headers(stream);
-        let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(),
-            "model": eng.name, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-        send_sse(stream, &chunk(json!({"role": "assistant"}), Value::Null));
-        match &r {
-            Err(e) => { send_sse(stream, &json!({"error": {"message": e, "type": "server_error"}})); }
-            Ok(r) if !r.tool_calls.is_empty() => {
-                let calls: Vec<Value> = r.tool_calls.iter().enumerate().map(|(i, c)| json!({"index": i,
-                    "id": c["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{i}")), "type": "function",
-                    "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}})).collect();
-                send_sse(stream, &chunk(json!({"tool_calls": calls}), Value::Null));
-            }
-            Ok(r) => { send_sse(stream, &chunk(json!({"content": r.text}), Value::Null)); }
-        }
-        let finish = r.as_ref().map(|r| r.finish).unwrap_or("stop");
-        let mut last = chunk(json!({}), json!(finish));
-        if let Ok(r) = &r { last["energy"] = r.energy.clone(); }
-        send_sse(stream, &last);
-        if let (Ok(r), true) = (&r, req["stream_options"]["include_usage"].as_bool() == Some(true)) {
-            send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name, "choices": [], "usage": usage(r)}));
-        }
-        let _ = stream.write_all(b"data: [DONE]\n\n");
-        return;
-    }
     if streaming {
         write_sse_headers(stream);
         send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
@@ -2176,6 +2504,15 @@ fn chat(eng: &Engine, mcps: &std::cell::RefCell<mcp::McpSet>, stream: &mut TcpSt
         });
         let (finish, u) = match &r { Ok(r) => (r.finish, Some(usage(r))), Err(_) => ("stop", None) };
         if let Err(e) = &r { send_sse(stream, &json!({"error": {"message": e, "type": "server_error"}})); }
+        // A tool call is parsed from the whole output, so the calls go out at the end as one delta, with the
+        // index/id/type/function shape streaming clients accumulate.
+        if let Ok(r) = &r && !r.tool_calls.is_empty() {
+            let calls: Vec<Value> = r.tool_calls.iter().enumerate().map(|(i, c)| json!({"index": i,
+                "id": c["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{i}")), "type": "function",
+                "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}})).collect();
+            send_sse(stream, &json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
+                "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": Value::Null}]}));
+        }
         let mut last = json!({"id": id, "object": "chat.completion.chunk", "created": now_unix(), "model": eng.name,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
         if let Ok(r) = &r { last["energy"] = r.energy.clone(); }
@@ -2333,6 +2670,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, Vec<
             headers.push((k, v));
         }
     }
+    // curl asks before it sends more than a megabyte, and waits a second for an answer.
+    if headers.iter().any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue")) { stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?; }
     let mut body = vec![0u8; content_length];
     if content_length > 0 { reader.read_exact(&mut body).ok()?; }
     Some((method, path, body, headers))
@@ -2408,6 +2747,16 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_owner_and_a_repo_are_looked_up_online() {
+        use super::hub_ref;
+        assert_eq!(hub_ref("unsloth/Qwen3-0.6B-GGUF"), Some(("unsloth/Qwen3-0.6B-GGUF", None)));
+        assert_eq!(hub_ref("a/b.c:sub/x-Q4_K_M.gguf"), Some(("a/b.c", Some("sub/x-Q4_K_M.gguf"))));
+        for path in ["/Users/me/models/x.gguf", "/Users/x.gguf", "/x", "models/x.gguf", "./x/y", "../x", "~/x", "a/b/c", "x.gguf", "a/", "C:/x/y.gguf", "a b/c"] {
+            assert_eq!(hub_ref(path), None, "{path}");
+        }
+    }
+
     /// The first unit test this crate has ever been able to have.
     ///
     /// `byte_decoder` inverts GPT-2's byte↔printable-unicode map, and every token this server emits
@@ -2726,6 +3075,7 @@ mod batching_support {
             ("gemma4",    include_str!("../../ferric-llama/src/gemma4.rs"),    "Model::Gemma4",    "pub fn forward_batch(", false),
             ("deepseek2", include_str!("../../ferric-llama/src/deepseek2.rs"), "Model::DeepSeek2", "pub fn forward_batch(", false),
             ("hyv4",      include_str!("../../ferric-llama/src/hyv4.rs"),      "Model::Hyv4",      "pub fn decode_batch(",  false),
+            ("qwen4exp",  include_str!("../../ferric-llama/src/qwen4exp.rs"),  "Model::Qwen4",     "pub fn forward_batch(", false),
         ] {
             // ⚠ HONEST LABEL, verified by running the mutation: this is SUBSUMED BY THE COMPILER
             // for every row whose dispatch arm calls the method — renaming `decode_batch` fails with
@@ -2786,7 +3136,9 @@ mod batching_support {
                 assert!(matches!(a.runtime, ferric_llama::arch::Runtime::Bert
                                           | ferric_llama::arch::Runtime::ModernBert
                                           | ferric_llama::arch::Runtime::Cosmos
-                                          | ferric_llama::arch::Runtime::Parakeet),
+                                          | ferric_llama::arch::Runtime::Parakeet
+                                          | ferric_llama::arch::Runtime::CohereAsr
+                                          | ferric_llama::arch::Runtime::Caramel2),
                         "{} is Status::Verified but this server refuses it: {why}", a.name);
             }
         }
@@ -2808,7 +3160,7 @@ mod batching_support {
         let mut expect: Vec<&str> = REGISTRY.iter()
             .filter(|a| a.status.runnable()
                         && matches!(a.runtime, Runtime::Bert | Runtime::ModernBert
-                                               | Runtime::Cosmos | Runtime::Parakeet))
+                                               | Runtime::Cosmos | Runtime::Parakeet | Runtime::CohereAsr | Runtime::Caramel2))
             .map(|a| a.name).collect();
         refused.sort(); expect.sort();
         assert_eq!(refused, expect,

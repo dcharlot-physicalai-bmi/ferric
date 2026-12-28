@@ -236,6 +236,15 @@ fn t1(ctx: &Arc<Context>, g: &impl GgufSource, name: &str) -> Result<Tensor, Str
 }
 
 impl NemotronH {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        let ssm = (c.ssm_conv - 1) * (c.ssm_inner + 2 * c.ssm_groups * c.ssm_state) + c.ssm_heads * c.ssm_head_dim * c.ssm_state;
+        let kv: usize = c.n_kv.iter().sum::<usize>() * c.head_dim * 2 * n;
+        ((c.kind.iter().filter(|k| matches!(k, BlockKind::Ssm)).count() * ssm + kv) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<NemotronH, String> {
         let cfg = Cfg::from_gguf(g)?;
         // Same helper every other runtime uses: native packed kernel when one exists for the stored

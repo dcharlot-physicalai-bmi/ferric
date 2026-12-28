@@ -81,6 +81,10 @@ pub enum Pre {
     /// (`LLAMA_VOCAB_PRE_TYPE_QWEN35`); it is not an alias for qwen2, and the difference is every
     /// script that writes with marks.
     Qwen35,
+    /// Qwen4 (`qwen4`): Qwen 3.5's rule, plus a pre-token that is already a vocabulary entry is
+    /// emitted whole (llama.cpp gives it `LLAMA_VOCAB_PRE_TYPE_QWEN35` with `ignore_merges = true`,
+    /// read from llama-vocab.cpp at snapshot 4530d1c836d8).
+    Qwen4,
     /// Tencent Hy4 (`hyv4`), and the deepseek3-llm / hunyuan-dense family it shares a regex with.
     ///
     /// Structurally unlike the other two: **no digit rule and no contraction rule**. Its six
@@ -99,6 +103,28 @@ pub enum Pre {
     /// GPT-2: leading punctuation binds to the letters after it, so `foo.bar` is `foo` + `.bar`
     /// where GPT-2 gives `foo` + `.` + `bar`, and the merges reachable inside those chunks differ.
     Hyv4,
+    /// Inkling 2 (`inkling2`): llama.cpp's GPT-4o rule, with `ignore_merges`.
+    ///
+    /// Read from llama.cpp snapshot `4530d1c836d8` (`LLAMA_VOCAB_PRE_TYPE_GPT4O`), as that engine
+    /// RUNS it, which is not quite the regex in the model's tokenizer.json: the text is first
+    /// collapsed to one byte per character class and the case classes are then the ASCII ranges
+    /// `[^a-z]` and `[^A-Z]`, so only ASCII letters have a case; every other letter and every mark
+    /// counts as both.
+    ///
+    /// ```text
+    /// [^\r\n\p{L}\p{N}]? U* L+ ('s|'t|'re|'ve|'m|'ll|'d)?     U = letter or mark, not a-z
+    /// [^\r\n\p{L}\p{N}]? U+ L* (the same suffix)?             L = letter or mark, not A-Z
+    ///  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    /// \s*[\r\n]+  |  \s+(?!\S)  |  \s+
+    /// ```
+    ///
+    /// then every run of `\p{N}` left over is cut in groups of three from the left. So `HELLOworld`
+    /// is one piece, `helloWorld` two, and the contraction stays ON its word (`don't` is one piece),
+    /// where Llama-3's rule cuts it off.
+    ///
+    /// Only the name `inkling2` maps here. llama.cpp gives the same regex to `gpt-4o` and others
+    /// WITHOUT `ignore_merges`; those have not been checked and still fall open.
+    Inkling2,
 }
 
 /// The `tokenizer.ggml.pre` values llama.cpp resolves to `LLAMA_VOCAB_PRE_TYPE_GPT2` — i.e. GPT-2's
@@ -153,7 +179,7 @@ impl Pre {
     /// ⚠ Scoped to what has been VERIFIED against the reference. llama.cpp also sets it for DEFAULT,
     /// GPT4O, JAIS, TEKKEN, DEEPSEEK3 and others; those rules are not implemented here yet, so
     /// claiming the flag for them would be asserting behaviour for a path that does not exist.
-    pub fn ignores_merges(self) -> bool { matches!(self, Pre::Llama3) }
+    pub fn ignores_merges(self) -> bool { matches!(self, Pre::Llama3 | Pre::Inkling2 | Pre::Qwen4) }
 
     /// Is this `tokenizer.ggml.pre` value one Ferric actually IMPLEMENTS, or does it fall open?
     ///
@@ -161,9 +187,9 @@ impl Pre {
     /// `Pre::Gpt2` either way. This is what lets a caller — or a conformance sweep — tell "we chose
     /// GPT-2" from "we defaulted to GPT-2 because nobody taught us this one".
     pub fn is_mapped(pre: &str) -> bool {
-        matches!(pre, "gpt2" | "qwen2" | "qwen35" | "laguna" | "hyv4" | "deepseek3-llm" | "hunyuan-dense"
+        matches!(pre, "gpt2" | "qwen2" | "qwen35" | "qwen4" | "laguna" | "hyv4" | "deepseek3-llm" | "hunyuan-dense"
                       | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral"
-                      | "midm-2.0" | "lfm2" | "jina-v5-nano")
+                      | "midm-2.0" | "lfm2" | "jina-v5-nano" | "inkling2")
             || GPT2_ALIASES.contains(&pre)
     }
 
@@ -190,6 +216,7 @@ impl Pre {
             // NUMBER 137). Pinned by `marks_join_the_letter_run_under_qwen35_and_not_under_qwen2`,
             // which also pins that Qwen2 must STILL split it.
             Some("qwen35") => Pre::Qwen35,
+            Some("qwen4") => Pre::Qwen4,
             Some("laguna") => Pre::Laguna,
             // The eight values llama.cpp folds into LLAMA_VOCAB_PRE_TYPE_LLAMA3 — verified in
             // llama-vocab.cpp, not inferred from the names.
@@ -197,6 +224,7 @@ impl Pre {
             | Some("pixtral") | Some("midm-2.0") | Some("lfm2") | Some("jina-v5-nano") => Pre::Llama3,
             // llama.cpp maps deepseek3-llm and hunyuan-dense to the identical regex string.
             Some("hyv4") | Some("deepseek3-llm") | Some("hunyuan-dense") => Pre::Hyv4,
+            Some("inkling2") => Pre::Inkling2,
             // ⚠ FALL-OPEN, AND ITS SIZE IS MEASURED. An unmapped value silently becomes GPT-2,
             // "which is what the tree did unconditionally before this existed". A survey of the 32
             // GGUFs on the development machine found 16 declaring a `pre` that lands here:
@@ -607,6 +635,7 @@ pub fn pretokenize_pub(text: &str, pre: Pre) -> Vec<String> { pretokenize_with(t
 
 fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
     if pre == Pre::Hyv4 { return pretokenize_hyv4(text) }
+    if pre == Pre::Inkling2 { return pretokenize_gpt4o(text) }
     if pre == Pre::Laguna {
         // ⛔ ONLY U+000A counts here. '\r', U+000B, U+000C, U+0085, U+2028 and U+2029 are all
         // "not a newline" to this stage and group with the surrounding text — so a
@@ -625,7 +654,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
         }
         return out;
     }
-    if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Llama3) { return pretokenize_qwen_family(text, pre) }
+    if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Qwen4 | Pre::Llama3) { return pretokenize_qwen_family(text, pre) }
     // Digits step: isolate each digit; group consecutive non-digits.
     let mut frags: Vec<Vec<char>> = Vec::new();
     let mut cur: Vec<char> = Vec::new();
@@ -657,7 +686,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
     // vowel sign U+0947 (Mn), splitting `नमस्ते` mid-syllable. The table is generated from the
     // reference tokenizer's own data; see `unicode_classes`.
     let is_l = |c: char| {
-        if pre == Pre::Qwen35 { unicode_classes::is_letter(c) || unicode_classes::is_mark(c) }
+        if matches!(pre, Pre::Qwen35 | Pre::Qwen4) { unicode_classes::is_letter(c) || unicode_classes::is_mark(c) }
         else { unicode_classes::is_letter(c) }
     };
     let is_n = |c: char| unicode_classes::is_number_cat(c);
@@ -682,7 +711,7 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
             //
             // A space still falls through to the branch below when what follows is NOT a letter, so
             // ` (Reyes` keeps its ` (` punctuation chunk and tokenises identically under both schemes.
-            if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Llama3) && !is_l(c) && !is_n(c) && c != '\r' && c != '\n'
+            if matches!(pre, Pre::Qwen2 | Pre::Qwen35 | Pre::Qwen4 | Pre::Llama3) && !is_l(c) && !is_n(c) && c != '\r' && c != '\n'
                 && i + 1 < n && is_l(f[i + 1]) {
                 let mut e = i + 1;
                 while e < n && is_l(f[e]) { e += 1; }
@@ -731,10 +760,89 @@ fn pretokenize_with(text: &str, pre: Pre) -> Vec<String> {
 /// LAST newline (`"  \n\t\n  y"` -> `"  \n\t\n" " " " y"`). The previous implementation had neither,
 /// and disagreed with the authors' files on 50 of 114 newline strings; a chat prompt's
 /// `<think>\n\n</think>\n` came out 2 ids longer than theirs. See `tests/pretok_newlines.rs`.
+/// llama.cpp's GPT-4o pre-tokenizer as it runs it. See [`Pre::Inkling2`].
+fn pretokenize_gpt4o(text: &str) -> Vec<String> {
+    let cs: Vec<char> = text.chars().collect();
+    let n = cs.len();
+    let is_l = unicode_classes::is_letter;
+    let is_n = unicode_classes::is_number_cat;
+    let lm = |c: char| unicode_classes::is_letter(c) || unicode_classes::is_mark(c);
+    let upper = |c: char| lm(c) && !c.is_ascii_lowercase();
+    let lower = |c: char| lm(c) && !c.is_ascii_uppercase();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let is_p = |c: char| !c.is_whitespace() && !is_l(c) && !is_n(c);
+    let run = |from: usize, f: &dyn Fn(char) -> bool| { let mut e = from; while e < n && f(cs[e]) { e += 1; } e - from };
+    // `U* L+` (alternative 1) or `U+ L*` (alternative 2) from `p`: the end, as a backtracking engine finds it.
+    let body = |alt: u8, p: usize| -> Option<usize> {
+        let u_max = run(p, &upper);
+        if alt == 1 {
+            // U* is greedy and gives characters back one at a time until L+ can start.
+            for u in (0..=u_max).rev() {
+                let l = run(p + u, &lower);
+                if l >= 1 { return Some(p + u + l); }
+            }
+            None
+        } else if u_max >= 1 { Some(p + u_max + run(p + u_max, &lower)) } else { None }
+    };
+    // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])? — ASCII only, no case folding.
+    let contraction = |e: usize| -> usize {
+        if e >= n || cs[e] != '\'' { return e; }
+        let at = |k: usize, c: char| e + k < n && cs[e + k].eq_ignore_ascii_case(&c);
+        if at(1, 's') || at(1, 't') { e + 2 }
+        else if (at(1, 'r') || at(1, 'v')) && at(2, 'e') { e + 3 }
+        else if at(1, 'm') { e + 2 }
+        else if at(1, 'l') && at(2, 'l') { e + 3 }
+        else if at(1, 'd') { e + 2 }
+        else { e }
+    };
+    let piece = |a: usize, b: usize| cs[a..b].iter().collect::<String>();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    'next: while i < n {
+        let c = cs[i];
+        // A run of numbers matches no alternative: it is left over, then cut in threes from the left.
+        if is_n(c) {
+            let e = i + run(i, &is_n);
+            while i < e { let k = (i + 3).min(e); out.push(piece(i, k)); i = k; }
+            continue;
+        }
+        let lead = !is_nl(c) && !is_l(c);
+        for alt in [1u8, 2] {
+            // The optional lead is greedy: tried taken, then not.
+            for skip in [usize::from(lead), 0] {
+                if skip == 1 && i + 1 >= n { continue; }
+                if let Some(e) = body(alt, i + skip) {
+                    let e = contraction(e);
+                    out.push(piece(i, e)); i = e; continue 'next;
+                }
+                if !lead { break; }
+            }
+        }
+        //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        let j = i + usize::from(c == ' ' && i + 1 < n && is_p(cs[i + 1]));
+        if j < n && is_p(cs[j]) {
+            let mut e = j + run(j, &is_p);
+            while e < n && (is_nl(cs[e]) || cs[e] == '/') { e += 1; }
+            out.push(piece(i, e)); i = e; continue;
+        }
+        // whitespace: the maximal run [i, e)
+        let e = i + run(i, &|c: char| c.is_whitespace());
+        if e == i { out.push(piece(i, i + 1)); i += 1; continue; }   // unreachable: every char is some class
+        // \s*[\r\n]+ — greedy \s*, then back to the run's LAST newline
+        if let Some(k) = (i..e).rev().find(|&k| is_nl(cs[k])) { out.push(piece(i, k + 1)); i = k + 1; continue; }
+        // \s+(?!\S): the whole run at the end of the text; else all but its last char, if that leaves one
+        if e == n { out.push(piece(i, e)); i = e; continue; }
+        if e - i >= 2 { out.push(piece(i, e - 1)); i = e - 1; continue; }
+        out.push(piece(i, e)); i = e;
+    }
+    if out.is_empty() { out.push(String::new()); }
+    out
+}
+
 fn pretokenize_qwen_family(text: &str, pre: Pre) -> Vec<String> {
     let cs: Vec<char> = text.chars().collect();
     let n = cs.len();
-    let marks = pre == Pre::Qwen35;
+    let marks = matches!(pre, Pre::Qwen35 | Pre::Qwen4);
     let is_l = |c: char| unicode_classes::is_letter(c) || (marks && unicode_classes::is_mark(c));
     let is_n = |c: char| unicode_classes::is_number_cat(c);
     let is_nl = |c: char| c == '\r' || c == '\n';
@@ -804,6 +912,24 @@ fn pretokenize_qwen_family(text: &str, pre: Pre) -> Vec<String> {
 #[cfg(test)]
 mod pre_tests {
     use super::{pretokenize_with, Pre};
+
+    /// The GPT-4o rule as llama.cpp runs it (Inkling 2): case splits on ASCII case only, the
+    /// contraction stays on its word, numbers go in threes from the left.
+    #[test]
+    fn inkling2_splits_on_ascii_case_keeps_contractions_and_groups_digits() {
+        let p = |t: &str| pretokenize_with(t, Pre::Inkling2);
+        assert_eq!(p("HELLOworld helloWorld"), vec!["HELLOworld", " hello", "World"]);
+        assert_eq!(p("HELLO WORLD"), vec!["HELLO", " WORLD"]);
+        assert_eq!(p("ABcDe"), vec!["ABc", "De"]);
+        assert_eq!(p("don't I'LL"), vec!["don't", " I'LL"]);
+        assert_eq!(p("x=1234567."), vec!["x", "=", "123", "456", "7", "."]);
+        assert_eq!(p("a/b\n\nc  d "), vec!["a", "/b", "\n\n", "c", " ", " d", " "]);
+        assert_eq!(p("Halvorsen-Reyes"), vec!["Halvorsen", "-Reyes"]);
+        // Non-ASCII letters have no case here: an accented capital does not start a new piece.
+        assert_eq!(p("caf\u{e9}\u{c9}t\u{e9}"), vec!["caf\u{e9}\u{c9}t\u{e9}"]);
+        assert_eq!(Pre::from_gguf(Some("inkling2")), Pre::Inkling2);
+        assert!(Pre::Inkling2.ignores_merges() && Pre::is_mapped("inkling2"));
+    }
 
     /// The one rule that differs, and the exact string that exposed it.
     ///
@@ -1166,6 +1292,24 @@ mod qwen35_pretokenizer_tests {
     /// the same edit — the one assertion that proves the `\p{M}` fix changed user-visible
     /// tokenization could not fail, and `--list` showed two tests in this module, not three.
     /// `rustc` DID say so (`function ... is never used`); the workspace gate grepped only `^error`.
+    /// `qwen4` is llama.cpp's QWEN35 pre-type with `ignore_merges` set (llama-vocab.cpp at snapshot
+    /// 4530d1c836d8): the same splits as Qwen 3.5, and a pre-token the vocabulary already holds is
+    /// emitted whole. 33 of 33 strings against `llama-tokenize` on Qwen4-35B-A3B (the corpus does
+    /// not tell the two rules apart: it has no word whose merges lead away from its own entry).
+    #[test]
+    fn qwen4_is_the_qwen35_rule_with_whole_word_lookup() {
+        assert_eq!(Pre::from_gguf(Some("qwen4")), Pre::Qwen4);
+        assert!(Pre::is_mapped("qwen4"));
+        assert!(Pre::Qwen4.ignores_merges() && !Pre::Qwen35.ignores_merges());
+        for s in ["नमस्ते दुनिया", "Halvorsen-Reyes said: don't, 3.14!", "  two\n\nlines "] {
+            assert_eq!(pretokenize_with(s, Pre::Qwen4), pretokenize_with(s, Pre::Qwen35), "{s:?}");
+        }
+        // "ab" is in the vocabulary but no merge builds it: only the whole-word lookup reaches it.
+        let vocab: HashMap<String, u32> = [("a", 0u32), ("b", 1), ("ab", 2)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(Bpe::new_with_pre(vocab.clone(), &[], Pre::Qwen4).encode("ab"), vec![2]);
+        assert_eq!(Bpe::new_with_pre(vocab, &[], Pre::Qwen35).encode("ab"), vec![0, 1]);
+    }
+
     #[test]
     fn marks_join_the_letter_run_under_qwen35_and_not_under_qwen2() {
         assert_eq!(pretokenize_with("नमस्ते", Pre::Qwen35), vec!["नमस्ते"],

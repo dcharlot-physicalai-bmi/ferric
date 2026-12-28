@@ -36,6 +36,40 @@ pub(crate) fn decode(b: &[u8]) -> Result<Rgb8, String> {
     Err(format!("the image is {what}; PNG and JPEG are read — convert it first (e.g. `sips -s format png in --out out.png`)"))
 }
 
+/// The 35 mm-equivalent focal length a camera wrote into a JPEG (EXIF tag 0xA405), if it did.
+pub(crate) fn focal_35mm(b: &[u8]) -> Option<f32> {
+    if !b.starts_with(&[0xFF, 0xD8, 0xFF]) { return None; }
+    exif_focal(&exif_block(b)?)
+}
+
+/// The EXIF block of a JPEG: the first APP1 segment that says it is one, found without decoding the picture.
+fn exif_block(b: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 2;
+    loop {
+        let (mark, kind) = (*b.get(i)?, *b.get(i + 1)?);
+        if mark != 0xFF || kind == 0xDA { return None; }
+        if kind == 0xFF { i += 1; continue; }
+        let len = usize::from(u16::from_be_bytes([*b.get(i + 2)?, *b.get(i + 3)?]));
+        let data = b.get(i + 4..i + 2 + len)?;
+        if kind == 0xE1 && data.starts_with(b"Exif\0\0") { return Some(data[6..].to_vec()); }
+        i += 2 + len;
+    }
+}
+
+fn exif_focal(t: &[u8]) -> Option<f32> {
+    let le = match t.get(0..4)? { b"II*\0" => true, b"MM\0*" => false, _ => return None };
+    let rd = |i: usize, n: usize| -> Option<usize> {
+        let s = t.get(i..i.checked_add(n)?)?;
+        Some(if le { s.iter().rev().fold(0, |a, &b| a << 8 | usize::from(b)) } else { s.iter().fold(0, |a, &b| a << 8 | usize::from(b)) })
+    };
+    // An entry is tag, type, count and value; the value of a single LONG or SHORT is in the entry.
+    let find = |ifd: usize, tag: usize| (0..rd(ifd, 2)?).map(|k| ifd + 2 + 12 * k).find(|&at| rd(at, 2) == Some(tag));
+    let sub = rd(find(rd(4, 4)?, 0x8769)? + 8, 4)?;
+    let at = find(sub, 0xA405)?;
+    let mm = rd(at + 8, if rd(at + 2, 2)? == 3 { 2 } else { 4 })?;
+    (mm > 0).then_some(mm as f32)
+}
+
 fn png(b: &[u8]) -> Result<Rgb8, String> {
     let mut d = ::png::Decoder::new(std::io::Cursor::new(b));
     d.set_transformations(::png::Transformations::EXPAND | ::png::Transformations::STRIP_16);
@@ -169,6 +203,22 @@ fn orient(img: Rgb8, o: u16) -> Rgb8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_focal_length_is_read_from_a_photo() {
+        // IFD0 with one entry (the Exif IFD at 26), and there one: 0xA405, SHORT, 1, 24 mm.
+        let mut t = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        t.extend([0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+        t.extend([1, 0, 0x05, 0xA4, 3, 0, 1, 0, 0, 0, 24, 0, 0, 0]);
+        assert_eq!(exif_focal(&t), Some(24.0));
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend(((t.len() + 8) as u16).to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(&t);
+        assert_eq!(focal_35mm(&jpeg), Some(24.0));
+        assert_eq!(focal_35mm(&jpeg[..20]), None, "cut short");
+        assert_eq!(exif_focal(b"II*\0\xff\xff\xff\xff"), None);
+    }
     use std::io::Read;
 
     fn b64(s: &str) -> Vec<u8> {

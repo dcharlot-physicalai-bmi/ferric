@@ -1224,6 +1224,13 @@ impl PhysicalDeviceProperties {
         // Require `VK_KHR_swapchain`
         extensions.push(khr::swapchain::NAME);
 
+        // Ferric: optional `VK_EXT_external_memory_host`. It lets a buffer BE a span of host memory
+        // (a mapped model file) on machines where the graphics unit shares the processor's memory,
+        // so weights are adopted where they lie instead of copied (ferric-tensor `filew`).
+        if self.supports_extension(ext::external_memory_host::NAME) {
+            extensions.push(ext::external_memory_host::NAME);
+        }
+
         if self.device_api_version < vk::API_VERSION_1_1 {
             // Require `VK_KHR_maintenance1`
             extensions.push(khr::maintenance1::NAME);

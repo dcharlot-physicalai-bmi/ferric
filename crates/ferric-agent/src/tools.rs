@@ -61,6 +61,11 @@ pub fn parse_tool_calls(text: &str) -> Vec<Value> {
     calls
 }
 
+/// What a call begins with, in every format [`parse_tool_calls_any`] reads: from there on an answer is a call, and not
+/// for showing. A bare object has no such sign, and one format writes the tool's name before it.
+pub const CALL_SIGNS: [&str; 9] = ["<|content_invoke_tool_json|>", "<function=", "<tool_call>", "<|tool_call>", "<|tool_call_start|>",
+    "[TOOL_CALLS]", "<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>", "<|python_tag|>"];
+
 /// **Tool calls in whichever format the model was trained to write** — read from its own chat template,
 /// so the parser must follow the model, not the other way round. Detects, in order:
 ///
@@ -73,6 +78,7 @@ pub fn parse_tool_calls(text: &str) -> Vec<Value> {
 /// | Mistral | `[TOOL_CALLS][{"name":…,"arguments":…}]` or `[TOOL_CALLS]NAME[ARGS]{…}` |
 /// | DeepSeek V3 | `<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME` + a ```json block |
 /// | Llama 3.x | `<\|python_tag\|>{"name":…,"parameters":…}` (several joined by `;`), or the bare object |
+/// | Inkling | `<\|message_model\|>NAME<\|content_invoke_tool_json\|>{"name":"NAME","args":{…}}<\|end_message\|>`, one block per call |
 ///
 /// `text` must be the decode WITH special tokens (Gemma's delimiters are specials). `tools` supplies each
 /// parameter's JSON Schema type, so an XML or Python-style value becomes the type the tool declared.
@@ -97,6 +103,41 @@ pub fn parse_tool_calls_any(text: &str, tools: &[Value]) -> (String, Vec<Value>)
     };
     let before = |marker: &str| text.find(marker).map(|i| text[..i].trim().to_string()).unwrap_or_default();
 
+    // Inkling: every call is its own block of the reply. The name the call takes is the one in the
+    // JSON (llama.cpp's parser for this template reads it there too); the copy before the marker is
+    // optional, and what precedes it is the visible text. Works on the reply with its block framing
+    // (`<|message_model|>`, `<|content_text|>`, `<|end_message|>`) or with the framing already dropped.
+    const INK_CALL: &str = "<|content_invoke_tool_json|>";
+    if text.contains(INK_CALL) {
+        const FRAMING: [&str; 3] = ["<|message_model|>", "<|content_text|>", "<|end_message|>"];
+        let mut content: Option<String> = None;
+        let mut rest = text;
+        while let Some(a) = rest.find(INK_CALL) {
+            let after = &rest[a + INK_CALL.len()..];
+            let obj = balanced_objects(after).into_iter().next();
+            let parsed = obj.and_then(|o| serde_json::from_str::<Value>(o).ok());
+            // The header's copy of the name: what follows the last block boundary before the marker.
+            let head = &rest[..a];
+            let label_at = FRAMING.iter().filter_map(|m| head.rfind(m).map(|i| i + m.len())).max();
+            let json_name = parsed.as_ref().and_then(|v| v["name"].as_str()).unwrap_or("");
+            let name = if !json_name.is_empty() { json_name.to_string() } else { head[label_at.unwrap_or(0)..].trim().to_string() };
+            if content.is_none() {
+                let mut visible = match label_at {
+                    Some(i) => head[..i].to_string(),
+                    // No framing left: the name, if the model wrote it, is glued to the end of the text.
+                    None => head.strip_suffix(name.as_str()).unwrap_or(head).to_string(),
+                };
+                for m in FRAMING { visible = visible.replace(m, ""); }
+                content = Some(visible.trim().to_string());
+            }
+            if let Some(v) = &parsed {
+                let args = v.get("args").or_else(|| v.get("arguments")).cloned().unwrap_or_else(|| json!({}));
+                if args.is_object() { add(&mut calls, &name, args); }
+            }
+            rest = match obj { Some(o) => &after[o.as_ptr() as usize - after.as_ptr() as usize + o.len()..], None => after };
+        }
+        if !calls.is_empty() { return (content.unwrap_or_default(), calls); }
+    }
     // Qwen3-Coder XML (its <tool_call> wraps <function=…>, not JSON)
     if text.contains("<function=") {
         let mut rest = text;
@@ -381,6 +422,43 @@ mod tests {
         // Llama 3.2, exactly as it came out live (parameters, not arguments; ends in <|eom_id|>)
         let (c, n, a) = one("<|python_tag|>{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", \"days\": 3}}<|eom_id|>");
         assert_eq!((c.as_str(), n.as_str(), &a), ("", "get_weather", &want));
+        // Inkling, as its template writes an assistant call (separators without spaces)
+        let (c, n, a) = one("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":3}}<|end_message|>");
+        assert_eq!((c.as_str(), n.as_str(), &a), ("", "get_weather", &want));
+    }
+
+    /// Inkling's reply is a list of blocks. The call's name comes from the JSON, the copy in the block
+    /// header is optional, text blocks before the call are the content, and several calls are several
+    /// blocks. The server hands this parser the reply after its block framing was dropped, so both
+    /// forms are checked.
+    #[test]
+    fn inkling_call_blocks() {
+        let call = "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":3}}";
+        let want = json!({"city": "Paris", "days": 3});
+        // framing dropped by the server's block split: the header's name is glued to the marker
+        let (c, n, a) = one(&format!("get_weather<|content_invoke_tool_json|>{call}"));
+        assert_eq!((c.as_str(), n.as_str(), &a), ("", "get_weather", &want));
+        // no name before the marker (the reference's parser allows it: the JSON carries the name)
+        let (c, n, a) = one(&format!("<|message_model|><|content_invoke_tool_json|>{call}<|end_message|>"));
+        assert_eq!((c.as_str(), n.as_str(), &a), ("", "get_weather", &want));
+        // a text block first, with and without the framing
+        let (c, n, _) = one(&format!("<|message_model|><|content_text|>Let me check.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{call}<|end_message|>"));
+        assert_eq!((c.as_str(), n.as_str()), ("Let me check.", "get_weather"));
+        let (c, n, _) = one(&format!("Let me check.get_weather<|content_invoke_tool_json|>{call}"));
+        assert_eq!((c.as_str(), n.as_str()), ("Let me check.", "get_weather"));
+        // a string argument holding braces and a quote does not end the object early
+        let (_, _, a) = one("f<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"a } \\\" { b\"}}<|end_message|>");
+        assert_eq!(a["city"], "a } \" { b");
+        // two calls, two blocks, in order, ids call_0 and call_1
+        let (c, two) = parse_tool_calls_any(&format!("<|message_model|>get_weather<|content_invoke_tool_json|>{call}<|end_message|>\
+            <|message_model|>get_time<|content_invoke_tool_json|>{{\"name\":\"get_time\",\"args\":{{}}}}<|end_message|>"), &weather());
+        assert_eq!((c.as_str(), two.len()), ("", 2));
+        assert_eq!((two[0]["function"]["name"].as_str(), two[1]["function"]["name"].as_str()), (Some("get_weather"), Some("get_time")));
+        assert_eq!((two[0]["id"].as_str(), two[1]["function"]["arguments"].as_str()), (Some("call_0"), Some("{}")));
+        // a cut-off call (no closing brace) is not a call, and the text is kept
+        let (c, none) = parse_tool_calls_any("get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":", &weather());
+        assert!(none.is_empty(), "{none:?}");
+        assert!(c.contains("get_weather"));
     }
 
     #[test]

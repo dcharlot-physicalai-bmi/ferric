@@ -9,4 +9,8 @@
 //! retirement, per-sequence streaming and cache lifetime, and `ferric_llama::sched` holds its ten
 //! invariants under test precisely because it was written as a library. Wiring the tested half into
 //! an untestable half would have discarded that.
+/// What a loader frees goes back to the system, not into a store kept for later.
+#[global_allocator]
+static ALLOC: ferric_tensor::bound::GivesBack = ferric_tensor::bound::GivesBack;
+
 fn main() { ferric_serve::run() }

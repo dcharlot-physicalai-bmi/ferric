@@ -39,6 +39,10 @@ categories = ["science", "mathematics"]
 [features]
 default = []
 metal4-interop = []
+# File-backed weights adopted in place on Vulkan (src/filew.rs). Off by default for the same reason as
+# `metal4-interop`: it needs the in-repo `wgpu-hal`, which turns `VK_EXT_external_memory_host` on and
+# offers `Buffer::from_raw_externally_owned`. Without it Vulkan takes one copy and runs the same kernel.
+file-adopt-vulkan = ["dep:ash"]
 
 [dependencies]
 ferric-core = { path = "../ferric-core", version = "0.3" }
@@ -46,6 +50,10 @@ wgpu = "30.0.0"
 bytemuck = "1.25.1"
 flume = "0.12.0"
 pollster = "1.0.1"
+
+# File-backed weights (src/filew.rs): mmap, madvise, mincore.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 libc = "0.2"
@@ -69,6 +77,10 @@ objc2-core-ml = { version = "0.3", features = [
 objc2-foundation = "0.3"
 half = "2"
 block2 = "0.6"
+
+# Vulkan host-memory import for file-backed weights; the version `wgpu-hal` itself uses.
+[target.'cfg(not(any(target_os = "macos", target_arch = "wasm32")))'.dependencies]
+ash = { version = "0.38", optional = true }
 
 # NVIDIA native tier: the CUDA driver API over dlopen. Already vendored (via ash); no new source.
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]

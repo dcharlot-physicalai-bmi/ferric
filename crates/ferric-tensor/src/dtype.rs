@@ -8,6 +8,13 @@ use ferric_core::Context;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
+/// Inkling 2's own operators (a child module: it reads the packed weights' private buffers).
+#[path = "ink2.rs"]
+pub mod ink2;
+/// Qwen4's own operators, the same way.
+#[path = "q4x.rs"]
+pub mod q4x;
+
 /// The Metal-4 tensor-unit prefill route (opt-in `FERRIC_QGEMM`, see `native_qgemm`): a multi-row
 /// `x·Wᵀ` on the matrix units straight from the packed blocks. Returns from the enclosing matmul
 /// when it fires; otherwise falls through to the portable kernel untouched.
@@ -603,6 +610,7 @@ impl Q2_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q2_0Weights {
         assert_eq!(cols % 128, 0, "Q2_0 rows must be a multiple of 128");
         assert_eq!(bytes.len(), rows * (cols / 128) * 34, "unexpected Q2_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let bpr = cols / 128; // blocks per output row
         let nblk = rows * bpr;
         let mut codes: Vec<u32> = vec![0; nblk * 8];
@@ -633,7 +641,7 @@ impl Q2_0Weights {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             }))
         };
-        Q2_0Weights { ctx: ctx.clone(), codes: mk("q2_0.codes", &codes), scales: mk("q2_0.scales", &scales), rows, cols }
+        Q2_0Weights { ctx: ctx.clone(), codes: mk("q2_0.codes", &codes), scales: mk("q2_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 128) * 34 }
 }
@@ -938,6 +946,7 @@ impl Q5_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q5_0Weights {
         assert_eq!(cols % 32, 0, "Q5_0 cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 22, "unexpected Q5_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 4];
         let mut scales: Vec<u32> = vec![0; nblk * 2];
@@ -961,7 +970,7 @@ impl Q5_0Weights {
         Q5_0Weights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q5_0, &codes, &scales),
-            ctx: ctx.clone(), codes: mk("q5_0.codes", &codes), scales: mk("q5_0.scales", &scales), rows, cols }
+            ctx: ctx.clone(), codes: mk("q5_0.codes", &codes), scales: mk("q5_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 22 }
     /// Overwrite `n` consecutive rows in place. See [`Q4_KWeights::write_rows`].
@@ -1074,6 +1083,10 @@ pub enum QShard {
     Gq(crate::gq::GqWeights),
     /// 16-bit weights (F16 / BF16) kept 16-bit on the device — see [`HalfWeights`].
     Half(HalfWeights),
+    /// The model file's own pages, read in the file's block layout — see [`crate::filew`]. Nothing
+    /// is copied on a fabric that adopts host pages; the multiply is bit-identical to the packed one.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(crate::filew::QFile),
     /// Fallback for any GGUF quant with no native packed kernel yet (e.g. IQ4_NL): the weight
     /// is dequantized to f32 on load and run through a plain matmul. Correct and format-complete, at
     /// the cost of f32 weight memory — a native kernel can replace it later purely as a speed/size win.
@@ -1083,7 +1096,9 @@ pub enum QShard {
 /// A dequantized weight held as `Wᵀ` (`[cols, rows]`, f32) on the GPU, so `x[T,cols]·Wᵀ = y[T,rows]`
 /// is one ordinary matmul. The dequant-on-load fallback that makes IQ-class GGUFs runnable.
 pub struct DenseWeight {
-    wt: Tensor,
+    /// `None` when `mat` is what gets multiplied.
+    wt: Option<Tensor>,
+    mat: Option<q4x::Mat>,
     rows: usize,
     cols: usize,
 }
@@ -1093,15 +1108,18 @@ impl DenseWeight {
     /// `w` is a row-major `[rows, cols]` (already-dequantized) weight; store it transposed as
     /// `Wᵀ = [cols, rows]` so `x·Wᵀ` is a plain matmul.
     fn from_f32(ctx: &Arc<Context>, w: &[f32], rows: usize, cols: usize) -> DenseWeight {
+        if cols.is_multiple_of(32) && q4x::shards(ctx) {
+            return DenseWeight { wt: None, mat: Some(q4x::Mat::from_f32(ctx, w, rows, cols)), rows, cols };
+        }
         let mut wt = vec![0f32; rows * cols];
         for r in 0..rows { for c in 0..cols { wt[c * rows + r] = w[r * cols + c]; } }
-        DenseWeight { wt: Tensor::from_vec(ctx, &wt, &[cols, rows]), rows, cols }
+        DenseWeight { wt: Some(Tensor::from_vec(ctx, &wt, &[cols, rows])), mat: None, rows, cols }
     }
 }
 
 impl QShard {
-    fn rows(&self) -> usize { match self { QShard::Iq2Xxs(w) => w.rows, QShard::Iq3Xxs(w) => w.rows, QShard::Stq1_0(w) => w.rows, QShard::Q2_0(w) => w.rows, QShard::Q4_0(w) => w.rows, QShard::Q4_1(w) => w.rows, QShard::Q5_0(w) => w.rows, QShard::Q5_1(w) => w.rows, QShard::Q2_K(w) => w.rows, QShard::Q3_K(w) => w.rows, QShard::Q4_K(w) => w.rows, QShard::Q5_K(w) => w.rows, QShard::Q6_K(w) => w.rows, QShard::Q8_0(w) => w.rows, QShard::Iq4Xs(w) => w.rows, QShard::Iq4Nl(w) => w.rows, QShard::Mxfp4(w) => w.rows, QShard::Nvfp4(w) => w.rows, QShard::IqRaw(w) => w.rows, QShard::Gq(w) => w.rows, QShard::Half(w) => w.rows, QShard::Dense(w) => w.rows } }
-    fn nbytes(&self) -> usize { match self { QShard::Iq2Xxs(w) => w.nbytes(), QShard::Iq3Xxs(w) => w.nbytes(), QShard::Stq1_0(w) => w.nbytes(), QShard::Q2_0(w) => w.nbytes(), QShard::Q4_0(w) => w.nbytes(), QShard::Q4_1(w) => w.nbytes(), QShard::Q5_0(w) => w.nbytes(), QShard::Q5_1(w) => w.nbytes(), QShard::Q2_K(w) => w.nbytes(), QShard::Q3_K(w) => w.nbytes(), QShard::Q4_K(w) => w.nbytes(), QShard::Q5_K(w) => w.nbytes(), QShard::Q6_K(w) => w.nbytes(), QShard::Q8_0(w) => w.nbytes(), QShard::Iq4Xs(w) => w.nbytes(), QShard::Iq4Nl(w) => w.nbytes(), QShard::Mxfp4(w) => w.nbytes(), QShard::Nvfp4(w) => w.nbytes(), QShard::IqRaw(w) => w.nbytes(), QShard::Gq(w) => w.nbytes(), QShard::Half(w) => w.nbytes(), QShard::Dense(w) => w.nbytes() } }
+    fn rows(&self) -> usize { match self { #[cfg(not(target_arch = "wasm32"))] QShard::File(w) => w.rows, QShard::Iq2Xxs(w) => w.rows, QShard::Iq3Xxs(w) => w.rows, QShard::Stq1_0(w) => w.rows, QShard::Q2_0(w) => w.rows, QShard::Q4_0(w) => w.rows, QShard::Q4_1(w) => w.rows, QShard::Q5_0(w) => w.rows, QShard::Q5_1(w) => w.rows, QShard::Q2_K(w) => w.rows, QShard::Q3_K(w) => w.rows, QShard::Q4_K(w) => w.rows, QShard::Q5_K(w) => w.rows, QShard::Q6_K(w) => w.rows, QShard::Q8_0(w) => w.rows, QShard::Iq4Xs(w) => w.rows, QShard::Iq4Nl(w) => w.rows, QShard::Mxfp4(w) => w.rows, QShard::Nvfp4(w) => w.rows, QShard::IqRaw(w) => w.rows, QShard::Gq(w) => w.rows, QShard::Half(w) => w.rows, QShard::Dense(w) => w.rows } }
+    fn nbytes(&self) -> usize { match self { #[cfg(not(target_arch = "wasm32"))] QShard::File(w) => w.nbytes(), QShard::Iq2Xxs(w) => w.nbytes(), QShard::Iq3Xxs(w) => w.nbytes(), QShard::Stq1_0(w) => w.nbytes(), QShard::Q2_0(w) => w.nbytes(), QShard::Q4_0(w) => w.nbytes(), QShard::Q4_1(w) => w.nbytes(), QShard::Q5_0(w) => w.nbytes(), QShard::Q5_1(w) => w.nbytes(), QShard::Q2_K(w) => w.nbytes(), QShard::Q3_K(w) => w.nbytes(), QShard::Q4_K(w) => w.nbytes(), QShard::Q5_K(w) => w.nbytes(), QShard::Q6_K(w) => w.nbytes(), QShard::Q8_0(w) => w.nbytes(), QShard::Iq4Xs(w) => w.nbytes(), QShard::Iq4Nl(w) => w.nbytes(), QShard::Mxfp4(w) => w.nbytes(), QShard::Nvfp4(w) => w.nbytes(), QShard::IqRaw(w) => w.nbytes(), QShard::Gq(w) => w.nbytes(), QShard::Half(w) => w.nbytes(), QShard::Dense(w) => w.nbytes() } }
     fn build(ctx: &Arc<Context>, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<QShard, String> {
         Ok(match ggml_type {
             2 => QShard::Q4_0(Q4_0Weights::from_bytes(ctx, bytes, rows, cols)),
@@ -1151,6 +1169,27 @@ pub struct QMatrix {
 }
 
 impl QMatrix {
+    /// A matrix that IS a span of the model file (see [`crate::filew`]): one shard, nothing copied
+    /// where the fabric adopts host pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(w: crate::filew::QFile) -> QMatrix {
+        let (rows, cols) = (w.rows, w.cols);
+        QMatrix { shards: vec![QShard::File(w)], rows, cols }
+    }
+    /// One matrix whose rows lie in several spans of the file, in order: a fused weight (`[gate | up]`)
+    /// that the file stores as separate tensors. `None` when their widths differ.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file_parts(parts: Vec<crate::filew::QFile>) -> Option<QMatrix> {
+        let cols = parts.first()?.cols;
+        if parts.iter().any(|p| p.cols != cols) { return None; }
+        let rows = parts.iter().map(|p| p.rows).sum();
+        Some(QMatrix { shards: parts.into_iter().map(QShard::File).collect(), rows, cols })
+    }
+    /// The spans of the model file this matrix is made of (none for a packed one).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_spans(&self) -> impl Iterator<Item = &crate::filew::QFile> {
+        self.shards.iter().filter_map(|s| match s { QShard::File(w) => Some(w), _ => None })
+    }
     /// NVIDIA-tier Q5_K GEMV on a single-shard matrix, bypassing wgpu entirely — the seam the
     /// driver test uses so it needs no env var. `None` off-tier, off-format, or if the kernel fails.
     #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
@@ -1225,6 +1264,7 @@ impl QMatrix {
     /// shard's buffers exceed the device's binding limit. The derived (codes/scales/aux) buffers are
     /// each ≤ the raw block bytes, so bounding raw shard bytes bounds every buffer.
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<QMatrix, String> {
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let row_bytes = if rows == 0 { 0 } else { bytes.len() / rows };
         // Effective per-shard byte budget: the device limit, or a smaller test override, with headroom.
         let limit = std::env::var("FERRIC_MAX_BINDING").ok().and_then(|s| s.parse().ok())
@@ -1238,12 +1278,13 @@ impl QMatrix {
             r0 += n;
         }
         if shards.is_empty() { shards.push(QShard::build(ctx, bytes, ggml_type, rows, cols)?); }
-        Ok(QMatrix { shards, rows, cols })
+        Ok(QMatrix { shards, rows: all, cols })
     }
     /// Build from an already-dequantized, row-major `[rows, cols]` weight — the fallback for GGUF
     /// quants with no native packed kernel (IQ4_XS/IQ4_NL/…): the loader dequantizes to f32 and hands
     /// it here. Sharded along rows to respect the device binding limit, exactly like `from_bytes`.
     pub fn from_dense(ctx: &Arc<Context>, w: &[f32], rows: usize, cols: usize) -> QMatrix {
+        let ((w, rows), all) = (crate::survey::first_row(w, rows), rows);
         let row_bytes = cols * 4;
         let limit = std::env::var("FERRIC_MAX_BINDING").ok().and_then(|s| s.parse().ok())
             .unwrap_or_else(|| (ctx.max_binding as usize).saturating_sub(1 << 20).max(1 << 20));
@@ -1256,7 +1297,7 @@ impl QMatrix {
             r0 += n;
         }
         if shards.is_empty() { shards.push(QShard::Dense(DenseWeight::from_f32(ctx, w, rows, cols))); }
-        QMatrix { shards, rows, cols }
+        QMatrix { shards, rows: all, cols }
     }
     pub fn rows(&self) -> usize { self.rows }
     pub fn cols(&self) -> usize { self.cols }
@@ -1268,6 +1309,9 @@ impl Tensor {
     /// y = x·Wᵀ for a packed weight of any supported format (dispatches to the format's kernel).
     pub fn matmul_q(&self, w: &QMatrix) -> Tensor {
         if w.shards.len() == 1 { return self.matmul_qshard(&w.shards[0]); }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let [QShard::File(a), QShard::File(b)] = &w.shards[..]
+            && let Some(y) = self.matmul_q_file_pair(a, b, None) { return y; }
         // Sharded weight: each shard produces [rows, shard_out]; concatenate along the output dim.
         let mut acc: Option<Tensor> = None;
         for sh in &w.shards {
@@ -1276,12 +1320,41 @@ impl Tensor {
         }
         acc.unwrap()
     }
+    /// [`Self::matmul_q`] on a file-backed weight with every output summed by one thread from its first
+    /// block to its last, which is how the selected-expert kernels (`matmul_*_swiglu_id`,
+    /// `matmul_*_id_wsum`) sum: the same bits as they give. `None` for a packed weight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn matmul_q_file_in_order(&self, w: &QMatrix) -> Option<Tensor> {
+        match &w.shards[..] {
+            [QShard::File(a)] => Some(self.matmul_q_file_as(a, Some(false))),
+            [QShard::File(a), QShard::File(b)] => self.matmul_q_file_pair(a, b, Some(false)),
+            _ => None,
+        }
+    }
+    /// The weighted sum that ends a mixture: `self` is `[n, d]`, one row per (row, chosen expert) in any
+    /// order; `at[t * k + s]` says which of them is row `t`'s expert slot `s`; `selw` is `moe_topk`'s
+    /// `[T, 2k]`. Returns `[T, d]`, summed slot by slot as `matmul_*_id_wsum` sums it.
+    pub fn moe_wsum(&self, selw: &Tensor, at: &[u32], k: usize) -> Tensor {
+        let (y, sw) = (self.contiguous(), selw.contiguous());
+        let (d, t) = (y.shape[1], at.len() / k);
+        assert_eq!((at.len(), sw.shape[0], sw.shape[1]), (t * k, t, 2 * k), "moe_wsum: one place per row and slot");
+        let out = empty(&self.ctx, t * d);
+        let n = t * d;
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        run(&self.ctx, MOE_WSUM_WGSL, "moe_wsum",
+            &[y.buf.as_ref(), sw.buf.as_ref(), &u32buf(&self.ctx, at), &out,
+              &unibuf(&self.ctx, &[k as u32, d as u32, n as u32, (gw * 64) as u32])],
+            (gw as u32, wg.div_ceil(gw) as u32, 1));
+        Tensor::from_parts(&self.ctx, out, vec![t, d])
+    }
     /// Fused FFN gate/up + SwiGLU when the gate_up weight is a single Q4_K shard (the common case
     /// for Q4_K_M models). Returns `Some(silu(gate)·up)` — `[t, cols/2]` — computed in one kernel with
     /// no `[t, 2·n_ff]` intermediate; `None` when the weight isn't a lone Q4_K/Q5_K/Q6_K shard
     /// (caller falls back to `matmul_q(w).swiglu(n_ff)`).
     pub fn try_matmul_swiglu(&self, w: &QMatrix) -> Option<Tensor> {
+        if q4x::shards(&self.ctx) { return None; } // its multiply is several times as fast as the fused kernels
         if w.shards.len() == 1 {
+            crate::work(self.numel() * w.shards[0].rows());
             match &w.shards[0] {
                 QShard::Q4_K(sh) => return Some(self.matmul_q4_k_swiglu(sh)),
                 QShard::Q5_K(sh) => return Some(self.matmul_q5_k_swiglu(sh)),
@@ -1302,6 +1375,7 @@ impl Tensor {
                 }
                 _ => {}
             }
+            crate::work(0);
         }
         None
     }
@@ -1336,7 +1410,9 @@ impl Tensor {
         Tensor::from_parts(&self.ctx, out, vec![rows, n_embd])
     }
     fn matmul_qshard(&self, w: &QShard) -> Tensor {
-        match w {
+        if let Some(y) = q4x::shard(self, w) { return y; }
+        crate::work(self.numel() * w.rows());
+        let y = match w {
             // Opt-in NVIDIA tensor-core prefill (`FERRIC_COOP16`): a multi-row (prefill) Q2_0 matmul on
             // (matmul_q2_0 itself carries the opt-in coop16 prefill fast-path — see there.)
             QShard::Iq2Xxs(w) => self.matmul_iq2_xxs(w),
@@ -1360,8 +1436,12 @@ impl Tensor {
             QShard::IqRaw(w) => self.matmul_iq_raw(w),
             QShard::Gq(w) => self.matmul_gq(w),
             QShard::Half(w) => self.matmul_half(w),
-            QShard::Dense(w) => self.matmul(&w.wt),
-        }
+            #[cfg(not(target_arch = "wasm32"))]
+            QShard::File(w) => self.matmul_q_file(w),
+            QShard::Dense(w) => self.matmul(w.wt.as_ref().expect("kept when `q4x` does not multiply it")),
+        };
+        crate::work(0); // a path that bypassed `run` leaves the estimate unused
+        y
     }
 }
 
@@ -1384,6 +1464,7 @@ impl Q5_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q5_KWeights {
         assert_eq!(cols % 256, 0, "Q5_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 176, "unexpected Q5_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 40];
         let mut aux: Vec<u32> = vec![0; nblk * 4];
@@ -1402,7 +1483,7 @@ impl Q5_KWeights {
         Q5_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q5K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q5k.codes", &codes), aux: mk("q5k.aux", &aux), rows, cols }
+            ctx: ctx.clone(), codes: mk("q5k.codes", &codes), aux: mk("q5k.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 176 }
 }
@@ -1420,7 +1501,7 @@ impl Tensor {
                 }
             }
         }
-        let split = q2_0_split_k(self.shape[0], w.rows, w.cols);
+        let split = split_k(&self.ctx, 13, self.shape[0], w.rows, w.cols);
         self.matmul_q5_k_cfg(w, split, splitk_lanes_sub(w.cols / 256))
     }
 
@@ -1639,7 +1720,7 @@ impl Tensor {
         // Q2_K/Q3_K share the Q6_K split-K template, so they need the same lane split — without
         // this the `__L__`/`__OPW__` placeholders would reach the shader compiler verbatim.
         let (lanes, opw) = splitk_lanes_wide(inn / 256);
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, o_dim, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, if tag == "q2_k" { 10 } else { 11 }, rows, o_dim, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_K_SPLITK_WGSL, format!("matmul_{tag}_splitk"))
@@ -1679,6 +1760,7 @@ impl Q6_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q6_KWeights {
         assert_eq!(cols % 256, 0, "Q6_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 210, "unexpected Q6_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 48];
         let mut aux: Vec<u32> = vec![0; nblk * 5];
@@ -1697,7 +1779,7 @@ impl Q6_KWeights {
         Q6_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q6K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q6k.codes", &codes), aux: mk("q6k.aux", &aux), rows, cols }
+            ctx: ctx.clone(), codes: mk("q6k.codes", &codes), aux: mk("q6k.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 210 }
 
@@ -1747,7 +1829,7 @@ impl Q6_KWeights {
 impl Tensor {
     /// y = x·Wᵀ where W is a packed **Q6_K** [out, in] weight, dequantized per-super-block in-kernel.
     pub fn matmul_q6_k(&self, w: &Q6_KWeights) -> Tensor {
-        let split = q2_0_split_k(self.shape[0], w.rows, w.cols);
+        let split = split_k(&self.ctx, 14, self.shape[0], w.rows, w.cols);
         self.matmul_q6_k_cfg(w, split)
     }
     /// `matmul_q6_k` with the kernel choice supplied — the hermetic seam the native-tier test uses to
@@ -1920,7 +2002,7 @@ impl Tensor {
                 (gw as u32, wg.div_ceil(gw) as u32, 1));
             return Tensor::from_parts(&self.ctx, out, vec![rows, w.rows]);
         }
-        let (grid, rs, base, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, base, label) = if split_k(&self.ctx, if w.bf16 { 30 } else { 1 }, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_HALF_SPLITK_WGSL, "matmul_half_splitk")
         } else {
@@ -2044,6 +2126,7 @@ impl Q8_0Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q8_0Weights {
         assert_eq!(cols % 32, 0, "Q8_0 cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 34, "unexpected Q8_0 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 8];
         let mut scales: Vec<u32> = vec![0; nblk.div_ceil(2)];
@@ -2059,7 +2142,7 @@ impl Q8_0Weights {
         Q8_0Weights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q8_0, &codes, &scales),
-            ctx: ctx.clone(), codes: mk("q8_0.codes", &codes), scales: mk("q8_0.scales", &scales), rows, cols }
+            ctx: ctx.clone(), codes: mk("q8_0.codes", &codes), scales: mk("q8_0.scales", &scales), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 34 }
     /// Overwrite `n` consecutive rows in place. See [`Q4_KWeights::write_rows`].
@@ -2116,7 +2199,7 @@ impl Tensor {
         native_qgemm_route!(x, w.codes, w.scales, w, Q8_0);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 8, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q8_0_SPLITK_WGSL, "matmul_q8_0_splitk")
         } else {
@@ -2212,6 +2295,7 @@ impl Q4_KWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Q4_KWeights {
         assert_eq!(cols % 256, 0, "Q4_K cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 144, "unexpected Q4_K byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 32];
         let mut aux: Vec<u32> = vec![0; nblk * 4];
@@ -2243,7 +2327,7 @@ impl Q4_KWeights {
         Q4_KWeights {
             #[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_arch = "wasm32")))]
             cuda: crate::cuda::QDev::upload(crate::cuda::QFmt::Q4K, &codes, &aux),
-            ctx: ctx.clone(), codes: mk("q4k.codes", &codes), aux: mk("q4k.aux", &aux), codes_t, aux_t, rows, cols }
+            ctx: ctx.clone(), codes: mk("q4k.codes", &codes), aux: mk("q4k.aux", &aux), codes_t, aux_t, rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 144 }
 
@@ -2312,7 +2396,7 @@ impl Tensor {
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
         let (lanes, opw) = splitk_lanes_wide(inn / 256);
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 12, rows, w.rows, inn) {
             // Outputs are packed `opw` to a workgroup now (see `splitk_lanes`), so the grid
             // covers ceil(n / opw) workgroups rather than one per output.
             let nwg = n.div_ceil(opw as usize);
@@ -2528,9 +2612,10 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q4_K_SWIGLU_ID_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
+        crate::work(2 * n * inn);
         run(&self.ctx, &src, "matmul_q4_k_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2548,9 +2633,10 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q6_K_ID_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
+        crate::work(n * inn);
         run(&self.ctx, &src, "matmul_q6_k_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![k, out_pe])
     }
 
@@ -2570,9 +2656,10 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("__HELPERS__", Q6_K_HELPERS).replace("__BODY__", Q6_K_BODY);
+        crate::work(n * k * inn);
         run(&self.ctx, &src, "matmul_q6_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
     /// `matmul_q8_0_id_wsum` for a **Q5_0** expert down slab.
@@ -2594,9 +2681,10 @@ impl Tensor {
         let wg = n.div_ceil(64);
         let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(n * k * inn);
         run(&self.ctx, MATMUL_Q5_0_ID_WSUM_WGSL, "matmul_q5_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &u32buf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32])], grid);
+              &u32buf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -2621,9 +2709,10 @@ impl Tensor {
         let wg = n.div_ceil(64);
         let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(2 * n * inn);
         run(&self.ctx, MATMUL_Q5_0_RELU2_ID_WGSL, "matmul_q5_0_relu2_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &u32buf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32])], grid);
+              &u32buf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2638,9 +2727,10 @@ impl Tensor {
         let n = t * k * eff;
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(2 * n * inn);
         run(&self.ctx, MATMUL_Q8_0_SWIGLU_ID_WGSL, "matmul_q8_0_swiglu_id",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
     }
 
@@ -2655,9 +2745,10 @@ impl Tensor {
         let n = t * out_pe;
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        crate::work(n * k * inn);
         run(&self.ctx, MATMUL_Q8_0_ID_WSUM_WGSL, "matmul_q8_0_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.scales.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -2673,9 +2764,10 @@ impl Tensor {
         let wg = n.div_ceil(64); let gw = wg.min(32768);
         let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
         let src = MATMUL_Q4_K_ID_WSUM_WGSL.replace("__HELPERS__", Q4_K_HELPERS);
+        crate::work(n * k * inn);
         run(&self.ctx, &src, "matmul_q4_k_id_wsum",
             &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
-              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, gw as u32, n as u32, 0, 0, 0])], grid);
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
         Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
     }
 
@@ -2760,7 +2852,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 2, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q4_0_SPLITK_WGSL, "matmul_q4_0_splitk")
         } else {
@@ -2782,7 +2874,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 3, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q4_1_SPLITK_WGSL, "matmul_q4_1_splitk")
         } else {
@@ -2805,7 +2897,7 @@ impl Tensor {
         native_qgemm_route!(x, w.codes, w.scales, w, Q5_0);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 6, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q5_0_SPLITK_WGSL, "matmul_q5_0_splitk")
         } else {
@@ -2827,7 +2919,7 @@ impl Tensor {
         assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        let (grid, rs, wgsl, label) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl, label) = if split_k(&self.ctx, 7, rows, w.rows, inn) {
             let gw = n.min(32768);
             (((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q5_1_SPLITK_WGSL, "matmul_q5_1_splitk")
         } else {
@@ -2946,7 +3038,7 @@ impl Tensor {
         // — the kernel + microbenchmark (matmul_q2_0_coop16, up to 6.2×) are proven; wiring waits on that.
         let out = empty(&self.ctx, rows * w.rows);
         let n = rows * w.rows;
-        if q2_0_split_k(rows, w.rows, inn) {
+        if split_k(&self.ctx, 42, rows, w.rows, inn) {
             // One workgroup per output element, laid out 2D because rows·out overruns the 65535
             // per-dimension cap (e.g. 5 tokens × 17408 outputs).
             let grid_w = n.min(32768);
@@ -3261,6 +3353,8 @@ fn splitk_lanes_sub(nblk: usize) -> (u32, u32, u32) {
     }
 }
 
+///
+/// The rule for Metal, and for a device nobody has measured. [`split_k`] is what the multiplies ask.
 fn q2_0_split_k(rows: usize, n_out: usize, in_dim: usize) -> bool {
     match std::env::var("FERRIC_Q2_0_KERNEL").as_deref() {
         Ok("flat") | Ok("trans") => false,
@@ -3305,6 +3399,44 @@ fn q2_0_split_k(rows: usize, n_out: usize, in_dim: usize) -> bool {
             }
         }
     }
+}
+
+/// Whether a multiply by a packed weight of `ggml_type` takes the split-K kernel on this device.
+///
+/// **By measured rate past two rows** (`examples/submit_rates.rs`, each kernel forced in turn, on a hidden layer's
+/// 8,192 x 2,048 and a head's 32,768 x 2,048; 26 December 2026; G multiply-adds a second at 16 rows, split-K then flat):
+///
+/// ```text
+///              Radeon 8060S (Vulkan)           NVIDIA Thor (Vulkan)
+///              hidden        head              hidden        head
+///   Q4_0       514 /  21     352 /  18         175 /  88     171 /  90
+///   Q8_0       589 /   6     171 /   2         134 /  45     133 /  50
+///   Q4_K        34 /  20      30 /  10          52 /  73      53 /  74
+///   Q5_K        18 /  33      19 /  18          54 /  44      55 /  44
+///   Q6_K        19 /  14      23 /   9          27 /  20      29 /  21
+///   IQ4_NL     276 /  25     278 /  22          24 /  44      24 /  46
+///   IQ4_XS      61 /  29      60 /  28          68 /  66      69 /  72
+///   Q2_0       500 / 124     927 /  85         140 / 192     160 / 232
+/// ```
+///
+/// A Radeon must never be given the flat kernel for a weight that comes from memory: 64 lanes with a weight row each
+/// read 64 places a power of two apart, and the rate falls with the matrix's size (a real 248,320 x 2,048 Q8_0 head ran
+/// at 1). On NVIDIA it depends on the format. `FERRIC_Q2_0_KERNEL` still forces one or the other everywhere.
+fn split_k(ctx: &Context, ggml_type: u32, rows: usize, n_out: usize, in_dim: usize) -> bool {
+    if rows <= 2 || ctx.backend != wgpu::Backend::Vulkan || std::env::var_os("FERRIC_Q2_0_KERNEL").is_some() || std::env::var_os("FERRIC_Q2_0_SPLITK_MAX").is_some() {
+        return q2_0_split_k(rows, n_out, in_dim);
+    }
+    let name = ctx.adapter_name.as_str();
+    if name.contains("AMD") || name.contains("Radeon") { return true; }
+    if name.contains("NVIDIA") {
+        match ggml_type {
+            2 | 8 | 13 | 14 | 1 | 30 => return true,
+            // Flat is ahead from a few rows on.
+            12 | 20 | 42 if rows >= 8 => return false,
+            _ => {}
+        }
+    }
+    q2_0_split_k(rows, n_out, in_dim)
 }
 
 /// Whether weights are uploaded output-major. This is a *layout* choice made at upload, so the
@@ -3563,6 +3695,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // MoE router top-k on the GPU: scores (softmax/sigmoid), biased SELECTION (bias never in weights),
 // renormalized scaled weights → out = [w_0..w_{k-1} | idx_0..idx_{k-1}]. One thread scans ≤1024
 // experts serially — nanoseconds of ALU against a saved CPU round-trip per layer per token.
+const MOE_WSUM_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>       y:    array<f32>;   // [n, d]
+@group(0) @binding(1) var<storage,read>       selw: array<f32>;   // [T, w_0..w_{k-1} | idx_0..idx_{k-1}]
+@group(0) @binding(2) var<storage,read>       at:   array<u32>;   // [T * k] row of y
+@group(0) @binding(3) var<storage,read_write> out:  array<f32>;   // [T, d]
+@group(0) @binding(4) var<uniform>            info: vec4<u32>;    // k, d, T*d, row stride of the grid
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * info.w; let k = info.x; let d = info.y;
+    if (idx >= info.z) { return; }
+    let ti = idx / d; let o = idx % d;
+    var total = 0.0;
+    for (var s = 0u; s < k; s = s + 1u) { total = total + selw[ti * 2u * k + s] * y[at[ti * k + s] * d + o]; }
+    out[idx] = total;
+}
+"#;
+
 const MOE_TOPK_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>       logits: array<f32>;
 @group(0) @binding(1) var<storage,read>       bias:   array<f32>;
@@ -4437,6 +4586,7 @@ impl Iq4XsWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Iq4XsWeights {
         assert_eq!(cols % 256, 0, "IQ4_XS cols must be a multiple of 256");
         assert_eq!(bytes.len(), rows * (cols / 256) * 136, "unexpected IQ4_XS byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 256);
         let mut codes: Vec<u32> = vec![0; nblk * 32];
         let mut aux: Vec<u32> = vec![0; nblk * 3];
@@ -4452,7 +4602,7 @@ impl Iq4XsWeights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Iq4XsWeights { ctx: ctx.clone(), codes: mk("iq4xs.codes", &codes), aux: mk("iq4xs.aux", &aux), rows, cols }
+        Iq4XsWeights { ctx: ctx.clone(), codes: mk("iq4xs.codes", &codes), aux: mk("iq4xs.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 256) * 136 }
 }
@@ -4467,7 +4617,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 256);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 23, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4518,6 +4668,7 @@ impl Iq4NlWeights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Iq4NlWeights {
         assert_eq!(cols % 32, 0, "IQ4_NL cols must be a multiple of 32");
         assert_eq!(bytes.len(), rows * (cols / 32) * 18, "unexpected IQ4_NL byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 32);
         let mut codes: Vec<u32> = vec![0; nblk * 4];
         let mut aux: Vec<u32> = vec![0; nblk];
@@ -4532,7 +4683,7 @@ impl Iq4NlWeights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Iq4NlWeights { ctx: ctx.clone(), codes: mk("iq4nl.codes", &codes), aux: mk("iq4nl.aux", &aux), rows, cols }
+        Iq4NlWeights { ctx: ctx.clone(), codes: mk("iq4nl.codes", &codes), aux: mk("iq4nl.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 32) * 18 }
 }
@@ -4547,7 +4698,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 32);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 20, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4706,6 +4857,7 @@ impl Nvfp4Weights {
     pub fn from_bytes(ctx: &Arc<Context>, bytes: &[u8], rows: usize, cols: usize) -> Nvfp4Weights {
         assert_eq!(cols % 64, 0, "NVFP4 cols must be a multiple of 64");
         assert_eq!(bytes.len(), rows * (cols / 64) * 36, "unexpected NVFP4 byte length");
+        let ((bytes, rows), all) = (crate::survey::first_row(bytes, rows), rows);
         let nblk = rows * (cols / 64);
         let mut codes: Vec<u32> = vec![0; nblk * 8];
         let mut aux: Vec<u32> = vec![0; nblk];
@@ -4721,7 +4873,7 @@ impl Nvfp4Weights {
             label: Some(label), contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        Nvfp4Weights { ctx: ctx.clone(), codes: mk("nvfp4.codes", &codes), aux: mk("nvfp4.aux", &aux), rows, cols }
+        Nvfp4Weights { ctx: ctx.clone(), codes: mk("nvfp4.codes", &codes), aux: mk("nvfp4.aux", &aux), rows: all, cols }
     }
     pub fn nbytes(&self) -> usize { self.rows * (self.cols / 64) * 36 }
     pub fn gpu_bytes(&self) -> usize { (self.codes.size() + self.aux.size()) as usize }
@@ -4784,7 +4936,7 @@ impl Tensor {
         let n = rows * w.rows;
         // Shares the Q6_K split-K template, so it needs the same lane split.
         let (lanes, opw) = splitk_lanes(inn / 32);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 39, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4822,7 +4974,7 @@ impl Tensor {
         let n = rows * w.rows;
         // `wide` applies here as it does to every k-quant: it needs no knowledge of the body.
         let (lanes, opw) = splitk_lanes_wide(inn / 64);
-        let (grid, rs, wgsl) = if q2_0_split_k(rows, w.rows, inn) {
+        let (grid, rs, wgsl) = if split_k(&self.ctx, 40, rows, w.rows, inn) {
             let nwg = n.div_ceil(opw as usize);
             let gw = nwg.min(32768);
             (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32, MATMUL_Q6_K_SPLITK_WGSL)
@@ -4849,7 +5001,167 @@ impl Tensor {
               &unibuf(&self.ctx, &[rows as u32, w.rows as u32, inn as u32, rs])], grid);
         Tensor::from_parts(&self.ctx, out, vec![rows, w.rows])
     }
+
+    /// Batched selected-expert gate|up with the **SiTU** activation fused, for an NVFP4 expert slab
+    /// (Inkling 2's routed FFN). `self` is `[T, in]`; `w` packs every expert's gate|up rows
+    /// expert-major (`rows = n_expert * 2 * eff`: an expert's `eff` gate rows, then its `eff` up
+    /// rows); `selw` is `[T, 2k]`, weights then expert ids (the `moe_topk` layout); `escale` is
+    /// `[n_expert]`, the per-expert factor on both products (`*.scale` in the file, 1.0 without one).
+    /// Returns `[T, k, eff]` with
+    /// `beta * tanh(g / beta) * sigmoid(g) * lin_beta * tanh(u / lin_beta)` (the last factor is `u`
+    /// itself when `lin_beta <= 0`), `g` and `u` being the scaled gate and up products.
+    ///
+    /// One sum per weight row in block order, for any `T`: a row's value does not depend on how many
+    /// rows are computed beside it.
+    ///
+    /// ⚠ The grid goes two-dimensional past 32768 workgroups (`T * k * eff > 2,097,152`), and a
+    /// thread's output index is `gid.x + gid.y * (threads per grid row)`: the stride is the row's
+    /// THREADS (`gw * 64`), not its workgroups. Passing `gw`, as the older `*_id` kernels in this file
+    /// do, makes the second row write over the first and leaves the outputs past `gw * 65` unwritten,
+    /// with no error; it only shows on a prompt of a few hundred tokens. The test
+    /// `slab_kernels_cover_a_two_dimensional_grid` holds this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nvfp4_situ_id(&self, w: &Nvfp4Weights, selw: &Tensor, k: usize, eff: usize, escale: &Tensor,
+                                beta: f32, lin_beta: f32) -> Tensor {
+        let x = self.contiguous();
+        let (t, inn) = (x.shape[0], x.shape[1]);
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(w.rows % (2 * eff), 0, "the slab must hold whole experts");
+        assert_eq!(escale.numel(), w.rows / (2 * eff), "one scale per expert");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let es = escale.contiguous();
+        let n = t * k * eff;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "f32").replace("__HELPERS__", NVFP4_HELPERS)
+            .replace("__ROWDOT__", &SITU_ROWDOT_NVFP4.replace("__BODY__", NVFP4_BODY));
+        crate::work(2 * n * inn);
+        run(&self.ctx, &src, "matmul_nvfp4_situ_id",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
+    }
+
+    /// [`Tensor::matmul_nvfp4_situ_id`] for a **Q5_K** gate|up slab (a mixed-precision file keeps
+    /// some layers' experts in k-quants). Same arguments, same result shape; the per-row sum is the
+    /// flat Q5_K kernel's, block by block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_q5_k_situ_id(&self, w: &Q5_KWeights, selw: &Tensor, k: usize, eff: usize, escale: &Tensor,
+                               beta: f32, lin_beta: f32) -> Tensor {
+        let x = self.contiguous();
+        let (t, inn) = (x.shape[0], x.shape[1]);
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(w.rows % (2 * eff), 0, "the slab must hold whole experts");
+        assert_eq!(escale.numel(), w.rows / (2 * eff), "one scale per expert");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let es = escale.contiguous();
+        let n = t * k * eff;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        let src = MOE_SITU_ID_WGSL.replace("__XTYPE__", "vec4<f32>").replace("__HELPERS__", Q4_K_HELPERS)
+            .replace("__ROWDOT__", &SITU_ROWDOT_Q5_K.replace("__INNER__", Q5_K_INNER));
+        crate::work(2 * n * inn);
+        run(&self.ctx, &src, "matmul_q5_k_situ_id",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(), es.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, eff as u32, inn as u32, (gw * 64) as u32, n as u32, beta.to_bits(), lin_beta.to_bits(), 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, k, eff])
+    }
+
+    /// Batched selected-expert down projection with the weighted sum fused, for an NVFP4 expert slab:
+    /// the companion of [`Tensor::matmul_nvfp4_situ_id`]. `self` is `[T, k, in]`; returns `[T, out_pe]`
+    /// with row t = sum over s of `selw[t][s] * down_{e_{t,s}}(x_{t,s})`, slots added in order. A
+    /// per-expert output scale belongs in the `selw` weights.
+    pub fn matmul_nvfp4_id_wsum(&self, w: &Nvfp4Weights, selw: &Tensor, out_pe: usize) -> Tensor {
+        let x = self.contiguous();
+        let (t, k, inn) = if x.shape.len() == 3 { (x.shape[0], x.shape[1], x.shape[2]) } else { (1, x.shape[0], x.shape[1]) };
+        assert!((1..=8).contains(&k), "k must be 1..=8");
+        assert_eq!(inn, w.cols, "inner dim mismatch: x[..,{inn}] vs W[..,{}]", w.cols);
+        assert_eq!(w.rows % out_pe, 0, "the slab must hold whole experts");
+        let sw = selw.contiguous();
+        assert_eq!(sw.numel(), t * 2 * k, "selw must be [T, 2k]");
+        let n = t * out_pe;
+        let out = empty(&self.ctx, n);
+        let wg = n.div_ceil(64); let gw = wg.min(32768);
+        let grid = (gw as u32, wg.div_ceil(gw) as u32, 1u32);
+        debug_assert_eq!(MATMUL_Q6_K_ID_WSUM_WGSL.matches("in_dim / 256u").count(), 1,
+            "NVFP4 rewrites the template's block stride and expects exactly one site");
+        let src = MATMUL_Q6_K_ID_WSUM_WGSL.replace("in_dim / 256u", "in_dim / 64u")
+            .replace("__HELPERS__", NVFP4_HELPERS).replace("__BODY__", NVFP4_BODY);
+        crate::work(n * k * inn);
+        run(&self.ctx, &src, "matmul_nvfp4_id_wsum",
+            &[x.buf.as_ref(), w.codes.as_ref(), w.aux.as_ref(), &out, sw.buf.as_ref(),
+              &unibuf(&self.ctx, &[k as u32, out_pe as u32, inn as u32, (gw * 64) as u32, n as u32, 0, 0, 0])], grid);
+        Tensor::from_parts(&self.ctx, out, vec![t, out_pe])
+    }
 }
+
+// Selected-expert gate|up + SiTU (Inkling 2), for any block format: `__ROWDOT__` supplies
+// `row_dot(row, r, in_dim)`, the product of weight row `row` of the slab with activation row `r`.
+const MOE_SITU_ID_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read>        x:      array<__XTYPE__>;
+@group(0) @binding(1) var<storage,read>        codes:  array<u32>;
+@group(0) @binding(2) var<storage,read>        aux:    array<u32>;
+@group(0) @binding(3) var<storage,read_write>  out:    array<f32>;
+@group(0) @binding(4) var<storage,read>        selw:   array<f32>; // [T, w | idx]
+@group(0) @binding(5) var<storage,read>        escale: array<f32>; // [n_expert]
+@group(0) @binding(6) var<uniform>             info:   array<vec4<u32>, 2>;  // k, eff, in, threads per grid row | tot, beta, lin_beta
+__HELPERS__
+__ROWDOT__
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * info[0].w; let k = info[0].x; let eff = info[0].y; let in_dim = info[0].z;
+    if (idx >= info[1].x) { return; }
+    let beta = bitcast<f32>(info[1].y); let lb = bitcast<f32>(info[1].z);
+    let ti = idx / (k * eff); let rem = idx % (k * eff);
+    let slot = rem / eff; let o = rem % eff;
+    let e = u32(selw[ti * 2u * k + k + slot]);
+    let base = e * (2u * eff);
+    let esc = escale[e];
+    let g = row_dot(base + o, ti, in_dim) * esc;
+    var u = row_dot(base + eff + o, ti, in_dim) * esc;
+    // tanh is 1.0 in f32 from 9.1 on, and its exp form overflows past ~44 on some fabrics: clamp.
+    let a = tanh(clamp(g * (1.0 / beta), -15.0, 15.0)) * beta * (1.0 / (1.0 + exp(-g)));
+    if (lb > 0.0) { u = tanh(clamp(u * (1.0 / lb), -15.0, 15.0)) * lb; }
+    out[idx] = a * u;
+}
+"#;
+
+// The block walk is NVFP4_BODY (reads `bi`, `r`, `blk`, `in_dim`; adds into `acc`).
+const SITU_ROWDOT_NVFP4: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+    let nblk = in_dim / 64u;
+    var acc = 0.0;
+    for (var blk: u32 = 0u; blk < nblk; blk = blk + 1u) {
+        let bi = row * nblk + blk;
+__BODY__
+    }
+    return acc;
+}
+"#;
+
+// The loops of MATMUL_Q5_K_FLAT_WGSL around Q5_K_INNER, for one weight row.
+const SITU_ROWDOT_Q5_K: &str = r#"
+fn row_dot(row: u32, r: u32, in_dim: u32) -> f32 {
+    let nblk = in_dim / 256u;
+    var acc = 0.0;
+    for (var blk: u32 = 0u; blk < nblk; blk = blk + 1u) {
+        let bi = row * nblk + blk; let ab = bi * 4u; let cb40 = bi * 40u;
+        let dd = unpack2x16float(aux[ab]); let d = dd.x; let dmin = dd.y;
+        let xbb = r * in_dim + blk * 256u;
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {
+__INNER__
+        }
+    }
+    return acc;
+}
+"#;
+
 
 const MATMUL_Q6_K_FLAT_WGSL: &str = r#"
 @group(0) @binding(0) var<storage,read>        x:      array<f32>;
@@ -5590,7 +5902,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-const QUANTIZE_WGSL: &str = r#"
+/// f32 to the bits of the nearest f16, ties to even, and two of them in a word. WGSL leaves the rounding of its own
+/// `pack2x16float` open, and AMD's cuts: the last bit of a scale was then another one there than everywhere else.
+macro_rules! f16_wgsl { () => { r#"
+fn f16_bits(x: f32) -> u32 {
+    let b = bitcast<u32>(x); let sign = (b >> 16u) & 0x8000u; let a = b & 0x7fffffffu;
+    if (a >= 0x7f800000u) { return sign | 0x7c00u | select(0u, 0x200u, a > 0x7f800000u); }
+    if (a >= 0x38800000u) { return sign | min(((a + 0xfffu + ((a >> 13u) & 1u)) >> 13u) - 0x1c000u, 0x7c00u); }
+    let e = a >> 23u;
+    if (e < 102u) { return sign; }
+    let m = (a & 0x7fffffu) | 0x800000u; let s = 126u - e;
+    let r = m >> s; let rem = m & ((1u << s) - 1u); let half = 1u << (s - 1u);
+    return sign | (r + select(0u, 1u, rem > half || (rem == half && (r & 1u) == 1u)));
+}
+fn pack_f16(v: vec2<f32>) -> u32 { return f16_bits(v.x) | (f16_bits(v.y) << 16u); }
+"# } }
+pub(crate) use f16_wgsl;
+
+const QUANTIZE_WGSL: &str = concat!(f16_wgsl!(), r#"
 @group(0) @binding(0) var<storage,read>        inp: array<f32>;
 @group(0) @binding(1) var<storage,read_write>  out: array<u32>; // packed 2x16
 @group(0) @binding(2) var<storage,read>        info: array<u32>; // n, kind, row_stride
@@ -5610,12 +5939,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var x1 = 0.0;
     if (i1 < n) { x1 = inp[i1]; }
     if (kind == 0u) {
-        out[w] = pack2x16float(vec2<f32>(x0, x1));
+        out[w] = pack_f16(vec2<f32>(x0, x1));
     } else {
         out[w] = bf16_rne(x0) | (bf16_rne(x1) << 16u);
     }
 }
-"#;
+"#);
 
 /// **Every format the loader can READ must be explicitly classified as packed or deliberately dense.**
 ///
@@ -5653,6 +5982,8 @@ mod format_reachability {
         (43, "STQ1_0"),
         (16, "IQ2_XXS"),
         (18, "IQ3_XXS"),
+        (17, "IQ2_XS"), (19, "IQ1_S"), (21, "IQ3_S"), (22, "IQ2_S"), (29, "IQ1_M"),   // raw-block kernels, iq_raw.rs
+        (40, "NVFP4"),
     ];
 
     /// Types the loader decodes to f32 and runs dense, each with the reason. Must NOT be in
@@ -5797,6 +6128,80 @@ mod format_reachability {
         }
         assert_eq!(checked, PACKED.len(), "not every packed format was exercised");
         eprintln!("real-path check: {checked} packed formats built a non-Dense shard on a live GPU");
+    }
+}
+
+/// **An expert kernel must give the same rows whether a prompt goes in whole or in pieces.**
+///
+/// These kernels lay their outputs on a 2-D grid of 64-wide workgroups, 32,768 to a row, and turn
+/// `gid` back into an index with the row's width in INVOCATIONS. They were handed its width in
+/// WORKGROUPS, 64 times too small, so the grid's second row began 32,768 outputs in instead of
+/// 2,097,152: it did most of the first row over again, and every output past 2,129,920 was never
+/// written and read as zero. Nothing failed. At 8 experts of width 512 that is every prompt row from
+/// the 521st on. Other tests of these kernels are one grid row high, where the width is never used; a
+/// size between the two numbers above does not show the fault either (the first form of this test had
+/// 520 rows and passed with the fault in place).
+#[cfg(test)]
+mod expert_grid_tests {
+    use super::*;
+
+    /// Blocks of `size` bytes with pseudo-random contents and a sane f16 scale at each of `halves`.
+    fn blocks(n: usize, size: usize, halves: &[usize], seed: u32) -> Vec<u8> {
+        let mut s = seed;
+        let mut raw: Vec<u8> = (0..n * size).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 16) as u8 }).collect();
+        for b in raw.chunks_exact_mut(size) { for &h in halves { b[h..h + 2].copy_from_slice(&0x1c00u16.to_le_bytes()); } }
+        raw
+    }
+
+    fn check(name: &str, t: usize, x: &Tensor, selw: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Tensor) {
+        let host = |x: &Tensor| pollster::block_on(x.contiguous().to_vec());
+        let part = |x: &Tensor, a: usize, n: usize| x.narrow(0, a, n).contiguous();
+        let whole = host(&f(x, selw));
+        assert!(whole.len() > 32768 * 65, "{name}: {} outputs are too few to show the fault", whole.len());
+        let cut = t / 2;
+        let mut pieces = host(&f(&part(x, 0, cut), &part(selw, 0, cut)));
+        pieces.extend(host(&f(&part(x, cut, t - cut), &part(selw, cut, t - cut))));
+        assert!(pieces.iter().all(|v| v.is_finite()) && pieces[pieces.len() - 64..].iter().any(|&v| v != 0.0), "{name}: nothing to compare");
+        let bad = whole.iter().zip(&pieces).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(bad, 0, "{name}: {bad} of {} outputs differ between the whole prompt and its two halves", whole.len());
+    }
+
+    #[test]
+    fn a_long_prompt_gives_the_rows_its_halves_give() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else { eprintln!("SKIPPED expert_grid: no GPU"); return };
+        let ctx = Arc::new(ctx);
+        let (n_exp, inn) = (9usize, 256usize);
+        let input = |shape: &[usize]| {
+            let n = shape.iter().product::<usize>();
+            Tensor::from_vec(&ctx, &(0..n).map(|i| ((i * 37 % 1009) as f32 - 504.0) / 700.0).collect::<Vec<f32>>(), shape)
+        };
+        let chosen = |t: usize, k: usize| {
+            let v: Vec<f32> = (0..t).flat_map(|r| (0..k).map(move |s| 0.1 + 0.05 * ((r + s) % 7) as f32)
+                .chain((0..k).map(move |s| ((r * 5 + s) % n_exp) as f32))).collect();
+            Tensor::from_vec(&ctx, &v, &[t, 2 * k])
+        };
+
+        // gate|up: [T, in] -> [T, k, eff]
+        let (t, k, eff) = (600usize, 8usize, 512usize);
+        let (x, sw, rows) = (input(&[t, inn]), chosen(t, k), n_exp * 2 * eff);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 1), rows, inn);
+        check("q4_k_swiglu_id", t, &x, &sw, |x, s| x.matmul_q4_k_swiglu_id(&w, s, k, eff));
+        let w = Q8_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 34, &[0], 2), rows, inn);
+        check("q8_0_swiglu_id", t, &x, &sw, |x, s| x.matmul_q8_0_swiglu_id(&w, s, k, eff));
+        let w = Q5_0Weights::from_bytes(&ctx, &blocks(n_exp * eff * inn / 32, 22, &[0], 3), n_exp * eff, inn);
+        check("q5_0_relu2_id", t, &x, &sw, |x, s| x.matmul_q5_0_relu2_id(&w, s, k, eff));
+
+        // down with the weighted sum: [T, k, in] -> [T, out]
+        let (t, k, out) = (1200usize, 2usize, 2048usize);
+        let (x, sw, rows) = (input(&[t, k, inn]), chosen(t, k), n_exp * out);
+        let w = Q4_KWeights::from_bytes(&ctx, &blocks(rows, 144, &[0, 2], 4), rows, inn);
+        check("q4_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q4_k_id_wsum(&w, s, out));
+        let w = Q6_KWeights::from_bytes(&ctx, &blocks(rows, 210, &[208], 5), rows, inn);
+        check("q6_k_id_wsum", t, &x, &sw, |x, s| x.matmul_q6_k_id_wsum(&w, s, out));
+        let w = Q8_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 34, &[0], 6), rows, inn);
+        check("q8_0_id_wsum", t, &x, &sw, |x, s| x.matmul_q8_0_id_wsum(&w, s, out));
+        let w = Q5_0Weights::from_bytes(&ctx, &blocks(rows * inn / 32, 22, &[0], 7), rows, inn);
+        check("q5_0_id_wsum", t, &x, &sw, |x, s| x.matmul_q5_0_id_wsum(&w, s, out));
     }
 }
 
@@ -6015,6 +6420,206 @@ mod mxfp4_kernel_tests {
         assert!(scale > 1e-3, "reference is ~zero across the grid; this would pass on anything");
         eprintln!("NVFP4 vs ggml C over 256x16x2: max |Δ| = {worst:.3e} on magnitudes up to {scale:.3e}");
         assert!(worst <= 1e-4 * scale, "NVFP4 kernel diverges from ggml by {worst:.3e}");
+    }
+
+    /// The NVFP4 expert-slab kernels against the dense NVFP4 kernel on the selected experts' rows.
+    /// Each token picks different experts in a different order, the per-expert scales all differ, and
+    /// the same rows are run for T = 1 and T = 3: a wrong slab offset, slot order, scale or activation
+    /// moves the result far past the bound, and a value that depended on T would show too.
+    #[test]
+    fn nvfp4_slab_kernels_match_the_dense_kernel_on_the_selected_experts() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED nvfp4_slab_kernels_match_the_dense_kernel_on_the_selected_experts: no GPU. \
+                       NOTHING about the kernels was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k, t) = (5usize, 64usize, 128usize, 3usize, 3usize);
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        // Scale bytes kept in a band of ordinary magnitudes (exp 5..8), codes over all 16 values.
+        let mut blocks = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; rows * (cols / 64) * 36];
+            for b in raw.chunks_mut(36) {
+                for v in b.iter_mut().take(4) { *v = (((5 + rnd() % 4) << 3) | (rnd() % 8)) as u8; }
+                for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+            }
+            raw
+        };
+        let gu_raw = blocks(ne * 2 * eff, d);
+        let dn_raw = blocks(ne * d, eff);
+        let gu = Nvfp4Weights::from_bytes(&ctx, &gu_raw, ne * 2 * eff, d);
+        let dn = Nvfp4Weights::from_bytes(&ctx, &dn_raw, ne * d, eff);
+        let gsc: Vec<f32> = (0..ne).map(|e| 0.02 + 0.01 * e as f32).collect();
+        let dsc: Vec<f32> = (0..ne).map(|e| 0.05 - 0.006 * e as f32).collect();
+        let (beta, lb) = (4.0f32, 25.0f32);
+        let xv: Vec<f32> = (0..t * d).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        let picks: [[usize; 3]; 3] = [[4, 0, 2], [1, 3, 4], [2, 2, 0]];
+        let wts: [[f32; 3]; 3] = [[0.5, 0.3, 0.2], [1.5, 0.25, 0.125], [0.7, 0.2, 0.1]];
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        // The oracle: the dense kernel over the WHOLE slab, then rows picked on the host.
+        let dense_gu = pollster::block_on(Tensor::from_vec(&ctx, &xv, &[t, d]).matmul_nvfp4(&gu).to_vec());
+        let mut want = vec![0f32; t * d];
+        let mut want_act = vec![0f32; t * k * eff];
+        for ti in 0..t {
+            for s in 0..k {
+                let e = picks[ti][s];
+                let act: Vec<f32> = (0..eff).map(|o| {
+                    let g = dense_gu[ti * ne * 2 * eff + e * 2 * eff + o] * gsc[e];
+                    let u = dense_gu[ti * ne * 2 * eff + e * 2 * eff + eff + o] * gsc[e];
+                    (g / beta).tanh() * beta * sig(g) * ((u / lb).tanh() * lb)
+                }).collect();
+                want_act[(ti * k + s) * eff..(ti * k + s + 1) * eff].copy_from_slice(&act);
+                let y = pollster::block_on(Tensor::from_vec(&ctx, &act, &[1, eff]).matmul_nvfp4(&dn).to_vec());
+                for o in 0..d { want[ti * d + o] += wts[ti][s] * dsc[e] * y[e * d + o]; }
+            }
+        }
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-2, "the oracle is ~zero ({scale:e}); this would pass on anything");
+        let run = |rows: std::ops::Range<usize>| -> (Vec<f32>, Vec<f32>) {
+            let n = rows.len();
+            let mut selw = Vec::new();
+            for ti in rows.clone() {
+                for s in 0..k { selw.push(wts[ti][s] * dsc[picks[ti][s]]); }
+                for s in 0..k { selw.push(picks[ti][s] as f32); }
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let x = Tensor::from_vec(&ctx, &xv[rows.start * d..rows.end * d], &[n, d]);
+            let es = Tensor::from_vec(&ctx, &gsc, &[ne]);
+            let act = x.matmul_nvfp4_situ_id(&gu, &sw, k, eff, &es, beta, lb);
+            let out = act.matmul_nvfp4_id_wsum(&dn, &sw, d);
+            (pollster::block_on(act.to_vec()), pollster::block_on(out.to_vec()))
+        };
+        let (act_all, out_all) = run(0..t);
+        let worst_act = act_all.iter().zip(&want_act).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = out_all.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("NVFP4 slab vs dense: activations max |d| {worst_act:.3e}, output max |d| {worst:.3e} on magnitudes up to {scale:.3e}");
+        assert!(worst <= 1e-4 * scale, "NVFP4 slab output is {worst:.3e} from the dense kernel");
+        for ti in 0..t {
+            let (_, one) = run(ti..ti + 1);
+            assert!(one.iter().zip(&out_all[ti * d..(ti + 1) * d]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "row {ti} computed alone differs from the same row in a batch of {t}");
+        }
+    }
+
+    /// More than 32768 workgroups of outputs, so the dispatch grid has a second row. Row `i` of the
+    /// input repeats row `i % 3` and picks the same experts, so its output must be bit for bit the
+    /// output of that row in a three-row run. A grid stride in workgroups instead of threads left the
+    /// rows past the first grid row unwritten here.
+    #[test]
+    fn slab_kernels_cover_a_two_dimensional_grid() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED slab_kernels_cover_a_two_dimensional_grid: no GPU. NOTHING was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k) = (3usize, 64usize, 64usize, 8usize);
+        let t = 32768 * 64 / (k * eff) + 300;   // 4396 rows: 2,250,752 gate|up outputs
+        let mut seed = 0x1234_5677u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        let mut blocks = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; rows * (cols / 64) * 36];
+            for b in raw.chunks_mut(36) {
+                for v in b.iter_mut().take(4) { *v = (((4 + rnd() % 3) << 3) | (rnd() % 8)) as u8; }
+                for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+            }
+            raw
+        };
+        let gu = Nvfp4Weights::from_bytes(&ctx, &blocks(ne * 2 * eff, d), ne * 2 * eff, d);
+        // The down slab has 4096 outputs per expert so that ITS grid is two-dimensional as well.
+        let dout = 4096usize;
+        let dn = Nvfp4Weights::from_bytes(&ctx, &blocks(ne * dout, eff), ne * dout, eff);
+        let es = Tensor::from_vec(&ctx, &[0.03, 0.05, 0.04], &[ne]);
+        let base: Vec<f32> = (0..3 * d).map(|i| ((i * 29 % 97) as f32 - 48.0) * 0.02).collect();
+        let pick = |i: usize, s: usize| (i % 3 + s) % ne;
+        let run = |n: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut xv = Vec::with_capacity(n * d);
+            let mut selw = Vec::with_capacity(n * 2 * k);
+            for i in 0..n {
+                xv.extend_from_slice(&base[(i % 3) * d..(i % 3 + 1) * d]);
+                selw.extend((0..k).map(|s| 0.1 + 0.05 * s as f32));
+                selw.extend((0..k).map(|s| pick(i, s) as f32));
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let act = Tensor::from_vec(&ctx, &xv, &[n, d]).matmul_nvfp4_situ_id(&gu, &sw, k, eff, &es, 4.0, 25.0);
+            let out = act.matmul_nvfp4_id_wsum(&dn, &sw, dout);
+            (pollster::block_on(act.to_vec()), pollster::block_on(out.to_vec()))
+        };
+        let (act3, out3) = run(3);
+        assert!(out3.iter().fold(0f32, |m, v| m.max(v.abs())) > 1e-2, "the three-row run is ~zero; this would pass on anything");
+        let (act, out) = run(t);
+        assert!(t * k * eff > 32768 * 64 && t * dout > 32768 * 64, "the grids must have a second row");
+        for i in 0..t {
+            let a = &act[i * k * eff..(i + 1) * k * eff];
+            assert!(a.iter().zip(&act3[(i % 3) * k * eff..(i % 3 + 1) * k * eff]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "gate|up row {i} of {t} differs from the same row computed in a three-row run");
+            let o = &out[i * dout..(i + 1) * dout];
+            assert!(o.iter().zip(&out3[(i % 3) * dout..(i % 3 + 1) * dout]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "down row {i} of {t} differs from the same row computed in a three-row run");
+        }
+    }
+
+    /// The Q5_K SiTU slab kernel against the dense Q5_K kernel on the selected experts' rows, with the
+    /// same guards as the NVFP4 one: every token picks different experts, the scales differ, and a
+    /// row computed alone must equal that row in the batch.
+    #[test]
+    fn q5_k_situ_slab_kernel_matches_the_dense_kernel_on_the_selected_experts() {
+        let Ok(ctx) = pollster::block_on(ferric_core::Context::new()) else {
+            eprintln!("SKIPPED q5_k_situ_slab_kernel_matches_the_dense_kernel_on_the_selected_experts: no GPU. \
+                       NOTHING about the kernel was checked.");
+            return;
+        };
+        let ctx = Arc::new(ctx);
+        let (ne, eff, d, k, t) = (4usize, 48usize, 512usize, 3usize, 3usize);
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        // Q5_K block: d (f16), dmin (f16), 12 scale bytes, 32 bytes qh, 128 bytes qs.
+        let mut raw = vec![0u8; ne * 2 * eff * (d / 256) * 176];
+        for b in raw.chunks_mut(176) {
+            b[..2].copy_from_slice(&half::f16::from_f32(1e-4 + (rnd() % 100) as f32 * 1e-6).to_le_bytes());
+            b[2..4].copy_from_slice(&half::f16::from_f32(5e-5 + (rnd() % 100) as f32 * 1e-6).to_le_bytes());
+            for v in b.iter_mut().skip(4) { *v = (rnd() & 0xff) as u8; }
+        }
+        let gu = Q5_KWeights::from_bytes(&ctx, &raw, ne * 2 * eff, d);
+        let gsc: Vec<f32> = (0..ne).map(|e| 0.6 + 0.3 * e as f32).collect();
+        let (beta, lb) = (4.0f32, 25.0f32);
+        let xv: Vec<f32> = (0..t * d).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        let picks: [[usize; 3]; 3] = [[3, 0, 2], [1, 3, 0], [2, 2, 1]];
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let dense = pollster::block_on(Tensor::from_vec(&ctx, &xv, &[t, d]).matmul_q5_k(&gu).to_vec());
+        let mut want = vec![0f32; t * k * eff];
+        for (ti, row) in picks.iter().enumerate() {
+            for (s, &e) in row.iter().enumerate() {
+                for o in 0..eff {
+                    let g = dense[ti * ne * 2 * eff + e * 2 * eff + o] * gsc[e];
+                    let u = dense[ti * ne * 2 * eff + e * 2 * eff + eff + o] * gsc[e];
+                    want[(ti * k + s) * eff + o] = (g / beta).tanh() * beta * sig(g) * ((u / lb).tanh() * lb);
+                }
+            }
+        }
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-2, "the oracle is ~zero ({scale:e}); this would pass on anything");
+        let run = |rows: std::ops::Range<usize>| -> Vec<f32> {
+            let n = rows.len();
+            let mut selw = Vec::new();
+            for row in &picks[rows.clone()] {
+                selw.extend([1.0f32; 3]);
+                selw.extend(row.iter().map(|&e| e as f32));
+            }
+            let sw = Tensor::from_vec(&ctx, &selw, &[n, 2 * k]);
+            let x = Tensor::from_vec(&ctx, &xv[rows.start * d..rows.end * d], &[n, d]);
+            let es = Tensor::from_vec(&ctx, &gsc, &[ne]);
+            pollster::block_on(x.matmul_q5_k_situ_id(&gu, &sw, k, eff, &es, beta, lb).to_vec())
+        };
+        let all = run(0..t);
+        let worst = all.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("Q5_K SiTU slab vs dense: max |d| {worst:.3e} on magnitudes up to {scale:.3e}");
+        assert!(worst <= 1e-4 * scale, "Q5_K SiTU slab is {worst:.3e} from the dense kernel");
+        for ti in 0..t {
+            let one = run(ti..ti + 1);
+            assert!(one.iter().zip(&all[ti * k * eff..(ti + 1) * k * eff]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "row {ti} computed alone differs from the same row in a batch of {t}");
+        }
     }
 
     /// Every one of the 256 E8M0 scale bytes x 16 E2M1 codes x both nibble halves — 8192 blocks, one
@@ -6994,6 +7599,23 @@ mod shader_valid {
         check("stq1_0 vec4+table", MATMUL_STQ1_0_V4T_WGSL);
         check("iq2_xxs", &matmul_iq2_xxs_wgsl());
         check("iq3_xxs", &matmul_iq3_xxs_wgsl());
+        check("moe_wsum", MOE_WSUM_WGSL);
+    }
+
+    /// The file-backed kernels are derived text, so they are checked as text too: every format, one
+    /// span and two, in both shells and at both row shapes.
+    #[test]
+    fn every_file_kernel_validates_without_a_gpu() {
+        for ty in [1u32, 30, 8, 12, 13, 14, 23, 42, 2042] {
+            if q_file_block(ty).is_none() { continue; }
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    let (_, _, src, label) = q_file_plan_text(false, split, ty, rows, 1024, 2048);
+                    check(label, &src);
+                    if let Some((_, _, src, label)) = q_file_pair_text(false, split, ty, rows, 1024, 2048) { check(label, &src); }
+                }
+            }
+        }
     }
 }
 
@@ -7024,5 +7646,420 @@ impl Tensor {
     }
     pub(crate) fn native_qmm_q6_k(&self, w: &Q6_KWeights) -> Option<Tensor> {
         crate::native_qgemm::qmm_unchecked(self, &w.codes, &w.aux, w.rows, w.cols, crate::native_qgemm::QFmt::Q6K, false)
+    }
+}
+
+/// Blocks per row unit and bytes per block of a format that has a **file-backed** kernel
+/// (`crate::filew::QFile`), or `None` for a format that still takes the copying path.
+pub(crate) fn q_file_block(ggml_type: u32) -> Option<(usize, usize)> {
+    match ggml_type {
+        // F16 / BF16: the file's little-endian pairs ARE the words the 16-bit kernel reads.
+        1 | 30 if std::env::var("FERRIC_HALF_DENSE").is_err() => Some((4, 8)),
+        8 => Some((32, 34)),    // Q8_0
+        12 => Some((256, 144)), // Q4_K
+        13 => Some((256, 176)), // Q5_K
+        14 => Some((256, 210)), // Q6_K
+        23 => Some((256, 136)), // IQ4_XS
+        42 => Some((128, 34)),  // Q2_0 (ternary), one scale per 128
+        2042 => Some((128, 36)), // mainline Q2_0: two 18-byte blocks of 64, each with its own scale
+        _ => None,
+    }
+}
+
+/// Byte readers for a kernel that indexes the file's own bytes through the `codes` binding.
+/// `fb`: one byte. `fu16`: a 16-bit value at an EVEN byte offset (never straddles a word).
+/// `fuw`: a 32-bit word at any byte offset; a block of 34 or 210 bytes puts every other block two
+/// bytes off the word grid, so the word is assembled from its two halves.
+const FILE_BYTES: &str = r#"
+fn fb(p: u32) -> u32 { return (codes[p >> 2u] >> (8u * (p & 3u))) & 0xffu; }
+fn fu16(p: u32) -> u32 { return (codes[p >> 2u] >> (8u * (p & 3u))) & 0xffffu; }
+fn fuw(p: u32) -> u32 {
+    let i = p >> 2u; let sh = 8u * (p & 3u);
+    if (sh == 0u) { return codes[i]; }
+    return (codes[i] >> sh) | (codes[i + 1u] << (32u - sh));
+}
+"#;
+const Q6_K_FILE_HELPERS: &str = r#"
+fn qlb(cb: u32, i: u32) -> u32 { return fb(cb + i); }
+fn qhb(cb: u32, i: u32) -> u32 { return fb(cb + 128u + i); }
+// Scales and `d` are read through `aux` (the same file buffer, bound at both weight slots): a
+// binding the kernel never reads is dropped from the derived layout, and the bind group would no
+// longer match it.
+fn ab8(p: u32) -> u32 { return (aux[p >> 2u] >> (8u * (p & 3u))) & 0xffu; }
+fn scb(ab: u32, i: u32) -> f32 { let b = ab8(ab + 192u + i); return f32(i32(b << 24u) >> 24u); }
+"#;
+
+/// Workgroup grid, row stride of that grid, kernel text, label.
+type FilePlan = ((u32, u32, u32), u32, String, &'static str);
+
+/// Kernel plan for a **file-backed** weight: the same shell choice, lane layout and arithmetic as the
+/// format's portable `matmul_q*`, with the weight indices pointed into the file's own block at an
+/// offset carried in `info[1].x` (words for Q4_K, Q5_K and IQ4_XS, whose blocks are whole words; bytes
+/// for Q6_K and Q8_0, whose blocks are not).
+///
+/// Derived from the existing kernel text by replacement, and every replacement is asserted to have
+/// happened: a kernel edit that renames an index must fail here, not silently read the wrong words.
+/// Sums are formed in the same order as the copying kernel, so results are bit-identical to it.
+///
+/// `split`: the shell to run, `None` for the one the packed multiply would pick at this shape.
+pub(crate) fn q_file_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize, base: u32)
+    -> FilePlan {
+    let split = split.unwrap_or_else(|| split_k(ctx, ggml_type, rows, w_rows, inn));
+    let (grid, rs, src, label) = q_file_plan_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn);
+    // Measurement arms for the cost of the file layout (`FERRIC_FILE_VARIANT`, read per call so one
+    // process can time them in turn). Same arithmetic in every arm.
+    //   hoist  read the offset once at the top of the kernel instead of once per block
+    //   const  write the offset into the kernel text (one pipeline per distinct offset)
+    let src = match std::env::var("FERRIC_FILE_VARIANT").as_deref() {
+        Ok("hoist") => {
+            if src.contains("let in_dim = info[0].z;") {
+                src.replace("info[1].x", "fbase").replace("let in_dim = info[0].z;", "let in_dim = info[0].z; let fbase = info[1].x;")
+            } else { src }
+        }
+        Ok("const") => src.replace("info[1].x", &format!("{base}u")),
+        _ => src,
+    };
+    (grid, rs, src, label)
+}
+
+/// [`q_file_plan`] with the two choices it reads from the device and the environment passed in, so
+/// the derivation can be checked with no device at all.
+fn q_file_plan_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> FilePlan {
+    let n = rows * w_rows;
+    let swap = |s: String, from: &str, to: &str| -> String {
+        assert!(s.contains(from), "file-backed kernel (ggml type {ggml_type}): `{from}` is no longer in the kernel text");
+        s.replace(from, to)
+    };
+    let two = |s: String| -> String {
+        let s = swap(s, "info:   vec4<u32>;", "info:   array<vec4<u32>, 2>;");
+        swap(s, "info.", "info[0].")
+    };
+    let flat_grid = || { let wg = n.div_ceil(64); let gw = wg.min(32768); (((gw as u32), wg.div_ceil(gw) as u32, 1u32), (gw * 64) as u32) };
+    let packed_grid = |opw: u32| { let nwg = n.div_ceil(opw as usize); let gw = nwg.min(32768); (((gw as u32), nwg.div_ceil(gw) as u32, 1u32), gw as u32) };
+    let (grid, rs, src, label) = match ggml_type {
+        12 => {
+            let (lanes, opw) = splitk_lanes_wide(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q4_K_SPLITK_WGSL, "matmul_q4_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q4_K_FLAT_WGSL, "matmul_q4_k_flat_file") };
+            let src = two(wgsl.to_string());
+            let src = swap(src, "let ab = bi * 4u; let cb8 = bi * 32u;", "let ab = info[1].x + bi * 36u; let cb8 = ab + 4u;");
+            let src = src.replace("__HELPERS__", Q4_K_HELPERS).replace("__INNER__", Q4_K_INNER)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        13 => {
+            let (lanes, subl, opw) = splitk_lanes_sub(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q5_K_SPLITK_WGSL, "matmul_q5_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q5_K_FLAT_WGSL, "matmul_q5_k_flat_file") };
+            let src = two(wgsl.to_string());
+            // File order inside a Q5_K block: 4 words of header, 8 of high bits, 32 of codes.
+            let src = swap(src, "let ab = bi * 4u; let cb40 = bi * 40u;", "let ab = info[1].x + bi * 44u; let cb40 = ab + 12u; let qh5 = ab + 4u;");
+            let inner = swap(Q5_K_INNER.to_string(), "codes[cb40 + 32u + w]", "codes[qh5 + w]");
+            let src = src.replace("__HELPERS__", Q4_K_HELPERS).replace("__INNER__", &inner)
+                .replace("__LS__", &(lanes * subl).to_string())
+                .replace("__LH__", &(lanes * subl / 2).to_string())
+                .replace("__L__", &lanes.to_string())
+                .replace("__S__", &subl.to_string())
+                .replace("__OPW__", &opw.to_string());
+            (grid, rs, src, label)
+        }
+        14 => {
+            let (lanes, opw) = splitk_lanes_wide(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q6_K_SPLITK_WGSL, "matmul_q6_k_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q6_K_FLAT_WGSL, "matmul_q6_k_flat_file") };
+            let src = two(wgsl.to_string());
+            let body = swap(Q6_K_BODY.to_string(), "let cb = bi * 48u; let ab = bi * 5u;", "let cb = info[1].x + bi * 210u; let ab = cb;");
+            let body = swap(body, "let d = unpack2x16float(aux[ab]).x;", "let d = unpack2x16float((aux[(ab + 208u) >> 2u] >> (8u * ((ab + 208u) & 3u))) & 0xffffu).x;");
+            let helpers = format!("{FILE_BYTES}{Q6_K_FILE_HELPERS}");
+            let src = src.replace("__HELPERS__", &helpers).replace("__BODY__", &body)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        23 => {
+            // The packed IQ4_XS multiply runs the Q6_K shells with `splitk_lanes`, not the `wide` choice.
+            let (lanes, opw) = splitk_lanes(inn / 256);
+            let ((grid, rs), wgsl, label) = if split { (packed_grid(opw), MATMUL_Q6_K_SPLITK_WGSL, "matmul_iq4_xs_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q6_K_FLAT_WGSL, "matmul_iq4_xs_flat_file") };
+            let src = two(wgsl.to_string());
+            // An IQ4_XS block in the file: 34 whole words. Word 0 is the f16 scale and, above it, the
+            // 16-bit `scales_h`; word 1 is `scales_l`; then 32 words of codes.
+            let body = swap(IQ4_XS_BODY.to_string(), "let cb = bi * 32u; let ab = bi * 3u;", "let ab = info[1].x + bi * 34u; let cb = ab + 2u;");
+            let body = swap(body, "let scales_h = aux[ab + 1u];", "let scales_h = aux[ab] >> 16u;");
+            let body = swap(body, "let scales_l = aux[ab + 2u];", "let scales_l = aux[ab + 1u];");
+            // Of the packed helpers only the codebook is used; `qsb` belongs to IQ4_NL.
+            let src = src.replace("__HELPERS__", IQ4_XS_HELPERS).replace("__BODY__", &body)
+                .replace("__L__", &lanes.to_string()).replace("__OPW__", &opw.to_string())
+                .replace("__LH__", &(lanes / 2).to_string());
+            (grid, rs, src, label)
+        }
+        8 => {
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q8_0_SPLITK_WGSL, "matmul_q8_0_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q8_0_FLAT_WGSL, "matmul_q8_0_flat_file") };
+            let src = two(wgsl.to_string());
+            // A Q8_0 block in the file: the f16 scale, then 32 int8 values. 34 bytes.
+            let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 34u;");
+            let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", "let d = unpack2x16float((scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu).x;");
+            let src = swap(src, "let word = codes[o * nwords + w];", "let word = fuw(bp + 2u + (w & 7u) * 4u);");
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
+        42 => {
+            // A Q2_0 block in the file: the f16 scale, then 32 bytes holding 128 two-bit codes.
+            // The row-major shells only: the output-major (`trans`) layout is a repack by definition.
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q2_0_SPLITK_WGSL, "matmul_q2_0_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q2_0_FLAT_WGSL, "matmul_q2_0_flat_file") };
+            // The two shells declare `info` with different spacing before the comment.
+            let src = wgsl.replace("info:   vec4<u32>;  //", "info:   vec4<u32>; //").replace("info:   vec4<u32>;   //", "info:   vec4<u32>; //");
+            let src = two(src);
+            let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 34u;");
+            let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", "let d = unpack2x16float((scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu).x;");
+            let src = if split { swap(src, "let word = codes[wbase + w];", "let word = fuw(bp + 2u + (w & 7u) * 4u);") }
+                      else { swap(src, "let word = codes[cbase + w];", "let word = fuw(bp + 2u + w * 4u);") };
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
+        1 | 30 => {
+            // 16-bit weights: the packed kernel already reads the file's own words, so the only
+            // change is where a row starts. FOUR bindings (x, w, out, info), not five.
+            let unpack = if ggml_type == 30 { "return vec2<f32>(bitcast<f32>(word << 16u), bitcast<f32>(word & 0xffff0000u));" }
+                         else { "return unpack2x16float(word);" };
+            let bf = ggml_type == 30;
+            let ((grid, rs), wgsl, label) = if half_tiled(rows) {
+                let threads = w_rows * rows.div_ceil(8);
+                let wg = threads.div_ceil(64); let gw = wg.min(32768);
+                ((((gw as u32), wg.div_ceil(gw) as u32, 1u32), (gw * 64) as u32), MATMUL_HALF_TILED_WGSL,
+                 if bf { "matmul_half_rt8_bf16_file" } else { "matmul_half_rt8_f16_file" })
+            } else if split {
+                let gw = n.min(32768);
+                ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_HALF_SPLITK_WGSL,
+                 if bf { "matmul_half_splitk_bf16_file" } else { "matmul_half_splitk_f16_file" })
+            } else {
+                (flat_grid(), MATMUL_HALF_FLAT_WGSL, if bf { "matmul_half_flat_bf16_file" } else { "matmul_half_flat_f16_file" })
+            };
+            let src = wgsl.replace("info: vec4<u32>;", "info:   vec4<u32>;");
+            let src = two(src);
+            let src = if half_tiled(rows) { swap(src, "let wrow = o * (k / 2u);", "let wrow = info[1].x + o * (k / 2u);") }
+                      else { swap(src, "let wrow = o * (in_dim / 2u);", "let wrow = info[1].x + o * (in_dim / 2u);") };
+            (grid, rs, src.replace("UNPACK", unpack), label)
+        }
+        2042 => {
+            // Mainline Q2_0 as the file stores it: per 128 inputs, two 18-byte blocks of 64 (f16 scale,
+            // then 16 bytes of codes). The packed path carries these at group 128 by a transcode that
+            // is refused unless the two halves can share ONE scale; this kernel reads both scales, so
+            // it is the general per-64 kernel that path lacks, and where the packed path exists the
+            // sums are formed in its order, so the result is the same bits:
+            //   split-K scales each code word by its own half's scale (the shared scale, or a half
+            //     whose every code is zero, which contributes ±0 under any scale);
+            //   flat keeps the packed running sum over all eight words when the two scales are equal,
+            //     and scales the halves separately when they differ.
+            let ((grid, rs), wgsl, label) = if split { let gw = n.min(32768); ((((gw as u32), n.div_ceil(gw) as u32, 1u32), gw as u32), MATMUL_Q2_0_SPLITK_WGSL, "matmul_q2_0_g64_splitk_file") }
+                                            else { (flat_grid(), MATMUL_Q2_0_FLAT_WGSL, "matmul_q2_0_g64_flat_file") };
+            let src = wgsl.replace("info:   vec4<u32>;  //", "info:   vec4<u32>; //").replace("info:   vec4<u32>;   //", "info:   vec4<u32>; //");
+            let src = two(src);
+            let f16at = |p: &str| format!("unpack2x16float((scales[({p}) >> 2u] >> (8u * (({p}) & 3u))) & 0xffffu).x");
+            let src = if split {
+                let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let hb = info[1].x + bi * 36u + 18u * ((w & 7u) >> 2u);");
+                let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);", &format!("let d = {};", f16at("hb")));
+                swap(src, "let word = codes[wbase + w];", "let word = fuw(hb + 2u + (w & 3u) * 4u);")
+            } else {
+                let src = swap(src, "let sw = unpack2x16float(scales[bi >> 1u]);", "let bp = info[1].x + bi * 36u;");
+                let src = swap(src, "let d = select(sw.y, sw.x, (bi & 1u) == 0u);",
+                    "let dab = (scales[bp >> 2u] >> (8u * (bp & 3u))) & 0xffffu; let dbb = (scales[(bp + 18u) >> 2u] >> (8u * ((bp + 18u) & 3u))) & 0xffffu;");
+                let src = swap(src, "var bacc = 0.0;", "var bacc = 0.0; var ba = 0.0; var bb = 0.0;");
+                let src = swap(src, "let word = codes[cbase + w];", "if (w == 4u) { ba = bacc; } let word = fuw(bp + 2u + w * 4u + 2u * (w >> 2u));");
+                let src = swap(src, "bacc = bacc + dot(x[xq + w * 4u + q], cv);", "let tq = dot(x[xq + w * 4u + q], cv); bacc = bacc + tq; if (w >= 4u) { bb = bb + tq; }");
+                swap(src, "acc = acc + bacc * d;",
+                    "if (dab == dbb) { acc = acc + bacc * unpack2x16float(dab).x; } else { acc = acc + ba * unpack2x16float(dab).x + bb * unpack2x16float(dbb).x; }")
+            };
+            let src = swap(src, "@compute @workgroup_size(64)", &format!("{FILE_BYTES}@compute @workgroup_size(64)"));
+            (grid, rs, src, label)
+        }
+        other => panic!("no file-backed kernel for ggml type {other}"),
+    };
+    // The packed IQ4_XS multiply never takes the subgroup reduction, so neither does this one: the
+    // two must add their lanes in the same order.
+    let src = if subgroup && ggml_type != 23 { sg_reduce(&src) } else { src };
+    (grid, rs, src, label)
+}
+
+/// Kernel plan for **two file spans that are one weight**: rows `0..half` in the first span, the rest
+/// in the second, one multiply over both. A mixture's gate and up experts lie in two tensors of the
+/// file (142 MB apart in Qwen4) and the packed path fuses them into one weight before it multiplies;
+/// this is that multiply with nothing fused.
+///
+/// The packed fused weight is `[half + rest, in]`, so the shell and lanes are chosen for that shape
+/// and every sum is formed as there: the result is the same bits. The two spans take the two weight
+/// slots the kernel already has. `info[1]` holds the first span's offset, the second's, and `half`.
+/// `None` for the 16-bit formats, whose kernels have one weight slot.
+pub(crate) fn q_file_pair_plan(ctx: &Context, split: Option<bool>, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> Option<FilePlan> {
+    let split = split.unwrap_or_else(|| split_k(ctx, ggml_type, rows, w_rows, inn));
+    q_file_pair_text(use_subgroup(ctx), split, ggml_type, rows, w_rows, inn)
+}
+
+fn q_file_pair_text(subgroup: bool, split: bool, ggml_type: u32, rows: usize, w_rows: usize, inn: usize)
+    -> Option<FilePlan> {
+    let label = match ggml_type {
+        8 => "matmul_q8_0_file_pair", 12 => "matmul_q4_k_file_pair", 13 => "matmul_q5_k_file_pair",
+        14 => "matmul_q6_k_file_pair", 23 => "matmul_iq4_xs_file_pair",
+        42 => "matmul_q2_0_file_pair", 2042 => "matmul_q2_0_g64_file_pair",
+        _ => return None,
+    };
+    let (grid, rs, src, _) = q_file_plan_text(subgroup, split, ggml_type, rows, w_rows, inn);
+    let second = if src.contains("scales:") { "scales" } else { "aux" };
+    // Every read of either weight slot becomes a read of whichever span holds this output's row. In
+    // the one-span kernel both slots are the same buffer, so which name a read used says nothing.
+    let src = reads_through(&reads_through(&src, "codes", "pw"), second, "pw");
+    assert!(src.contains("info[1].x"), "{label}: the offset is never read");
+    let src = src.replace("info[1].x", "pbase");
+    let row = "let o = idx % o_dim;";
+    assert_eq!(src.matches(row).count(), 1, "{label}: `{row}` is no longer in the kernel text once");
+    let src = src.replace(row, "var o = idx % o_dim; pbase = info[1].x; if (o >= info[1].z) { o = o - info[1].z; pbase = info[1].y; pside = true; }");
+    let entry = "@compute @workgroup_size(64)";
+    assert_eq!(src.matches(entry).count(), 1, "{label}: one entry point expected");
+    let src = src.replace(entry, &format!(
+        "var<private> pbase: u32;\nvar<private> pside: bool;\nfn pw(i: u32) -> u32 {{ if (pside) {{ return {second}[i]; }} return codes[i]; }}\n{entry}"));
+    Some((grid, rs, src, label))
+}
+
+/// `name[expr]` → `f(expr)` everywhere in a kernel's text, by matching the brackets.
+fn reads_through(src: &str, name: &str, f: &str) -> String {
+    let open = format!("{name}[");
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut rest = src;
+    while let Some(at) = rest.find(&open) {
+        // `name` must be the whole identifier, not the end of a longer one.
+        let whole = !rest[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        assert!(whole, "`{open}` appears inside a longer name");
+        out.push_str(&rest[..at]);
+        let body = &rest[at + open.len()..];
+        let mut depth = 1usize;
+        let end = body.char_indices().find_map(|(i, c)| {
+            match c { '[' => depth += 1, ']' => depth -= 1, _ => {} }
+            (depth == 0).then_some(i)
+        }).expect("unbalanced brackets in a kernel's text");
+        out.push_str(f); out.push('('); out.push_str(&reads_through(&body[..end], name, f)); out.push(')');
+        rest = &body[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod file_plan_tests {
+    use super::*;
+
+    /// Every file-backed kernel is DERIVED from a packed kernel's text by replacement. This builds
+    /// each one, in every shell it can take, and requires that the result reads its offset from the
+    /// second uniform word and still names every binding it is given. A kernel edit that renames an
+    /// index panics inside the plan (each replacement is asserted); a binding the derived kernel no
+    /// longer reads would be dropped from the layout and fail at bind time on a device, which is
+    /// what this catches with no device at all.
+    #[test]
+    fn every_file_kernel_derives_and_keeps_its_bindings() {
+        let half_ok = std::env::var("FERRIC_HALF_DENSE").is_err();
+        for ty in [1u32, 30, 8, 12, 13, 14, 23, 42, 2042] {
+            if matches!(ty, 1 | 30) && !half_ok { continue; }
+            let (per, _) = q_file_block(ty).expect("listed as file-backed");
+            let inn = per.max(256) * 4;
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    for subgroup in [false, true] {
+                        let (grid, _rs, src, label) = q_file_plan_text(subgroup, split, ty, rows, 512, inn);
+                        assert!(grid.0 > 0 && grid.1 > 0, "{label}: empty grid");
+                        assert!(src.contains("info[1].x"), "{label}: the offset is never read");
+                        assert!(!src.contains("info."), "{label}: a use of the one-word uniform survived");
+                        assert!(!src.contains("__"), "{label}: a placeholder survived: {src}");
+                        let weights: &[&str] = if matches!(ty, 1 | 30) { &["w["] }
+                            else if matches!(ty, 8 | 42 | 2042) { &["codes[", "scales["] } else { &["codes[", "aux["] };
+                        for b in weights { assert!(src.contains(b), "{label}: binding `{b}` is declared and never read"); }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The IQ4_XS file kernel reads the block where the file keeps each part of it: the scale, the
+    /// 6-bit sub-scales and every code byte. The index expressions are the kernel's own (asserted to
+    /// be in its text), followed here on the host over block bytes laid out as the format says.
+    #[test]
+    fn the_iq4_xs_file_block_is_read_where_the_format_puts_it() {
+        let (_, _, src, _) = q_file_plan_text(false, true, 23, 1, 512, 2048);
+        for want in ["let ab = info[1].x + bi * 34u; let cb = ab + 2u;", "let d = unpack2x16float(aux[ab]).x;",
+                     "let scales_h = aux[ab] >> 16u;", "let scales_l = aux[ab + 1u];", "let w0 = cb + ib * 4u;", "let word = codes[w0 + w];"] {
+            assert!(src.contains(want), "the kernel no longer reads `{want}`");
+        }
+        // Three blocks at a word offset, every byte different from its neighbours.
+        let (off, nblk) = (5usize, 3usize);
+        let mut bytes = vec![0xEEu8; off * 4];
+        let mut s = 0x1234_5678u32;
+        for _ in 0..nblk * 136 { s = s.wrapping_mul(1664525).wrapping_add(1013904223); bytes.push((s >> 24) as u8); }
+        for b in 0..nblk { let at = off * 4 + b * 136; bytes[at..at + 2].copy_from_slice(&(0x3800u16 + b as u16 * 77).to_le_bytes()); }
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        for bi in 0..nblk {
+            let ab = off + bi * 34; let cb = ab + 2;
+            let d = f16_bits_to_f32((word(ab) & 0xffff) as u16);
+            let (scales_h, scales_l) = (word(ab) >> 16, word(ab + 1));
+            // the format, from its bytes: f16 d, u16 scales_h, u8 scales_l[4], u8 qs[128]
+            let blk = &bytes[off * 4 + bi * 136..off * 4 + (bi + 1) * 136];
+            assert_eq!(d.to_bits(), f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]])).to_bits());
+            for ib in 0..8usize {
+                let sl = (scales_l >> (8 * (ib >> 1))) & 0xff;
+                let ls = (((sl >> (4 * (ib & 1))) & 15) | (((scales_h >> (2 * ib)) & 3) << 4)) as i32 - 32;
+                let want_sh = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+                let want_ls = (((blk[4 + ib / 2] as u32 >> (4 * (ib & 1))) & 15) | (((want_sh >> (2 * ib)) & 3) << 4)) as i32 - 32;
+                assert_eq!(ls, want_ls, "block {bi} sub-block {ib}: scale");
+                for w in 0..4usize {
+                    let v = word(cb + ib * 4 + w);
+                    for t in 0..4usize {
+                        let b = (v >> (8 * t)) & 0xff; let j = w * 4 + t;
+                        assert_eq!(b as u8, blk[8 + ib * 16 + j], "block {bi} sub-block {ib} byte {j}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two-span kernel is the one-span kernel with every weight read sent through `pw`. Derived
+    /// for every format that has it, in every shell: both spans are read, nothing still reads a
+    /// weight slot directly, and the row index is folded into the second span exactly once.
+    #[test]
+    fn every_two_span_kernel_derives() {
+        for ty in [8u32, 12, 13, 14, 23, 42, 2042] {
+            let inn = 2048;
+            for rows in [1usize, 16] {
+                for split in [false, true] {
+                    for subgroup in [false, true] {
+                        let one = q_file_plan_text(subgroup, split, ty, rows, 1024, inn);
+                        let (grid, rs, src, label) = q_file_pair_text(subgroup, split, ty, rows, 1024, inn).expect("listed as having a pair kernel");
+                        assert_eq!((grid, rs), (one.0, one.1), "{label}: the grid is not the fused weight's");
+                        let second = if src.contains("scales:") { "scales" } else { "aux" };
+                        assert_eq!(src.matches("codes[").count(), 1, "{label}: a read went round `pw`");
+                        assert_eq!(src.matches(&format!("{second}[")).count(), 1, "{label}: a read went round `pw`");
+                        assert!(src.matches("pw(").count() >= 3, "{label}: the weight is hardly read");
+                        for x in ["info[1].x", "info[1].y"] { assert_eq!(src.matches(x).count(), 1, "{label}: `{x}`"); }
+                        assert_eq!(src.matches("info[1].z").count(), 2, "{label}: the fold of the row index");
+                        assert!(!src.contains("__") && !src.contains("info."), "{label}: a placeholder survived");
+                    }
+                }
+            }
+        }
+        for ty in [1u32, 30, 2, 20, 40] { assert!(q_file_pair_text(false, true, ty, 1, 1024, 2048).is_none(), "type {ty} must take two multiplies"); }
+    }
+
+    #[test]
+    fn reads_are_rewritten_by_bracket_not_by_line() {
+        assert_eq!(reads_through("a = codes[b[i] + codes[j]] + 1u; codes: x", "codes", "pw"), "a = pw(b[i] + pw(j)) + 1u; codes: x");
+    }
+
+    /// Only these formats are file-backed; anything else must say so and take the packed path.
+    #[test]
+    fn unsupported_formats_are_refused_not_guessed() {
+        for ty in [0u32, 2, 3, 6, 7, 10, 11, 16, 20, 39, 40, 43, 143] {
+            assert!(q_file_block(ty).is_none(), "ggml type {ty} has no file-backed kernel and must not claim one");
+        }
     }
 }

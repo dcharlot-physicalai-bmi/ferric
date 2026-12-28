@@ -68,6 +68,28 @@ ferric list · ferric show <model> · ferric ps · ferric stop <model> · ferric
 An Ollama-style client of `ferric-serve` on `127.0.0.1:11435`; `FERRIC_HOST=127.0.0.1:11434` drives a
 real Ollama. Details: [`crates/ferric-cli`](crates/ferric-cli/README.md).
 
+## Distances out of a picture
+```bash
+ferric-serve DepthPro2-S --name depth --port 11435          # the folder as its makers publish it
+curl http://127.0.0.1:11435/v1/images/depth -F image=@photo.jpg -F response_format=png -o near-is-white.png
+curl http://127.0.0.1:11435/v1/images/depth -F image=@photo.jpg -F focal_35mm=26 -F response_format=npy -o metres.npy
+```
+The values are metres when the lens is known: `focal_35mm` or `focal_px`, or what the camera wrote into the photo.
+Without it they say what is nearer and by how much, not how far. Several `image` fields are one clip, whose frames look
+at one another. The reader is Apache-2.0 like the rest; **the makers' weights are for research only, not for commercial
+use** (Apple Machine Learning Research Model licence).
+
+## Speech out of text
+```bash
+ferric-serve caramel-2 --name caramel --port 11435          # the folder as its maker publishes it (naklecha/caramel-2)
+curl http://127.0.0.1:11435/v1/audio/speech -d '{"input": "Hello there. <p:500> How was your day?"}' -o hello.wav
+curl http://127.0.0.1:11435/v1/audio/speech -d '{"input": "We won!", "voice": "caramel-2-male", "tone": "excited", "seed": 7}' -o won.wav
+curl -N http://127.0.0.1:11435/v1/audio/speech -d '{"input": "A long story.", "stream": true, "response_format": "pcm"}' -o story.pcm
+```
+Two voices, `caramel-2-female` and `caramel-2-male`, six tones, mono at 48 kHz; `<p:200>`, `<p:500>` and `<p:900>` in the text
+are pauses. The model is **Caramel-2 by [Cloudy](https://cloudy.so)** (Copyright 2026 Cloudy Softwares Inc., Apache
+License 2.0), distilled from VoxCPM2 by OpenBMB (Apache License 2.0).
+
 ## Quickstart
 ```bash
 # Speech recognition, and the WER that backs the claim above. Downloads test-clean from OpenSLR;

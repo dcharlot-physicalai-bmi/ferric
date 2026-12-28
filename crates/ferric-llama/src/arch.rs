@@ -59,6 +59,12 @@ pub enum Runtime {
     /// [`crate::parakeet`] — Conformer encoder + RNN-T decoder. SPEECH: waveform in, text out.
     /// Not a generative text runtime; `ferric-serve` refuses it the way it refuses `Bert`.
     Parakeet,
+    /// `crate::cohere_asr` — Conformer encoder + autoregressive decoder. SPEECH: waveform in, text out,
+    /// from an MLX safetensors folder; `ferric-serve <folder>` serves it by itself, not as a chat model.
+    CohereAsr,
+    /// `crate::caramel2` — two cached transformers, a flow and a vocoder. SPEECH: text in, a waveform out, from its
+    /// safetensors folder only.
+    Caramel2,
     /// [`crate::hyv4`] — hyper-connections, gated MLA with a learnable sink, the DSA lightning
     /// indexer, and DeepSeekMoE with a clamped SwiGLU.
     ///
@@ -67,6 +73,12 @@ pub enum Runtime {
     /// have loaded a hyv4 checkpoint AS A DEEPSEEK2 MODEL — the exact "fluent, confident, wrong
     /// text" failure the registry exists to prevent. Only `Status::Untried` stood in the way.
     Hyv4,
+    /// [`crate::inkling2`] — looped MoE with relative-position attention, sinks, short convolutions
+    /// and depth mixing. Weight multiplies on the device, the family's own operators on the host.
+    Inkling2,
+    /// [`crate::qwen4exp`] — gated delta net / attention on hyper-connected streams, MoE with a
+    /// shared expert, hashed n-gram per-layer embeddings, block-pooled sparse attention.
+    Qwen4,
 }
 
 impl Runtime {
@@ -76,6 +88,8 @@ impl Runtime {
             Runtime::ModernBert => "modern_bert",
             Runtime::NemotronH => "nemotron_h",
             Runtime::Parakeet => "parakeet",
+            Runtime::CohereAsr => "cohere_asr",
+            Runtime::Caramel2 => "caramel2",
             Runtime::Dense => "dense",
             Runtime::Hybrid => "hybrid",
             Runtime::Lfm2 => "lfm2",
@@ -83,6 +97,8 @@ impl Runtime {
             Runtime::DeepSeek2 => "deepseek2",
             Runtime::Cosmos => "cosmos",
             Runtime::Hyv4 => "hyv4",
+            Runtime::Inkling2 => "inkling2",
+            Runtime::Qwen4 => "qwen4",
         }
     }
 }
@@ -486,6 +502,66 @@ pub const REGISTRY: &[Arch] = &[
                   refuses this file with \"unknown model architecture: laguna\", so it cannot be \
                   diffed against anything and must not be promoted on output that merely looks right" },
 
+    // ---- Qwen4 ---------------------------------------------------------------------------
+    Arch { name: "qwen4exp", runtime: Runtime::Qwen4, status: Status::Verified,
+           note: "Qwen4-35B-A3B (crate::qwen4exp): 40 trunk blocks on 4 hyper-connected residual \
+                  streams (30 gated delta net, 10 gated GQA attention), 256 experts top-8 plus a gated \
+                  shared expert, hashed n-gram per-layer embeddings read by row from the 11.5 GB \
+                  second file, and the block-pooled attention selector (512 of the blocks before a \
+                  query, lowest index on ties). Compared on Qwen4-35B-A3B-UD-Q4_K_M with llama.cpp \
+                  snapshot 4530d1c836d8 (NOT the model authors' code), its GPU backend fed one token \
+                  per micro-batch, the one reference path with float activations. With the \
+                  reference's expert routing imposed (top-8 routing is a discontinuity: left to \
+                  itself any two runs part at the first near-tie, ferric's own prefill and decode \
+                  included) over 5, 45, 504 and 2,765 prompt ids plus 32 greedy steps each: worst \
+                  |logit diff| 2.3e-3, 2.4e-3, 3.5e-2, 2.9e-2 on logits up to 30, median row \
+                  1.1e-3..2.6e-3, top token equal on all 36/76/535/796 rows, greedy ids identical; \
+                  one-token decode vs prefill within 7.0e-4. The long prompt drops selector blocks \
+                  from position 2,051 (7,450 selections, 15% of the scored blocks dropped; none \
+                  had a tie on the cut, so the tie rule is from reading the reference's GPU kernel \
+                  and is NOT covered by the comparison). Routing for itself, ferric's greedy ids still equal the \
+                  reference's on all four, with logits drifting by ~1 as the reference's own \
+                  batched-GPU and CPU paths do. Tokenizer (pre=qwen4) 33/33 strings vs \
+                  llama-tokenize; chat ids equal to the reference server's on two conversations. \
+                  ⭐ Batched decode: examples/batched_decode_qwen4exp.rs, 24 greedy steps, batches of 2, 3 \
+                  and 4 sequences (6 to 77 ids) and one of 2,060/33/2,075 ids (two past the selector's \
+                  budget): every sequence has the ids it has alone, logits within 1.7e-5. The next-N \
+                  draft block (blk.40, opt-in: FERRIC_Q4_DRAFT=<K>): scripts/qwen4exp_draft_vs_reference.sh, \
+                  the block run on the reference's trunk residuals over 5/45/504 prompt ids plus a chain \
+                  of 4 drafts: worst |logit diff| 7.7e-3, 5.8e-3, 4.9e-3 on logits up to 39, top token \
+                  equal on all 9/49/508 rows, draft chains identical; 96 greedy tokens with 1, 2 and 3 \
+                  drafts per pass on the 45- and 504-id prompts have the ids of plain decode. \
+                  PICTURES (--mmproj, one per request; crate::qwen3vl_vision on the projector file), on \
+                  three of 100, 112 and 300 tokens. Tower: rows within 1.2e-5, 7.1e-6 and 4.7e-4 \
+                  (relative) of the AUTHORS' own tower class (transformers 5.24.0 Qwen4ExpVisionModel, \
+                  float32, same projector weights); llama.cpp's own rows are 7.4e-3 to 9.8e-3 from it \
+                  (its merger takes the GELU by the tanh formula; on the third picture most of the gap has \
+                  another cause, not found). Language side, both runtimes on ferric's rows, the \
+                  reference's Metal backend kept to its float kernels, 131/138/332 prompt ids plus 32 \
+                  greedy steps: with its routing imposed worst |logit diff| 3.9e-3, 1.6e-3, 1.5e-2, median \
+                  row about 2e-4, top token equal on every row, greedy ids identical. Routing for itself \
+                  ferric makes 149 of 24,040 prompt decisions differently, all behind one near-tie of \
+                  3.8e-6 router logits, and the greedy ids are identical on two prompts and for 20 steps \
+                  (the whole answer) on the third. Another picture, a blank one or its squares shuffled \
+                  moves the last row by 9.9 to 18.3 logits; its own by 0. (The reference's batched kernels, \
+                  half precision, stand 0.6 to 2.5 logits from its float ones on the picture rows and \
+                  answer one of the three differently.) Through ferric-serve on an NVIDIA Thor, \
+                  Q4_K_XL: four picture questions (PNG and JPEG) answered right, three word for word as \
+                  the reference server, the fourth but for a full stop. \
+                  ⭐ ON THE DEVICE wherever the model fits in memory (qwen4exp_dev.rs; FERRIC_Q4_HOST=1 for the host path all of the \
+                  above ran on; Qwen4Exp::choose for what happens to one that does not fit): 670 dispatches in 8 submissions and one readback a token, from 3,676 in \
+                  2,036 and 52. Held to the same reference by the same gate, on the M3 Ultra with \
+                  FERRIC_Q4_HOST=0, all four prompts: worst |logit diff| 2.3e-3, 2.3e-3, 3.5e-2, 2.8e-2, \
+                  greedy ids identical, the selector's 7,450 selections included, and one-token decode \
+                  equals prefill BIT FOR BIT (1,443 rows). Against the host path with its routing imposed, \
+                  504 prompt ids and 32 steps: 2.0e-4 on an NVIDIA Thor (Q4_K_XL), 4.4e-4 on a Radeon 8060S \
+                  (Q4_K_M). Decode there 39 and 48 tokens/s where the reference's server does 41 and 47; a \
+                  504-id prompt 2.1 s and 0.8 s where it takes 0.6 s and 0.5 s, its matrix units working in half precision. \
+                  Longest submission on the Radeon at prompts of 1 to 2,800 rows: 28 ms. \
+                  NOT done: video, drafting after a picture. \
+                  Gates: scripts/qwen4exp_vs_reference.sh, scripts/qwen4exp_mm_vs_reference.sh, \
+                  scripts/qwen4exp_picture_answers.sh; speed: scripts/qwen4exp_speed.sh" },
+
     // ---- short-conv hybrid ---------------------------------------------------------------
     Arch { name: "lfm2", runtime: Runtime::Lfm2, status: Status::Verified,
            note: "Liquid LFM2/LFM2.5; per-layer kv array marks conv blocks, conv state is PRE-conv. \
@@ -495,6 +571,23 @@ pub const REGISTRY: &[Arch] = &[
                   9.9e-6; the wrong rope pairing is 206,465x worse. ⚠ That is ONE PREFILL: cached \
                   decode, where the conv state matters, is compared with a full re-prefill by token ids \
                   (examples/run_lfm2_cached.rs, run by hand), not against the authors. Gate: scripts/lm_conformance.sh vs tests/fixtures/lm/" },
+    Arch { name: "lfm3", runtime: Runtime::Lfm2, status: Status::Verified,
+           note: "Liquid LFM3 (LFM3-1.7B): the lfm2 mixers plus per-layer sliding-window attention \
+                  (window 256, its own rope base), rope frequency factors on the full layers (half \
+                  are 1e30: those pairs do not rotate), a per-head sigmoid gate on the attention \
+                  output and post-sublayer norms. ⭐ Verified against the MODEL AUTHORS' code (the \
+                  modeling_lfm3.py shipped in LiquidAI/LFM3-1.7B @ f72dfe95, transformers 5.27.1, \
+                  float32, eager) on a BF16 file converted from their bf16 weights (exact): max \
+                  |logit diff| 4.0e-4 over 134 positions x 128 sampled ids and over 107 positions of \
+                  a 402-token text (past the window), argmax 134/134 and 107/107, full-row sum of \
+                  squares within 2.5e-5. Controls: wrong rope pairing 26,087-32,934x worse, one rope \
+                  base 11,472x, window disabled 5,033x. Also on the Q4_K_M file vs llama.cpp \
+                  snapshot 4530d1c836d8 on Metal fed one token at a time: 2.6e-2 on a scale of 33, \
+                  top token 677/677, 32 greedy ids identical on 3 prompts; cached decode vs one \
+                  prefill 6.1e-5 (that reference on CPU differs from its own Metal run by up to \
+                  5.0). ⚠ Cached decode is not compared with the authors; the non-causal mode is not \
+                  implemented. Gates: scripts/lm_conformance.sh vs tests/fixtures/lm/lfm3-1.7b*.json, \
+                  scripts/lfm3_vs_reference.sh" },
     Arch { name: "lfm2moe", runtime: Runtime::Lfm2, status: Status::Loads,
            note: "LFM2.5-8B-A1B: the same conv/attention schedule as lfm2, with the FFN made a \
                   mixture after `leading_dense_block_count` dense blocks (2 of 24). 32 experts, \
@@ -505,9 +598,97 @@ pub const REGISTRY: &[Arch] = &[
                   implementation (FERRIC_MOE_REF) and agrees to 1.8e-8, but nothing has been diffed \
                   against a REFERENCE RUNTIME, so this is not Verified" },
 
+    Arch { name: "inkling2_loop", runtime: Runtime::Inkling2, status: Status::Verified,
+           note: "Inkling-2-Mini (128 experts, top-8; 24 blocks of which 6..18 run 3 times through \
+                  loop controllers, so 48 layer visits each with its own KV and conv state): \
+                  relative-position attention with a per-query sink, short convolutions on K, V and \
+                  both sub-layer outputs, depth mixing, SiTU experts in NVFP4 with a per-expert scale, \
+                  or in Q5_K, Q8_0, IQ4_NL or IQ4_XS. \
+                  THE WHOLE FORWARD PASS RUNS ON THE DEVICE since 2026-12-26 (inkling2_dev.rs, kernels \
+                  in ferric-tensor ink2.rs): a decoded token is one readback, its logits. \
+                  FERRIC_INKLING2_HOST=1 computes everything on the host (the path first verified). \
+                  Reference: llama.cpp snapshot 4530d1c836d8 (NOT the authors' own code) on \
+                  Inkling-2-Mini-UD-Q4_K_M, scripts/inkling2_vs_reference.sh, against its GPU kernels at \
+                  micro-batch 16 (the reference path that keeps activations in f32, as ferric does), \
+                  every row of 12 / 54 / 443 / 1255 ids plus 31 greedy steps each (1255 is past the 1024 \
+                  window). DEVICE PATH, choosing its own experts: max |logit difference| 2.2e-5 / 1.8e-5 \
+                  / 1.1e-4 / 9.9e-4 of ~29.9, the same argmax on all 1888 rows, all four 32-id greedy \
+                  continuations identical, none of 90,624 routing decisions different, decode-by-one \
+                  and pieces of 37 equal to one prefill bit for bit. HOST PATH: 2.5e-5 / 2.1e-5 / 9.3e-5 \
+                  / 3.8e-4. ⚠ THE LAST FIGURE IS WITHIN 1% OF THE 1e-3 BOUND AND THAT IS LUCK EITHER WAY: \
+                  at a few positions of the long prompt (989, 1062, 880) the model magnifies rounding \
+                  thousands of times; at 989 every implementation is 2e-4 to 6e-4 from an f64 run (the \
+                  device 5.6e-4, the reference 4.3e-4 the other way), and two builds of the device path \
+                  the same day, right in every other respect, missed: one by 1.07e-3 there, one by \
+                  sending position 932 to another expert on a 1.3e-7 tie (151 rows over the bound; \
+                  within 3.5e-4 with the reference's routing imposed). So the gate asks both questions \
+                  apart, arithmetic with the routing imposed and the free-running pass, and says which \
+                  one fails. Against the f64 run the device is the closest of the three (mean row \
+                  1.27e-5; reference 1.38e-5, host path 1.53e-5). Speed, a shared M3 Ultra, before -> \
+                  after in one GPU hold at load 6: greedy decode 6.9 / 6.7 / 6.2 / 5.8 -> 63 / 62 / 60 / 57 \
+                  tokens/s after 12 / 54 / 443 / 1255 ids (144 round trips a token -> 1), prompts 25 / \
+                  45 / 57 / 57 -> 72 / 298 / 373 / 352 ids/s with logits for every row, 8 sequences \
+                  together 27 -> 116 tokens/s. \
+                  Batched decode (forward_batch): token ids and logits identical to each sequence \
+                  alone, bit for bit, at n = 2/3/4/8 \
+                  (examples/inkling2_batched_decode.rs). ⚠ Do NOT expect that against the reference's other paths: its \
+                  host kernels round activations to 8-bit blocks and its large-batch GPU kernels \
+                  round too, and this model amplifies it; the reference then differs from ITSELF by \
+                  2-17 at the worst logit and in up to 5% of argmaxes (measured, in the script's \
+                  header), and ferric differs from those paths by the same amount. Block by block \
+                  against the host kernels with that rounding imitated, each of the 48 visits on \
+                  the reference's own input agrees to 1e-7 until an 8-bit code flips. The \
+                  pre-tokenizer (llama.cpp's GPT-4o rule + ignore_merges) matches llama-tokenize on \
+                  22/22 multi-script strings; ferric-serve renders the file's template and answers \
+                  \"Paris\" with the thinking block split off. PICTURES (inkling2_vision, the \
+                  inkling2v projector file; ferric-serve --mmproj), 2026-12-26, against the same \
+                  llama.cpp snapshot, mmproj-Inkling-2-Mini-Q8_0, scripts/inkling2_vision_vs_reference.sh: \
+                  prepared pixels identical on five pictures; every tower stage within 1.8e-5 (relative \
+                  RMS), the rows given to the text model within 1.5e-5; four picture + question prompts \
+                  (76 to 284 ids) plus 31 greedy steps: max |logit difference| 4.1e-3 / 7.0e-4 / 7.7e-4 / \
+                  8.8e-2, median row at most 5.9e-4, the same top token on all 751 rows, all four 32-id \
+                  answers identical. A 2240x1400 photograph (over the 1024-row cap, shrunk; 1029 ids, 64 \
+                  steps): the answer and every top token outside the picture identical, but inside the \
+                  picture 6 of 1000 rows differ and the worst logit is 14 off, because 5 of 52,416 routing \
+                  decisions are near-ties (margins 4.5e-8 to 8.8e-5) that fall the other way; with the \
+                  reference's routing imposed the median row is 2.7e-4 and the worst 0.24, less than \
+                  ferric moves by itself when the rows are nudged by 1e-5 (up to 3.3). ⚠ The pixels are rounded \
+                  to half precision first, only because the reference does it (ggml_conv_2d); without \
+                  that the rows are up to 4.6e-3 off and the long answer worded one clause differently. \
+                  Blank, shuffled and swapped pictures move all of it and change every answer. Through \
+                  the servers (scripts/inkling2_picture_answers.sh) five picture questions and a text one \
+                  after them: the same prompt lengths and the same text as the reference's llama-server, \
+                  word for word. On an M3 Ultra the tower takes 0.14 s (320x240) to 4.3 s (at the cap). \
+                  One picture per request, no video. Not done here: DSpark draft heads, loop.varying, positions past \
+                  8192 free-running (checked block by block only)" },
+
     // ---- safetensors-only ----------------------------------------------------------------
     Arch { name: "cosmos3_edge", runtime: Runtime::Cosmos, status: Status::Loads,
            note: "AR text tower only; loads from safetensors, not GGUF" },
+    Arch { name: "cohere_asr_v2", runtime: Runtime::CohereAsr, status: Status::Verified,
+           note: "Cohere Transcribe 2.0: speech, a waveform in and text out, not a chat model. Opens the MLX \
+                  folder (8-bit affine, its other tensors BF16), its weights used from the file's own pages on \
+                  Metal. Compared on an M5 Max with mlx-audio 0.6.13 on mlx 0.33.0, eight recordings made with \
+                  macOS voices (4.5 to 75.5 s; English, French, German, Japanese; 2 s of silence at both ends): \
+                  prompt, greedy ids, text and the places a long recording is cut are identical. For the same \
+                  forced ids the logits are off by 5.3e-3 to 7.5e-3 of their length from its BF16 run, with the \
+                  same first choice on every row, and on the one recording also run there by 1.4e-4 from its f32 \
+                  run on the processor (3.5e-7 with FERRIC_MLX_PORTABLE=1, which leaves Metal 4's tensor units \
+                  alone). No natural speech, noise or accents were tried. Always punctuated. Not done here: word \
+                  times (the alignment heads are not read), streaming, a folder that is not quantized (its reader \
+                  is unit-tested, no such model was run)" },
+    Arch { name: "caramel-2", runtime: Runtime::Caramel2, status: Status::Verified,
+           note: "Caramel-2 by Cloudy (cloudy.so, Apache License 2.0): text in, a waveform out, not a chat model. Opens \
+                  its maker's folder (BF16; the vocoder F32), the model's weights used from the file's own pages on \
+                  Metal. Compared on an M5 Max with the maker's caramel.py on mlx 0.32.5, two speeches (25 and 36 \
+                  patches; both voices, two tones), its noise and patches fed in: against its f32 run on the \
+                  processor every stage up to the patches is off by at most 2.6e-5 with FERRIC_MLX_PORTABLE=1 and by \
+                  5e-4 to 2.3e-3 as a rule (2.5e-2 at worst) on Metal 4's tensor units, where the maker's own BF16 run \
+                  is off by 2e-3 to 2.3e-2 (2.9e-1); vocoder and mastering by at most 3.9e-5. The token ids of 6,021 \
+                  texts are identical. Left to itself it speaks as well and not bit for bit the same, as the maker's \
+                  own runs in two precisions do: Cohere Transcribe 2.0 heard 69 of 80 sentences word for word, 74 of \
+                  the maker's. The two voices of the folder. Not done here: a voice from a recording, the trip through \
+                  Opus that the maker's mastering makes where it finds ffmpeg" },
 ];
 
 /// Why a checkpoint cannot be served.
@@ -695,13 +876,15 @@ mod tests {
             let generates_text = match a.runtime {
                 Runtime::Dense | Runtime::Hybrid | Runtime::Lfm2 | Runtime::Gemma4
                     | Runtime::DeepSeek2 | Runtime::NemotronH | Runtime::Cosmos
-                    | Runtime::Hyv4 => true,
+                    | Runtime::Hyv4 | Runtime::Inkling2 | Runtime::Qwen4 => true,
                 // Encoder: embeddings and cross-encoder scores, no LM head.
                 Runtime::Bert => false,
                 // Encoder too — a different one, but the same answer: no LM head to generate from.
                 Runtime::ModernBert => false,
                 // Speech: takes a WAVEFORM, not tokens.
-                Runtime::Parakeet => false,
+                Runtime::Parakeet | Runtime::CohereAsr => false,
+                // The other way round: a waveform is what comes out.
+                Runtime::Caramel2 => false,
             };
             // A row that does not generate text must say so in its note, because every summary of
             // this registry reads like a list of chat models otherwise.

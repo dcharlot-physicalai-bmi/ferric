@@ -350,12 +350,19 @@ pub struct DeepSeek2 {
     out_norm: Tensor,
     head: QMatrix,
     embd_ty: u32,
-    embd_raw: Vec<u8>,
+    embd_raw: crate::toktable::TokTable,
     /// Per-dim YaRN multiplier for the rope lanes.
     yarn: Option<Tensor>,
 }
 
 impl DeepSeek2 {
+    /// Bytes one sequence's state may take once it has been fed `n` tokens, at f32 (`FERRIC_KVQ` takes
+    /// less). `examples/fit_state.rs` holds this against what a real sequence is charged.
+    pub fn state_bytes(&self, n: usize) -> u64 {
+        let c = &self.cfg;
+        (c.n_layer * c.n_head * (c.qk_nope + c.qk_rope + c.v_head) * KvBuf::rows_for(n) * 4) as u64
+    }
+
     pub fn load(ctx: &Arc<Context>, g: &impl GgufSource) -> Result<DeepSeek2, String> {
         let cfg = Cfg::from_gguf(g)?;
 
@@ -435,7 +442,7 @@ impl DeepSeek2 {
             out_norm: ft("output_norm.weight", &[cfg.d])?,
             head: if g.tensor("output.weight").is_some() { qm("output.weight")? } else { qm("token_embd.weight")? },
             embd_ty: g.tensor("token_embd.weight").ok_or("no token_embd")?.ggml_type,
-            embd_raw: g.raw("token_embd.weight")?,
+            embd_raw: crate::toktable::TokTable::load(g, "token_embd.weight")?,
             yarn,
             cfg,
         })

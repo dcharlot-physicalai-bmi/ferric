@@ -119,61 +119,66 @@ thread_local! {
 fn build(ctx: &Context, fmt: QFmt, swiglu: bool) -> Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)> {
     let dev = &ctx.device;
     // A compile failure (no MetalPerformancePrimitives, an older GPU family) must DECLINE the route,
-    // not panic the process — wgpu's default uncaptured-error handler panics, so scope it.
-    let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+    // not panic the process. Metal reports that failure as an Internal error, which a Validation-only
+    // scope does not catch — see `catch_pipeline_errors`.
     // FERRIC_QGEMM_FAULT plants a known decoding error (see qgemm.metal) — the negative control of
     // scripts/qgemm_conformance.sh, which must see the model get worse or it proves nothing.
-    let src = if std::env::var_os("FERRIC_QGEMM_FAULT").is_some() {
-        Cow::Owned(format!("#define QGEMM_FAULT 1\n{SRC}"))
-    } else {
-        Cow::Borrowed(SRC)
-    };
-    let module = unsafe {
-        dev.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+    let built = crate::catch_pipeline_errors(dev, || {
+        let src = if std::env::var_os("FERRIC_QGEMM_FAULT").is_some() {
+            Cow::Owned(format!("#define QGEMM_FAULT 1\n{SRC}"))
+        } else {
+            Cow::Borrowed(SRC)
+        };
+        let module = unsafe {
+            dev.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some("qgemm"),
+                entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                    name: fmt.entry(swiglu).into(),
+                    workgroup_size: (THREADS, 1, 1),
+                }]),
+                msl: Some(src),
+                ..Default::default()
+            })
+        };
+        let buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("qgemm"),
-            entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
-                name: fmt.entry(swiglu).into(),
-                workgroup_size: (THREADS, 1, 1),
-            }]),
-            msl: Some(src),
-            ..Default::default()
-        })
-    };
-    let buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
-        count: None,
-    };
-    let ro = wgpu::BufferBindingType::Storage { read_only: true };
-    let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("qgemm"),
-        entries: &[
-            buf(0, ro),
-            buf(1, ro),
-            buf(2, ro),
-            buf(3, wgpu::BufferBindingType::Storage { read_only: false }),
-            buf(4, wgpu::BufferBindingType::Uniform),
-        ],
+            entries: &[
+                buf(0, ro),
+                buf(1, ro),
+                buf(2, ro),
+                buf(3, wgpu::BufferBindingType::Storage { read_only: false }),
+                buf(4, wgpu::BufferBindingType::Uniform),
+            ],
+        });
+        let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qgemm"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(fmt.entry(swiglu)),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some(fmt.entry(swiglu)),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        (pipe, bgl)
     });
-    let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("qgemm"),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(fmt.entry(swiglu)),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(fmt.entry(swiglu)),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        eprintln!("ferric: FERRIC_QGEMM requested but the Metal-4 tensor-op kernel did not build ({e}); using the portable path");
-        return None;
+    match built {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            eprintln!("ferric: FERRIC_QGEMM requested but the Metal-4 tensor-op kernel did not build ({e}); using the portable path");
+            None
+        }
     }
-    Some((pipe, bgl))
 }
 
 /// Whether the route is switched on for this context: a Metal device with passthrough MSL, and the

@@ -25,7 +25,16 @@ pub struct ChatTemplate {
 
 /// Python's `json.dumps(x, ensure_ascii=False, indent=indent)`: `", "` and `": "` separators when not
 /// indenting, `","` + newline when indenting; non-ASCII kept; floats as Python writes them.
+#[cfg(test)]
 fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
+    let st = JsonStyle { item: if indent.is_none() { ", " } else { "," }, key: ": ", sort: false };
+    py_json_styled(v, indent, depth, out, &st)
+}
+
+/// `json.dumps`'s `separators=(item, key)` and `sort_keys`.
+struct JsonStyle<'a> { item: &'a str, key: &'a str, sort: bool }
+
+fn py_json_styled(v: &Value, indent: Option<usize>, depth: usize, out: &mut String, st: &JsonStyle) {
     let nl = |out: &mut String, d: usize| if let Some(n) = indent { out.push('\n'); out.push_str(&" ".repeat(n * d)); };
     match v {
         Value::Null => out.push_str("null"),
@@ -56,9 +65,9 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
             if a.is_empty() { out.push_str("[]"); return; }
             out.push('[');
             for (i, x) in a.iter().enumerate() {
-                if i > 0 { out.push(','); if indent.is_none() { out.push(' '); } }
+                if i > 0 { out.push_str(st.item); }
                 nl(out, depth + 1);
-                py_json(x, indent, depth + 1, out);
+                py_json_styled(x, indent, depth + 1, out, st);
             }
             nl(out, depth);
             out.push(']');
@@ -66,12 +75,14 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
         Value::Object(m) => {
             if m.is_empty() { out.push_str("{}"); return; }
             out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 { out.push(','); if indent.is_none() { out.push(' '); } }
+            let mut items: Vec<(&String, &Value)> = m.iter().collect();
+            if st.sort { items.sort_by(|a, b| a.0.cmp(b.0)); }
+            for (i, (k, x)) in items.into_iter().enumerate() {
+                if i > 0 { out.push_str(st.item); }
                 nl(out, depth + 1);
-                py_json(&Value::String(k.clone()), indent, depth + 1, out);
-                out.push_str(": ");
-                py_json(x, indent, depth + 1, out);
+                py_json_styled(&Value::String(k.clone()), indent, depth + 1, out, st);
+                out.push_str(st.key);
+                py_json_styled(x, indent, depth + 1, out, st);
             }
             nl(out, depth);
             out.push('}');
@@ -82,10 +93,22 @@ fn py_json(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
 fn tojson(v: J, kwargs: minijinja::value::Kwargs) -> Result<J, Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
     let _: Option<bool> = kwargs.get("ensure_ascii")?; // HF's override accepts it; non-ASCII is always kept
+    // `sort_keys` and `separators=(item, key)`, as Python's json.dumps takes them (Inkling's template
+    // writes its tool list and its tool calls with `sort_keys=true, separators=(",", ":")`).
+    let sort: Option<bool> = kwargs.get("sort_keys")?;
+    let seps: Option<Vec<String>> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
+    if seps.as_ref().is_some_and(|s| s.len() != 2) {
+        return Err(Error::new(ErrorKind::InvalidOperation, "tojson: separators must be (item_separator, key_separator)"));
+    }
     let j: Value = serde_json::to_value(&v).map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
     let mut s = String::new();
-    py_json(&j, indent, 0, &mut s);
+    let st = JsonStyle {
+        item: seps.as_ref().map_or(if indent.is_none() { ", " } else { "," }, |s| s[0].as_str()),
+        key: seps.as_ref().map_or(": ", |s| s[1].as_str()),
+        sort: sort.unwrap_or(false),
+    };
+    py_json_styled(&j, indent, 0, &mut s, &st);
     Ok(J::from_safe_string(s))
 }
 
@@ -175,11 +198,30 @@ impl ChatTemplate {
         ctx.insert("eos_token".into(), Value::String(self.eos.clone()));
         for (k, v) in kwargs { ctx.insert(k.clone(), v.clone()); }
         let t = self.env.get_template("chat").map_err(|e| e.to_string())?;
-        t.render(J::from_serialize(&Value::Object(ctx))).map_err(|e| {
-            // A template's own raise_exception (e.g. "roles must alternate") is the model's rule; say so.
-            format!("the model's chat template refused this conversation: {e}")
-        })
+        let refused = match t.render(J::from_serialize(&Value::Object(ctx.clone()))) { Ok(text) => return Ok(text), Err(e) => e };
+        // A template may know the efforts by other words than the request, and refuse those it does not know
+        // (Qwen4's knows `off`, `low`, `high` and `xhigh`). Then the nearest that it takes is meant.
+        if let Some(effort) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
+            for word in nearest_efforts(effort) {
+                ctx.insert("reasoning_effort".into(), Value::String(word.to_string()));
+                if let Ok(text) = t.render(J::from_serialize(&Value::Object(ctx.clone()))) { return Ok(text); }
+            }
+        }
+        // A template's own raise_exception (e.g. "roles must alternate") is the model's rule; say so.
+        Err(format!("the model's chat template refused this conversation: {refused}"))
     }
+}
+
+/// Other words for this effort, the nearest first, and of two as near the higher. No thinking is never taken for some, nor
+/// some for none.
+fn nearest_efforts(effort: &str) -> Vec<&'static str> {
+    const NONE: [&str; 2] = ["none", "off"];
+    const SOME: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    if NONE.contains(&effort) { return NONE.into_iter().filter(|w| *w != effort).collect(); }
+    let Some(at) = SOME.iter().position(|w| *w == effort) else { return Vec::new() };
+    let mut others: Vec<usize> = (0..SOME.len()).filter(|&i| i != at).collect();
+    others.sort_by_key(|&i| (i.abs_diff(at), i < at));
+    others.into_iter().map(|i| SOME[i]).collect()
 }
 
 #[cfg(test)]
@@ -198,6 +240,24 @@ mod tests {
         assert_eq!(p, "{\n  \"a\": [\n    1,\n    2\n  ]\n}");
     }
 
+    /// The tool sections of Inkling's chat template, as it writes them: the declared tools with
+    /// `sort_keys=true, separators=(",", ":")`, and an assistant tool call with its arguments in key
+    /// order. The expected strings are what Python's `json.dumps` gives for those arguments.
+    #[test]
+    fn tojson_takes_sort_keys_and_separators_as_inklings_template_uses_them() {
+        let src = r#"{%- if tools -%}{%- set tool_state = namespace(specs=[]) -%}{%- for tool in tools -%}{%- set fn = tool.function if tool.function is defined else tool -%}{%- set spec = {"description": (fn.description if fn.description is defined and fn.description else ""), "name": fn.name, "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}), "type": (tool.type if tool.type is defined and tool.type else "function")} -%}{%- set tool_state.specs = tool_state.specs + [spec] -%}{%- endfor -%}{{- "<|message_system|>tool_declare<|content_xml|>" -}}{{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}{{- "<|end_message|>" -}}{%- endif -%}{%- for message in messages -%}{%- if message.role == "assistant" and message.tool_calls -%}{%- for tc in message.tool_calls -%}{%- set fn = tc.function -%}{%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}{{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}{{- "{" -}}{%- for key, value in args | dictsort(case_sensitive=true) -%}{{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}{%- if not loop.last -%},{%- endif -%}{%- endfor -%}{{- "}}<|end_message|>" -}}{%- endfor -%}{%- endif -%}{%- endfor -%}"#;
+        let t = ChatTemplate::compile(src, "", "").unwrap();
+        let tools = [json!({"type": "function", "function": {"name": "get_weather", "description": "Weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}})];
+        let msgs = [json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function",
+            "function": {"name": "get_weather", "arguments": {"days": [1, 2], "city": "Paris"}}}]})];
+        let out = t.render(&msgs, Some(&tools), false, &Default::default()).unwrap();
+        assert_eq!(out, concat!(
+            r#"<|message_system|>tool_declare<|content_xml|>[{"description":"Weather for a city","name":"get_weather","#,
+            r#""parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"},"type":"function"}]<|end_message|>"#,
+            r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris","days":[1,2]}}<|end_message|>"#));
+    }
+
     #[test]
     fn trim_and_lstrip_blocks_and_python_methods_behave_like_hf() {
         let t = ChatTemplate::compile(
@@ -212,6 +272,18 @@ mod tests {
         assert_eq!(strip_generation_tags("a{%- generation %}b{% endgeneration -%}c"), "a{%- if true %}b{% endif -%}c");
         let t = ChatTemplate::compile("x{% generation %}{{ 1 + 1 }}{% endgeneration %}y", "", "").unwrap();
         assert_eq!(t.render(&[], None, true, &Default::default()).unwrap(), "x2y");
+    }
+
+    #[test]
+    fn an_effort_the_template_calls_something_else_is_said_in_its_words() {
+        let src = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('Unexpected ' ~ reasoning_effort) }}{% endif %}{% if enable_thinking and reasoning_effort == 'off' %}{{ raise_exception('Conflicting') }}{% endif %}{{ reasoning_effort }}";
+        let t = ChatTemplate::compile(src, "", "").unwrap();
+        let of = |effort: &str| t.render(&[], None, true, &crate::template_kwargs(&json!({"reasoning_effort": effort})));
+        for (asked, said) in [("none", "off"), ("low", "low"), ("medium", "high"), ("high", "high"), ("max", "xhigh")] { assert_eq!(of(asked).as_deref(), Ok(said), "{asked}"); }
+        // What it means to refuse it still refuses, in the words that were asked.
+        assert!(of("banana").unwrap_err().contains("Unexpected banana"));
+        // One that takes any word is given the word that was asked.
+        assert_eq!(ChatTemplate::compile("{{ reasoning_effort }}", "", "").unwrap().render(&[], None, true, &crate::template_kwargs(&json!({"reasoning_effort": "none"}))).as_deref(), Ok("none"));
     }
 
     #[test]

@@ -147,6 +147,17 @@ impl<'a> Cur<'a> {
     }
 }
 pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
+    let len = bytes.len();
+    parse_prefix(bytes, len)
+}
+
+const TRUNCATED: &str = "GGUF header truncated or malformed";
+
+/// [`parse`] on the first bytes of a file of `file_len` bytes. The last tensor's size is checked against
+/// the file's real end: judged by the prefix's end instead, a file whose only tensor is larger than the
+/// prefix looked cut short, and [`open_one`] grew the prefix until it had read the whole file (Qwen4's
+/// 11.5 GB n-gram table: 6 s on a Radeon box and 11 s on an NVIDIA Thor before a weight was loaded).
+fn parse_prefix(bytes: Vec<u8>, file_len: usize) -> Result<Gguf, String> {
     let mut c = Cur { b: &bytes, p: 0, ok: true };
     if c.u32() != u32::from_le_bytes(*b"GGUF") { return Err("not a GGUF file".into()); }
     let _ver = c.u32();
@@ -167,11 +178,11 @@ pub fn parse(bytes: Vec<u8>) -> Result<Gguf, String> {
         let offset = c.u64();
         tensors.push(TensorInfo { name, dims, ggml_type, offset });
     }
-    if !c.ok { return Err("GGUF header truncated or malformed".into()); }
+    if !c.ok { return Err(TRUNCATED.into()); }
     let align = match metadata.get("general.alignment") { Some(Meta::U(a)) => *a as usize, _ => 32 };
     let data_start = c.p.div_ceil(align) * align;
-    check_declared_strides(&tensors, bytes.len().saturating_sub(data_start), align)?;
-    resolve_ambiguous_types(&mut tensors, bytes.len().saturating_sub(data_start), align)?;
+    check_declared_strides(&tensors, file_len.saturating_sub(data_start), align)?;
+    resolve_ambiguous_types(&mut tensors, file_len.saturating_sub(data_start), align)?;
     // PQ2_0 (fork id 142) IS the group-128 layout this crate has always decoded as 42 — same 34-byte
     // block, same codes, same arithmetic (`dequantize_row_pq2_0` vs the legacy PrismML Q2_0), so it
     // rides every Q2_0 kernel as-is. Rewritten AFTER the type-42 resolution, which must only ever see
@@ -731,16 +742,30 @@ fn open_one(path: &std::path::Path) -> Result<(HashMap<String, Meta>, Vec<Tensor
         let mut buf = vec![0u8; cap];
         let n = read_prefix(&mut f, &mut buf)?;
         buf.truncate(n);
-        match parse(buf) {
+        match parse_prefix(buf, len) {
             Ok(g) => return Ok((g.metadata, g.tensors,
                                 Shard { f: std::cell::RefCell::new(f), data_start: g.data_start as u64,
                                         len: len as u64, path: path.to_path_buf() })),
+            // Only a header that did not fit is worth more of the file.
             Err(e) => {
-                if cap >= len { return Err(e); }
+                if cap >= len || e != TRUNCATED { return Err(e); }
                 cap = (cap * 4).min(len);
             }
         }
     }
+}
+
+/// Where a file is, with every link followed, so that one file under two names is one file.
+///
+/// A link into a store that names its files by what is in them stays a link: the hub's own cache keeps
+/// `model-00001-of-00002.gguf` as a link to `blobs/1a9a…`, and only the link's name says that it is a GGUF
+/// and what its other parts are called. Followed to its end, a model in parts could not be opened.
+pub fn real_path(p: &std::path::Path) -> std::path::PathBuf {
+    let whole = std::fs::canonicalize(p).unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let named = |q: &std::path::Path| q.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !named(p) || named(&whole) { return whole; }
+    let folder = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    match (std::fs::canonicalize(folder), p.file_name()) { (Ok(d), Some(name)) => d.join(name), _ => whole }
 }
 
 /// Rebuild a shard path for `no` (0-based) from any sibling's path.
@@ -2030,6 +2055,29 @@ mod mxfp4_tests {
         check_declared_strides(&tensors, 16, 32)
             .expect("a header probe must still parse: its buffer ends before the tensors begin");
     }
+
+    /// A file of one tensor larger than the prefix read of it (the second file of Qwen4 is one: a table of
+    /// 11.5 GB at offset 0) parses from the prefix. Judged by the prefix's end it was refused, and opening
+    /// the model read the whole file to accept it.
+    #[test]
+    fn one_large_tensor_parses_from_the_start_of_its_file() {
+        let mut b: Vec<u8> = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes()); // tensors
+        b.extend(0u64.to_le_bytes()); // metadata
+        b.extend(1u64.to_le_bytes());
+        b.push(b't');
+        b.extend(2u32.to_le_bytes());
+        for d in [1024u64, 1 << 20] { b.extend(d.to_le_bytes()); }
+        b.extend(Q8_0.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // offset
+        b.resize(4096, 0);
+        let whole = 96 + (1usize << 20) * 1024 / 32 * 34; // the header is 65 bytes, padded to 96
+        let g = parse_prefix(b.clone(), whole).expect("the file holds all of it");
+        assert_eq!((g.tensors.len(), g.data_start), (1, 96));
+        assert!(parse_prefix(b.clone(), whole - 1).is_err_and(|e| e.contains("needs")), "a file one byte short is refused");
+        assert!(parse_prefix(b[..60].to_vec(), whole).is_err_and(|e| e == TRUNCATED), "half a table asks for more of the file");
+    }
 }
 
 // ─────────────────────────── IQ2_XXS / IQ3_XXS placement proofs ───────────────────────────
@@ -2177,5 +2225,34 @@ mod type_name_tests {
             assert_eq!(type_name(ty), Some(n));
         }
         assert_eq!(type_name(1042), None, "an internal id is not a file type");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod real_path_tests {
+    use super::real_path;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_link_into_a_store_keeps_the_name_that_its_parts_are_found_by() {
+        let top = std::env::temp_dir().join(format!("ferric-real-path-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("blobs/1a")).unwrap();
+        std::fs::create_dir_all(top.join("model")).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        // The hub's cache: a name, a link to what is in it, and from there to the store.
+        std::fs::write(top.join("blobs/1a/1a9a"), "one").unwrap();
+        symlink("blobs/1a/1a9a", top.join("d371")).unwrap();
+        let part = top.join("model/m-00001-of-00002.gguf");
+        symlink("../d371", &part).unwrap();
+        assert_eq!(real_path(&part), part);
+        // The same through a link to the folder, and it is one model still.
+        symlink("model", top.join("latest")).unwrap();
+        assert_eq!(real_path(&top.join("latest/m-00001-of-00002.gguf")), part);
+        // A link to a file with a name of its own is that file.
+        std::fs::write(top.join("model/two.gguf"), "two").unwrap();
+        symlink("two.gguf", top.join("model/also.gguf")).unwrap();
+        assert_eq!(real_path(&top.join("model/also.gguf")), top.join("model/two.gguf"));
+        assert_eq!(real_path(&top.join("latest")), top.join("model"));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }

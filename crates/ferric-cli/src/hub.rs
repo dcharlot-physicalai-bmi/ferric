@@ -168,7 +168,7 @@ pub fn resolve(arg: &str) -> Result<Target, String> {
 }
 
 pub fn absolute(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()))
+    ferric_gguf::real_path(p)
 }
 
 /// What the GGUF header says about a model — the fields `list` and `show` print.

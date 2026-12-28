@@ -46,7 +46,7 @@ async fn run() {
     // Dispatch on the file's own architecture: the gated-delta-net hybrids have their own runtime.
     let arch = match g.metadata().get("general.architecture") { Some(Meta::Str(a)) => a.clone(), _ => String::new() };
     eprintln!("arch: {arch}");
-    assert!(offset == 0 || !(arch.starts_with("qwen35") || arch == "nemotron_h" || arch.starts_with("lfm2")),
+    assert!(offset == 0 || !(arch.starts_with("qwen35") || arch == "nemotron_h" || arch.starts_with("lfm")),
             "position_offset is wired for the dense runtime only");
     // `FERRIC_LM_DECODE_FROM=N`: prefill ids[..N] as one forward, then feed the rest ONE TOKEN AT A TIME
     // through the same cache — a conversation growing past N. On Phi-3 with N = 4096 that crosses
@@ -75,7 +75,7 @@ async fn run() {
         Qwen35::load(&ctx, &g).expect("load qwen35").forward(&ids).to_vec().await
     } else if arch == "nemotron_h" {
         NemotronH::load(&ctx, &g).expect("load nemotron_h").forward(&ids).expect("forward").to_vec().await
-    } else if arch.starts_with("lfm2") {
+    } else if arch.starts_with("lfm") {
         let m = Lfm2::load(&ctx, &g).expect("load lfm2");
         let mut cache = lfm2::Cache::new(&m.cfg);
         m.forward(&ids, &mut cache).to_vec().await
