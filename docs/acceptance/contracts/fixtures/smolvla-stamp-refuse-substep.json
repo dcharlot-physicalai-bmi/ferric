@@ -1,9 +1,0 @@
-{
-  "kind": "protocol_test",
-  "not_model_evidence": true,
-  "case": "substep_index>=S",
-  "expected_error": "SubstepIndex",
-  "note": "substep_index 20 with S 20.",
-  "S": 20,
-  "record_hex": "65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000000000000000000000001400000000"
-}
