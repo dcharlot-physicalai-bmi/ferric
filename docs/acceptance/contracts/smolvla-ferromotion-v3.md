@@ -231,27 +231,54 @@ Within one episode, a later `chunk_index` must have a strictly larger `k`. That 
 
 ## StepReceipt binding stamp (ferromorphic-chunk-binding 1)
 
-This section needs sign-off from ferromorphic and from ferromotion. Goldens come from ferromorphic. This tree has none.
+This section needs sign-off from ferromorphic and from ferromotion. The worked example below is illustrative. bmi-2 owns the binding goldens. Ferric does not emit this stamp and does not run these checks.
 
-The stamp lives in `ferromorphic-step 3`. Step records before version 3 carry no stamp. Version 2 is never extended in place.
+The stamp stream has `stamp_version = 1`. The step record is `ferromorphic-step 3`, owned by bmi-2. That record carries `stamp_version`, `contract_sha256`, `binding_version` 1, and `stamp_stream_sha256`. `contract_sha256` is the sha256 of this contract text. `stamp_stream_sha256` is the sha256 of the concatenated stamp bytes. Step records before version 3 carry no stamp. Version 2 is never extended in place.
 
-Every simulation substep record carries these fields, in this order, after the existing step fields:
+There is one stamp per plant substep at 1/600 s. At the SO-100 30 Hz profile that is 20 substeps per action. For that profile `substep` is in `0..20`.
 
-1. `binding_sha256`. Lowercase 64-hex SHA-256 of the exact canonical `ferromorphic-chunk-binding 1` text that authorized the chunk being applied.
-2. `chunk_index`. A `u64`, equal to that binding's `chunk_index`.
-3. `action_index`. A `u32` in `0..n_action_steps`, the row of the chunk being applied.
-4. `substep_index`. A `u32` in `0..S`. `S = period/dt` and `S` is an exact integer. Under the SO-100 profile `S = 20`: period `100000000/3` ns, dt `5000000/3` ns.
-5. `hold`. One of `none`, `late`, or `stale`.
+Each stamp is fixed-width little-endian, 37 bytes, in this order:
 
-The hash is the binding text's sha256. The binding already commits to `chunk_sha256` and `envelope_sha256`, so those two hashes are not repeated on the step.
+1. `binding_sha256`. 32 raw bytes. It is the sha256 of the canonical ChunkBinding-1 text of the accepted binding. That text covers `envelope_sha256`, `epoch`, `chunk_index`, `chunk_sha256`, `t0`, period, the episode nonce, and the previous binding. The nonce is a field of the envelope whose hash is `envelope_sha256`. The previous binding is the verifier state passed to the binding check. Neither is a separate field of the stamp. The stamp has no separate `chunk_index` field.
+2. `action_index`. A `u16` in `0..n_action_steps`.
+3. `substep`. A `u16`.
+4. `hold`. A `u8`, either 0 or 1. Any other value is refused.
 
-The stamp is written on every substep. Across steps with `hold = none`, the triple `(chunk_index, action_index, substep_index)` is strictly increasing in lexicographic order.
+`hold = 1` repeats the last applied `binding_sha256` and `action_index` as a zero-order hold. There is no extrapolation and no index advance. A hold never crosses `episode_nonce`, so the first stamp of an episode cannot be a hold. A refused chunk never appears in a stamp. It goes to the refusal log.
 
-When no accepted chunk covers the step's action time, the step carries the last accepted binding's `binding_sha256`, `chunk_index`, and `action_index` (the last row applied). Its substep counter continues. `hold` is `late` or `stale`. The hold policy, which target is commanded, and the late versus stale thresholds, are defined by ferromotion's clock contract. This section does not redefine them. The proposed default, pending bmi-4's sign-off, is a zero-order hold of the last applied position target, with no extrapolation. A step before any accepted chunk is refused. It is not stamped.
+Within one binding, `(action_index, substep)` advances lexicographically by exactly one step, unless the stamp is a hold. A new `binding_sha256` starts at `(0, 0)`. The verifier refuses anything else. It refuses a truncated stream. It refuses a stream whose length is not a multiple of 37.
 
-The verifier refuses a stamp whose `binding_sha256` matches no accepted binding, a `chunk_index` or `action_index` outside that binding, a `substep_index >= S`, a non-monotonic triple on `hold = none`, a `hold` other than `none` whose fields differ from the last accepted values, a missing field, and uppercase hex.
+### Illustrative stamp bytes
 
-Ferric does not emit this stamp and does not run these checks.
+This example is illustrative. It is not a ferromorphic golden. The envelope is the published 30 Hz text, nonce `00` through `1f`, sha256 `4463c0471d8d4bb0451d3170e9a9dcd337662679225639345427f450b380b6ba`. The chunk is sequence index 0 of `docs/acceptance/contracts/fixtures/smolvla-chunk-v3-sequence.json`: `chunk_sha256` `7700ea35fbdc35587a111acb1dd605826fb21088da84ec17613af8598799c1c7`, `t0` `0/1`, period `100000000/3`, `n_action_steps` 1, epoch 1. There is no previous binding.
+
+The canonical ChunkBinding-1 text, each line ending in a newline, is:
+
+```
+ferromorphic-chunk-binding 1
+envelope_sha256 4463c0471d8d4bb0451d3170e9a9dcd337662679225639345427f450b380b6ba
+epoch 1
+chunk_index 0
+t0_num_ns 0
+t0_den 1
+period_num_ns 100000000
+period_den 3
+n_action_steps 1
+chunk_sha256 7700ea35fbdc35587a111acb1dd605826fb21088da84ec17613af8598799c1c7
+```
+
+`binding_sha256` of those 285 bytes is `65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c14`.
+
+The first three stamps are `(action_index, substep, hold)` = `(0, 0, 0)`, `(0, 1, 0)`, `(0, 2, 0)`. The hold stamp repeats that binding and action index, repeats substep 2, and sets `hold` to 1. Each stamp is 37 bytes:
+
+```
+65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000000000
+65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000010000
+65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000020000
+65d994c8b343126fe6300b65f3ab68ea495692a0d8839ea5c676cdfd07c55c140000020001
+```
+
+The concatenated stream is 148 bytes. `stamp_stream_sha256` is `32f524580767515cd4ec12bd2b092115002610ec967e87ef036b4b415c51f35b`.
 
 ## ferromorphic-episode 2
 
