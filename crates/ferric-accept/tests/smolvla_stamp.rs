@@ -102,22 +102,52 @@ fn stamp_vectors_regenerate_from_the_text_rules() {
     assert!(none["accepted_bindings"].as_array().unwrap().is_empty());
 
     let late = fixture("smolvla-stamp-vector-late.json");
-    // plant time = period + one dt = 100000000/3 + 5000000/3 = 105000000/3
-    let t_num = 105_000_000u128;
-    let t_den = 3u128;
-    assert!(!stale(0, 1, 2, 100_000_000, 3, t_num, t_den));
-    assert!(before(0, 1, t_num, t_den));
+    assert!(before(0, 1, 100_000_000, 3));
     assert_eq!(late["expected_error"], "Late");
-    let late_line = stamp_line(&b0, 0, 0, 0, "late");
-    assert_eq!(late["stamp_line"], late_line.trim_end_matches('\n'));
-    assert_eq!(late["stamp_lines_sha256"], digest(&late_line));
+    assert_eq!(late["t0_num_ns"], 0);
+    assert_eq!(late["previous_t0_num_ns"], 100_000_000);
+
+    let repeated = fixture("smolvla-stamp-vector-repeated-t0.json");
+    assert_eq!(repeated["t0_num_ns"], repeated["previous_t0_num_ns"]);
+    assert_eq!(repeated["t0_den"], repeated["previous_t0_den"]);
+    assert_eq!(repeated["expected_error"], "RepeatedT0");
 
     let stale_v = fixture("smolvla-stamp-vector-stale.json");
     assert!(stale(0, 1, 1, 100_000_000, 3, 100_000_000, 3));
+    // Exact equality: the end time equals plant time.
+    assert_eq!(stale_v["equality"], true);
     assert_eq!(stale_v["expected_error"], "Stale");
     let stale_line = stamp_line(&b0, 0, 0, 0, "stale");
     assert_eq!(stale_v["stamp_line"], stale_line.trim_end_matches('\n'));
     assert_eq!(stale_v["stamp_lines_sha256"], digest(&stale_line));
+
+    let both = fixture("smolvla-stamp-vector-late-before-stale.json");
+    assert!(before(0, 1, 100_000_000, 3));
+    assert!(stale(0, 1, 1, 100_000_000, 3, 100_000_000, 3));
+    assert_eq!(both["also_stale"], true);
+    assert_eq!(both["expected_error"], "Late");
+
+    let partial = fixture("smolvla-stamp-vector-partial.json");
+    let binding = partial["binding_text"].as_str().unwrap();
+    let binding_hash = digest(binding);
+    assert_eq!(partial["binding_sha256"], binding_hash);
+    // plant time 105000000/3, t0 0, period 100000000/3. floor = 1.
+    let start_action = 1u32;
+    assert_eq!(partial["start_action_index"], start_action);
+    assert!(!stale(0, 1, 2, 100_000_000, 3, 105_000_000, 3));
+    let mut lines = Vec::new();
+    for sub in 1..S {
+        lines.push(stamp_line(&binding_hash, 0, start_action, sub, "none"));
+    }
+    let want: Vec<String> = partial["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| format!("{}\n", v.as_str().unwrap()))
+        .collect();
+    assert_eq!(lines, want);
+    assert_eq!(lines_sha(&lines), partial["stamp_lines_sha256"].as_str().unwrap());
+    assert!(lines.iter().all(|line| !line.contains(" 0 0 ") && line.contains(" 0 1 ")));
 
     let exhausted = fixture("smolvla-stamp-vector-exhausted.json");
     let mut lines = Vec::new();
